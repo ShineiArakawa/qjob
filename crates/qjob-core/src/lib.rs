@@ -1,4 +1,6 @@
 //! Pure domain logic: directives, units, topology, placement and scheduling plans.
 
 pub mod directive;
+pub mod gpu_blocks;
+pub mod job;
 pub mod units;

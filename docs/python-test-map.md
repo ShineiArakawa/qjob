@@ -57,6 +57,35 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_parser.py::TestOverrides::test_invalid_override_value` | `qjob-core::directive::tests::overrides::invalid_override_value` |  |
 | `tests/test_parser.py::TestOverrides::test_unknown_override_key` | `qjob-core::directive::tests::overrides::unknown_override_key` |  |
 | `tests/test_parser.py::TestReturnType::test_returns_job_directives` | `qjob-core::directive::tests::return_type::returns_job_directives` | Type-level in Rust; asserts the parsed value equals the defaults |
+| `tests/test_gpu_blocks.py::TestContiguousRuns::test_empty_input_gives_no_runs` | `qjob-core::gpu_blocks::tests::contiguous_runs_tests::empty_input_gives_no_runs` |  |
+| `tests/test_gpu_blocks.py::TestContiguousRuns::test_unsorted_input_with_duplicate_is_normalised` | `qjob-core::gpu_blocks::tests::contiguous_runs_tests::unsorted_input_with_duplicate_is_normalised` |  |
+| `tests/test_gpu_blocks.py::TestContiguousRuns::test_isolated_ids_form_single_element_runs` | `qjob-core::gpu_blocks::tests::contiguous_runs_tests::isolated_ids_form_single_element_runs` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_zero_count_returns_empty_list` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::zero_count_returns_empty` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_negative_count_returns_empty_list` | `qjob-core::—` | Not ported: count is usize, so a negative count cannot be expressed |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_zero_count_with_no_free_ids_returns_empty_list` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::zero_count_with_no_free_ids_returns_empty` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_no_free_ids_returns_none` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::no_free_ids_returns_none` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_block_starts_at_beginning_of_run` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::block_starts_at_beginning_of_run` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_prefers_shortest_run_that_fits` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::prefers_shortest_run_that_fits` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_single_gpu_prefers_isolated_gpu` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::single_gpu_prefers_isolated_gpu` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_single_gpu_prefers_isolated_gpu_over_lowest_id` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::single_gpu_prefers_isolated_gpu_over_lowest_id` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_equal_length_runs_pick_lowest_starting_id` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::equal_length_runs_pick_lowest_starting_id` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_unsorted_input_returns_ascending_block` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::unsorted_input_returns_ascending_block` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_no_run_long_enough_returns_none` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::no_run_long_enough_returns_none` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_count_exceeding_free_ids_returns_none` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::count_exceeding_free_ids_returns_none` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_duplicate_and_unsorted_input` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::duplicate_and_unsorted_input` |  |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_accepts_set` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::accepts_set` |  |
+| `tests/test_gpu_blocks.py::TestMaxContiguousRun::test_empty_input_gives_zero` | `qjob-core::gpu_blocks::tests::max_contiguous_run_tests::empty_input_gives_zero` |  |
+| `tests/test_gpu_blocks.py::TestMaxContiguousRun::test_isolated_ids_give_one` | `qjob-core::gpu_blocks::tests::max_contiguous_run_tests::isolated_ids_give_one` |  |
+| `tests/test_gpu_blocks.py::TestMaxContiguousRun::test_longest_run_wins` | `qjob-core::gpu_blocks::tests::max_contiguous_run_tests::longest_run_wins` |  |
+| `tests/test_gpu_blocks.py::TestExhaustiveSubsets::test_block_found_exactly_when_a_long_enough_run_exists` | `qjob-core::gpu_blocks::tests::exhaustive_subsets::block_found_exactly_when_a_long_enough_run_exists` | Subsets of 0-7 instead of 0-5 |
+| `tests/test_gpu_blocks.py::TestExhaustiveSubsets::test_found_block_is_consecutive_free_ids_of_requested_length` | `qjob-core::gpu_blocks::tests::exhaustive_subsets::found_block_is_consecutive_free_ids_of_requested_length` | Subsets of 0-7 instead of 0-5 |
+| `tests/test_models_database.py::TestJobId::test_id_is_assigned` | `qjob-core::job::tests::job_id::is_twelve_hex_digits` | Tests JobId::generate; Job::from_directives comes with the DB types |
+| `tests/test_models_database.py::TestJobId::test_ids_are_unique` | `qjob-core::job::tests::job_id::ids_are_unique` |  |
+| `tests/test_models_database.py::TestJobStatus::test_queued_value` | `qjob-core::job::tests::job_status::literal_values` | One test covers the literals |
+| `tests/test_models_database.py::TestJobStatus::test_running_value` | `qjob-core::job::tests::job_status::literal_values` | One test covers the literals |
+| `tests/test_models_database.py::TestJobStatus::test_done_value` | `qjob-core::job::tests::job_status::literal_values` | One test covers the literals |
+| `tests/test_models_database.py::TestJobStatus::test_failed_value` | `qjob-core::job::tests::job_status::literal_values` | One test covers the literals |
+| `tests/test_models_database.py::TestJobStatus::test_cancelled_value` | `qjob-core::job::tests::job_status::literal_values` | One test covers the literals |
 
 ## Python test counts
 
