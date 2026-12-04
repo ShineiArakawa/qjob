@@ -5,6 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[dependencies]
+nix.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
