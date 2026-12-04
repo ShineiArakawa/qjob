@@ -86,6 +86,23 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_models_database.py::TestJobStatus::test_done_value` | `qjob-core::job::tests::job_status::literal_values` | One test covers the literals |
 | `tests/test_models_database.py::TestJobStatus::test_failed_value` | `qjob-core::job::tests::job_status::literal_values` | One test covers the literals |
 | `tests/test_models_database.py::TestJobStatus::test_cancelled_value` | `qjob-core::job::tests::job_status::literal_values` | One test covers the literals |
+| `tests/test_models_database.py::TestInitDb::test_returns_engine` | (not ported) | No global engine; `connect` returns a pool and `connect_accepts_the_raw_url` exercises it |
+| `tests/test_models_database.py::TestInitDb::test_jobs_table_exists` | `qjob-db/tests/schema.rs::migrate_creates_schema_and_default_row` | Checks the `qjob.jobs` table through the migration; the jobs table is queried by the Task 7 tests |
+| `tests/test_models_database.py::TestInitDb::test_resources_table_exists` | `qjob-db/tests/schema.rs::migrate_creates_schema_and_default_row` | Reads `qjob.resources` |
+| `tests/test_models_database.py::TestInitDb::test_reinit_with_same_url_is_idempotent` | `qjob-db/tests/schema.rs::migrate_creates_schema_and_default_row` | Idempotence is that of running `migrate` twice |
+| `tests/test_models_database.py::TestInitDb::test_reinit_with_different_url_raises` | (not ported) | No process-wide init state to protect; each `connect` call returns an independent pool |
+| `tests/test_models_database.py::TestInitDb::test_default_engine_uses_null_pool` | (not ported) | SQLAlchemy pool-class mechanics; the Rust port always uses a pool |
+| `tests/test_models_database.py::TestInitDb::test_pool_can_be_enabled_explicitly` | (not ported) | `QJOB_DB_POOL_ENABLED` and `QJOB_DB_MAX_OVERFLOW` are accepted and ignored; the size limit is passed to `connect` |
+| `tests/test_models_database.py::TestInitDb::test_invalid_pool_size_raises` | (not ported) | Parsing `QJOB_DB_POOL_SIZE` belongs to the configuration code (a later task) |
+| `tests/test_models_database.py::TestGetEngine::test_raises_before_init` | (not ported) | No global engine; a pool cannot be used before it exists |
+| `tests/test_models_database.py::TestGetSession::test_add_and_retrieve_job` | (not ported) | SQLAlchemy session mechanics; job insert and fetch queries come with Task 7 |
+| `tests/test_models_database.py::TestGetSession::test_update_job_status` | (not ported) | SQLAlchemy session mechanics; status transitions come with Task 7 |
+| `tests/test_models_database.py::TestGetSession::test_rollback_on_exception` | (not ported) | SQLAlchemy session mechanics; transaction rollback is sqlx's drop behaviour |
+| `tests/test_models_database.py::TestGetSession::test_multiple_jobs_queryable` | (not ported) | SQLAlchemy session mechanics; listing queries come with Task 7 |
+| `tests/test_models_database.py::TestGetSession::test_raises_before_init` | (not ported) | No global session factory |
+| `tests/test_models_database.py::TestDefaultResource::test_default_resource_row_exists` | `qjob-db/tests/schema.rs::migrate_creates_schema_and_default_row` | The migration inserts the single row |
+| `tests/test_models_database.py::TestDefaultResource::test_default_resource_values` | `qjob-db/tests/schema.rs::migrate_creates_schema_and_default_row` | Asserts the exact defaults (1 CPU, no GPUs, 1024 MB); `resources_stays_a_single_row` covers the one-row constraint |
+| `tests/test_models_database.py::TestDefaultResource::test_resource_is_updatable` | (not ported) | Updating resources comes with the Task 7 queries |
 | `tests/test_scheduling.py::TestEffectivePriority::test_returns_base_priority_when_no_wait` | `qjob-core::schedule::tests::effective_priority_tests::returns_base_priority_when_no_wait` | Exact value; the clock is fixed |
 | `tests/test_scheduling.py::TestEffectivePriority::test_priority_increases_with_wait_time` | `qjob-core::schedule::tests::effective_priority_tests::priority_increases_with_wait_time` | Asserts the exact 55.0 instead of > 50 |
 | `tests/test_scheduling.py::TestEffectivePriority::test_priority_capped_at_100` | `qjob-core::schedule::tests::effective_priority_tests::priority_capped_at_100` |  |

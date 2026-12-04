@@ -10,7 +10,8 @@ for name in $(compgen -v QJOB_ || true); do
 done
 
 "$ROOT/scripts/dev-db.sh" start
-export DATABASE_URL="${DATABASE_URL:-$("$ROOT/scripts/dev-db.sh" url)}"
+DATABASE_URL="$("$ROOT/scripts/dev-db.sh" url)"
+export DATABASE_URL
 export SQLX_OFFLINE=true
 
 cargo fmt --check
