@@ -820,3 +820,52 @@ async fn update_resources_round_trips_and_keeps_gpu_order(pool: PgPool) {
     assert!(!after.enforce_mem);
     assert!(after.updated_at > before.updated_at);
 }
+
+/// Runs `FOR UPDATE NOWAIT` on another connection and returns the SQLSTATE if it fails.
+async fn nowait_error(pool: &PgPool, sql: &'static str, id: Option<&JobId>) -> Option<String> {
+    let mut conn = pool.acquire().await.unwrap();
+    let mut query = sqlx::query(sql);
+    if let Some(id) = id {
+        query = query.bind(id.as_str().to_owned());
+    }
+    match query.fetch_all(&mut *conn).await {
+        Ok(_) => None,
+        Err(sqlx::Error::Database(e)) => Some(e.code().unwrap().into_owned()),
+        Err(e) => panic!("unexpected error: {e}"),
+    }
+}
+
+const JOB_NOWAIT: &str = "SELECT id FROM qjob.jobs WHERE id = $1 FOR UPDATE NOWAIT";
+const RESOURCES_NOWAIT: &str = "SELECT total_cpus FROM qjob.resources FOR UPDATE NOWAIT";
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+
+#[sqlx::test(migrations = false)]
+async fn lock_job_holds_the_row_lock_until_the_transaction_ends(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let locked = insert(&pool, new_job("a")).await.id;
+    let other = insert(&pool, new_job("a")).await.id;
+    let mut tx = pool.begin().await.unwrap();
+    lock_job(&mut tx, &locked).await.unwrap().unwrap();
+    assert_eq!(
+        nowait_error(&pool, JOB_NOWAIT, Some(&locked))
+            .await
+            .as_deref(),
+        Some(LOCK_NOT_AVAILABLE)
+    );
+    assert_eq!(nowait_error(&pool, JOB_NOWAIT, Some(&other)).await, None);
+    tx.commit().await.unwrap();
+    assert_eq!(nowait_error(&pool, JOB_NOWAIT, Some(&locked)).await, None);
+}
+
+#[sqlx::test(migrations = false)]
+async fn lock_resources_holds_the_row_lock_until_the_transaction_ends(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    lock_resources(&mut tx).await.unwrap();
+    assert_eq!(
+        nowait_error(&pool, RESOURCES_NOWAIT, None).await.as_deref(),
+        Some(LOCK_NOT_AVAILABLE)
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(nowait_error(&pool, RESOURCES_NOWAIT, None).await, None);
+}
