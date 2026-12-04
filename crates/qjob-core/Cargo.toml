@@ -12,6 +12,7 @@ workspace = true
 thiserror.workspace = true
 serde.workspace = true
 getrandom.workspace = true
+jiff.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
