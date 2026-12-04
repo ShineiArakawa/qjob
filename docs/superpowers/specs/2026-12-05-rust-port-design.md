@@ -519,7 +519,7 @@ Python 版との違い:
 | `GET` | `/openapi.json`、`/docs` | OpenAPI 3.1 の仕様と文書 UI |
 
 - 応答の JSON は現行のフィールドをすべて保つ。追加は次のとおり。
-  - `JobResponse`: `fail_reason`、`peak_mem_mb`(採取できなかったときは null)
+  - `JobResponse`: `walltime_sec`、`assigned_cpus`、`assigned_gpus`、`fail_reason`、`peak_mem_mb`(採取できなかったときは null)。現行の応答には割り当てた ID が含まれないので、配置の結果を確かめられるように足す
   - `ResourceResponse`: `enforce_mem`(設定)、`mem_enforced`(実際に効いているか)、`numa_nodes`(ノードごとの CPU・GPU と空き)
 - エラーは RFC 9457 の `application/problem+json` で返す【決定】。`detail` に現行と同じ文言を入れるので、`detail` を読むだけのクライアントは動き続ける。ステータスコードは現行と同じにする。
 - TLS: `--tls-cert` と `--tls-key`(または `QJOB_TLS_CERT` / `QJOB_TLS_KEY`)を与えると HTTPS で待ち受ける。TLS 1.3 のみを許可し、ALPN で HTTP/2 と HTTP/1.1 を選ぶ。与えなければ現行どおり平文で、既定は `127.0.0.1:8000`。
@@ -539,7 +539,7 @@ Python 版との違い:
 | `admin down` | 全サービスを止め、ジョブも止まる | デーモンだけを止める。`--kill-jobs` でジョブも止める |
 | `admin set-resources` | — | `--enforce-mem on\|off` を追加 |
 | `submit` | — | 一時ディレクトリにあるスクリプトに警告を出す(§7.10) |
-| `status <id>` | — | 失敗理由とピークメモリを表示する |
+| `status <id>` | — | walltime、割り当てた CPU・GPU の ID、失敗理由、ピークメモリを表示する |
 | `resources` | — | メモリ制限の状態と、ノードが複数あるときは NUMA ノードごとの内訳を表示する |
 | `dash` | 起動時に DB へ接続する | API だけを使う。`QJOB_DB_URL` は不要【提案】 |
 | シェル補完 | typer の仕組み | `qjob completions <shell>` で生成 |
