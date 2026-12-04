@@ -201,6 +201,15 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_scheduler.py::TestCountRunning::test_counts_running_job` | `qjob-db/tests/queries.rs::active_jobs_returns_running_and_cancelling_only` | There is no count function; the engine counts the rows of active_jobs, and the test asserts a running job is returned |
 | `tests/test_scheduler.py::TestCountRunning::test_counts_cancelling_job` | `qjob-db/tests/queries.rs::active_jobs_returns_running_and_cancelling_only` | Asserts a cancelling job is returned by active_jobs |
 | `tests/test_scheduler.py::TestCountRunning::test_does_not_count_queued_job` | `qjob-db/tests/queries.rs::active_jobs_ignores_queued_jobs_added_later` | Asserts adding a queued job leaves active_jobs unchanged |
+| `tests/test_runner.py::TestRunJobEndToEnd::test_successful_job_becomes_done` | `qjob-cli/tests/supervise.rs::success` | Asserts exit code 0 and `started_at` in `result.json`; recording `done` from the result is a later task (Task 16) |
+| `tests/test_runner.py::TestRunJobEndToEnd::test_failing_job_becomes_failed` | `qjob-cli/tests/supervise.rs::nonzero_exit` | Exit 3 instead of 1; recording `failed` from the result is a later task (Task 16) |
+| `tests/test_runner.py::TestRunJobEndToEnd::test_stdout_is_captured` | `qjob-cli/tests/supervise.rs::success` | Asserts the log content; the `<script>.<id>.stdout.log` name is built by `log_paths` in a later task (Task 14) |
+| `tests/test_runner.py::TestRunJobEndToEnd::test_stderr_is_captured` | `qjob-cli/tests/supervise.rs::stderr_is_captured` | Asserts the log content; the `<script>.<id>.stderr.log` name is built by `log_paths` in a later task (Task 14) |
+| `tests/test_runner.py::TestRunJobEndToEnd::test_walltime_exceeded_becomes_failed` | `qjob-cli/tests/supervise.rs::walltime` | Asserts reason `walltime` and exit code -15; `sigterm_is_escalated` covers a job that ignores SIGTERM |
+| `tests/test_runner.py::TestRunJobEndToEnd::test_resources_released_after_completion` | (later task) | No resource pool: usage is derived from active jobs, and a job's resources free up when the engine records its end (Task 16) |
+| `tests/test_runner.py::TestRunJobEndToEnd::test_env_vars_available_in_script` | `qjob-cli/tests/supervise.rs::success` | The script sees the environment given in `spec.json`; building it (`QJOB_JOB_ID` and the rest) is a later task (Task 14) |
+| `tests/test_runner.py::TestRunJobEndToEnd::test_job_runs_in_configured_workdir` | `qjob-cli/tests/supervise.rs::runs_in_workdir` | The working directory differs from the script's directory |
+| `tests/test_runner.py::TestRunJobEndToEnd::test_shutdown_active_jobs_terminates_running_process` | `qjob-cli/tests/supervise.rs::terminated_from_outside` | Daemon shutdown leaves jobs running (§7.1); the test asserts that SIGTERM to the supervisor stops the job with reason `terminated` |
 
 ## Python test counts
 
