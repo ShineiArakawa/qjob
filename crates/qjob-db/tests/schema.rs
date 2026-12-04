@@ -56,6 +56,63 @@ async fn resources_stays_a_single_row(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn jobs_table_has_defaults_and_constraints(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    sqlx::query("INSERT INTO qjob.jobs (id, username, script_path) VALUES ('0123456789ab', 'alice', '/s.sh')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    #[allow(clippy::type_complexity)]
+    let row: (String, i32, i32, i32, i32, Vec<i32>, Vec<i32>, bool) = sqlx::query_as(
+        "SELECT status, req_cpus, req_gpus, req_mem_mb, priority, assigned_cpus, assigned_gpus, \
+         submitted_at IS NOT NULL FROM qjob.jobs",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("queued".into(), 1, 0, 1024, 50, vec![], vec![], true));
+
+    for id in [
+        "0123456789AB",
+        "0123456789a",
+        "0123456789abc",
+        "0123456789ag",
+    ] {
+        let r =
+            sqlx::query("INSERT INTO qjob.jobs (id, username, script_path) VALUES ($1, 'a', 's')")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        assert!(r.is_err(), "id {id} should be rejected");
+    }
+    let bad_status = sqlx::query(
+        "INSERT INTO qjob.jobs (id, username, script_path, status) VALUES ('aaaaaaaaaaaa', 'a', 's', 'paused')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(bad_status.is_err());
+    let bad_reason = sqlx::query(
+        "INSERT INTO qjob.jobs (id, username, script_path, fail_reason) VALUES ('bbbbbbbbbbbb', 'a', 's', 'boredom')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(bad_reason.is_err());
+}
+
+#[sqlx::test(migrations = false)]
+async fn tokens_reject_duplicate_hashes(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    sqlx::query("INSERT INTO qjob.tokens (username, token_hash) VALUES ('alice', 'h')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dup = sqlx::query("INSERT INTO qjob.tokens (username, token_hash) VALUES ('bob', 'h')")
+        .execute(&pool)
+        .await;
+    assert!(dup.is_err());
+}
+
+#[sqlx::test(migrations = false)]
 async fn unknown_applied_version_is_reported(pool: PgPool) {
     migrate(&pool).await.unwrap();
     sqlx::query(

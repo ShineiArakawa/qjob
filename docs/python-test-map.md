@@ -87,7 +87,7 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_models_database.py::TestJobStatus::test_failed_value` | `qjob-core::job::tests::job_status::literal_values` | One test covers the literals |
 | `tests/test_models_database.py::TestJobStatus::test_cancelled_value` | `qjob-core::job::tests::job_status::literal_values` | One test covers the literals |
 | `tests/test_models_database.py::TestInitDb::test_returns_engine` | (not ported) | No global engine; `connect` returns a pool and `connect_accepts_the_raw_url` exercises it |
-| `tests/test_models_database.py::TestInitDb::test_jobs_table_exists` | `qjob-db/tests/schema.rs::migrate_creates_schema_and_default_row` | Checks the `qjob.jobs` table through the migration; the jobs table is queried by the Task 7 tests |
+| `tests/test_models_database.py::TestInitDb::test_jobs_table_exists` | `qjob-db/tests/schema.rs::jobs_table_has_defaults_and_constraints` | Inserts into `qjob.jobs`, checks the column defaults and the CHECK constraints (id, status, fail_reason) |
 | `tests/test_models_database.py::TestInitDb::test_resources_table_exists` | `qjob-db/tests/schema.rs::migrate_creates_schema_and_default_row` | Reads `qjob.resources` |
 | `tests/test_models_database.py::TestInitDb::test_reinit_with_same_url_is_idempotent` | `qjob-db/tests/schema.rs::migrate_creates_schema_and_default_row` | Idempotence is that of running `migrate` twice |
 | `tests/test_models_database.py::TestInitDb::test_reinit_with_different_url_raises` | (not ported) | No process-wide init state to protect; each `connect` call returns an independent pool |

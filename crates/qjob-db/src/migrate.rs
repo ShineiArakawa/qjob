@@ -1,6 +1,5 @@
 //! Schema migrations and status checks.
 
-use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use sqlx::PgPool;
@@ -16,8 +15,8 @@ const MIGRATIONS_TABLE: &str = "qjob._sqlx_migrations";
 /// where a `$user` schema named `qjob` appears only after the first migration.
 static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
     let mut migrator = sqlx::migrate!("./migrations");
-    migrator.table_name = Cow::Borrowed(MIGRATIONS_TABLE);
-    migrator.create_schemas = Cow::Owned(vec![Cow::Borrowed("qjob")]);
+    migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
+    migrator.create_schema("qjob");
     migrator
 });
 
