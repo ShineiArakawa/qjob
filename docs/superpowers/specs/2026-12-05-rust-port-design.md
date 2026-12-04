@@ -79,7 +79,7 @@ qjob のサーバー側とクライアント側をすべて Rust で実装し直
 | systemd 通知 | sd-notify 0.5 | 提案 |
 | HTTP クライアント | reqwest 0.13(rustls、HTTP/2) | 提案 |
 | CLI | clap 4.6(derive、env)+ clap_complete | 提案 |
-| `#QJOB` の字句解析 | shlex 2 | 提案 |
+| `#QJOB` の字句解析 | 自前の実装(Python の `shlex.split` と同じ規則) | 提案 |
 | シリアライズ | serde / serde_json | 提案 |
 | ダッシュボード | ratatui 0.30 + crossterm 0.29 | 提案 |
 | 表出力 | comfy-table 8 | 提案 |
@@ -96,6 +96,7 @@ qjob のサーバー側とクライアント側をすべて Rust で実装し直
 - utoipa 6 の jiff 連携は jiff 0.2 向けなので、jiff 1.x の型にはスキーマ注釈を手で付ける。
 - problem_details 0.11 の utoipa 連携は utoipa 5 向けなので、Problem Details の OpenAPI スキーマも手で書く。
 - アロケータはシステム標準のままにする【提案】。
+- `#QJOB` の字句解析に shlex クレートは使わない。このクレートは `#` で始まるトークンをコメントとみなすので、複数行をつないだあとの残りのディレクティブを黙って捨ててしまう。
 
 ## 5. 検討した方式
 
