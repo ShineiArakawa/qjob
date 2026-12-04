@@ -1,0 +1,630 @@
+//! cgroup v2 operations for per-job groups.
+//!
+//! Layout under the delegated root: `holder/`, `supervisor/` and one `job-<id>/` per job.
+//! Everything is plain file I/O, so the functions also work on an ordinary directory tree.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Which of the controllers qjob needs are enabled for the job groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Controllers {
+    /// The `cpuset` controller is available.
+    pub cpuset: bool,
+    /// The `memory` controller is available.
+    pub memory: bool,
+}
+
+/// Name of the group that holds the supervisor processes.
+pub const SUPERVISOR_GROUP: &str = "supervisor";
+/// Name of the group that holds the unit's resident process.
+pub const HOLDER_GROUP: &str = "holder";
+
+const JOB_PREFIX: &str = "job-";
+
+/// Writes `data` to an existing file (or creates it when `create`), naming the path on error.
+fn write_file(path: &Path, data: &str, create: bool) -> io::Result<()> {
+    let result = OpenOptions::new()
+        .write(true)
+        .create(create)
+        .truncate(create)
+        .open(path)
+        .and_then(|mut f| f.write_all(data.as_bytes()));
+    result.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+/// Reads a file, mapping a missing file to `None`.
+fn read_optional(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
+}
+
+/// Finds the value of `key` in a flat-keyed file such as `memory.events`.
+fn flat_value(text: &str, key: &str) -> io::Result<Option<u64>> {
+    text.lines()
+        .filter_map(|l| l.split_once(' '))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| {
+            v.trim().parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("bad value for {key}: {v:?}"),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// Reports a controller as available only if it appears as a whole word.
+fn parse_controllers(subtree_control: &str) -> Controllers {
+    let has = |name: &str| subtree_control.split_ascii_whitespace().any(|w| w == name);
+    Controllers {
+        cpuset: has("cpuset"),
+        memory: has("memory"),
+    }
+}
+
+/// Enables `cpuset` and `memory` in `root` and creates `supervisor/`.
+///
+/// Each controller is written separately because one unavailable controller fails
+/// the whole write. Availability is judged from the file content read back.
+///
+/// # Errors
+/// Fails if `root` has no writable `cgroup.subtree_control` or `supervisor/` cannot be created.
+pub fn prepare_root(root: &Path) -> io::Result<Controllers> {
+    let control = root.join("cgroup.subtree_control");
+    for name in ["+cpuset", "+memory"] {
+        match write_file(&control, name, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    let content = fs::read_to_string(&control)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", control.display())))?;
+    match fs::create_dir(root.join(SUPERVISOR_GROUP)) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    Ok(parse_controllers(&content))
+}
+
+/// Formats CPU numbers as a cpuset list, e.g. `[0, 1, 2, 3, 8]` as `"0-3,8"`.
+#[must_use]
+pub fn format_cpu_list(cpus: &[u32]) -> String {
+    let mut sorted = cpus.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut parts: Vec<String> = Vec::new();
+    let mut iter = sorted.into_iter().peekable();
+    while let Some(start) = iter.next() {
+        let mut end = start;
+        while iter.next_if_eq(&(end + 1)).is_some() {
+            end += 1;
+        }
+        parts.push(if end == start {
+            start.to_string()
+        } else {
+            format!("{start}-{end}")
+        });
+    }
+    parts.join(",")
+}
+
+/// Returns the directory name of a job's group, `job-<id>`.
+///
+/// The id is not validated here; [`JobCgroup::create`] and [`JobCgroup::open`] do that.
+#[must_use]
+pub fn job_group_name(job_id: &str) -> String {
+    format!("{JOB_PREFIX}{job_id}")
+}
+
+/// Whether `id` is non-empty ASCII letters and digits only, so it cannot leave `root`.
+fn valid_job_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Lists the ids of the `job-*` directories under `root`, sorted.
+///
+/// # Errors
+/// Fails if `root` cannot be read.
+pub fn list_job_groups(root: &Path) -> io::Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if let Some(id) = entry.file_name().to_string_lossy().strip_prefix(JOB_PREFIX) {
+            ids.push(id.to_owned());
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// A job's cgroup directory.
+#[derive(Debug)]
+pub struct JobCgroup {
+    path: PathBuf,
+}
+
+impl JobCgroup {
+    /// Creates `root/job-<id>` and writes the CPU and memory limits.
+    ///
+    /// Limits of a controller that is not in `ctl` are skipped. `memory.max` is written
+    /// only when `mem_limit_mb` is set; `memory.swap.max` is 0 and `memory.oom.group` is 1.
+    ///
+    /// # Errors
+    /// `InvalidInput` for an id that is empty or not ASCII alphanumeric, `AlreadyExists` if
+    /// the group exists. If a limit cannot be written, the directory is removed again.
+    pub fn create(
+        root: &Path,
+        job_id: &str,
+        cpus: &[u32],
+        mem_limit_mb: Option<u32>,
+        ctl: Controllers,
+    ) -> io::Result<Self> {
+        if !valid_job_id(job_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid job id {job_id:?}"),
+            ));
+        }
+        let path = root.join(job_group_name(job_id));
+        fs::create_dir(&path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        let group = Self { path };
+        if let Err(e) = group.write_limits(cpus, mem_limit_mb, ctl) {
+            let _ = fs::remove_dir(&group.path);
+            return Err(e);
+        }
+        Ok(group)
+    }
+
+    fn write_limits(
+        &self,
+        cpus: &[u32],
+        mem_limit_mb: Option<u32>,
+        ctl: Controllers,
+    ) -> io::Result<()> {
+        if ctl.cpuset {
+            self.write("cpuset.cpus", &format_cpu_list(cpus))?;
+        }
+        if ctl.memory {
+            if let Some(mb) = mem_limit_mb {
+                self.write("memory.max", &(u64::from(mb) * 1024 * 1024).to_string())?;
+            }
+            self.write("memory.swap.max", "0")?;
+            self.write("memory.oom.group", "1")?;
+        }
+        Ok(())
+    }
+
+    fn write(&self, file: &str, data: &str) -> io::Result<()> {
+        write_file(&self.path.join(file), data, true)
+    }
+
+    /// Opens an existing group; `None` if it does not exist or the id is not valid.
+    #[must_use]
+    pub fn open(root: &Path, job_id: &str) -> Option<Self> {
+        if !valid_job_id(job_id) {
+            return None;
+        }
+        let path = root.join(job_group_name(job_id));
+        path.is_dir().then_some(Self { path })
+    }
+
+    /// Path of the group's `cgroup.procs`.
+    #[must_use]
+    pub fn procs_path(&self) -> PathBuf {
+        self.path.join("cgroup.procs")
+    }
+
+    /// Kills every process in the group by writing 1 to `cgroup.kill`.
+    ///
+    /// # Errors
+    /// Fails if the file cannot be written.
+    pub fn kill(&self) -> io::Result<()> {
+        self.write("cgroup.kill", "1")
+    }
+
+    /// Waits until `cgroup.events` says `populated 0`; `false` on timeout.
+    ///
+    /// A missing `cgroup.events` (the group is gone) counts as empty.
+    /// A zero `timeout` checks once.
+    ///
+    /// # Errors
+    /// Fails if `cgroup.events` cannot be read.
+    pub fn wait_empty(&self, timeout: Duration) -> io::Result<bool> {
+        let deadline = Instant::now() + timeout;
+        let mut pause = Duration::from_millis(10);
+        loop {
+            let empty = match read_optional(&self.path.join("cgroup.events"))? {
+                None => true,
+                Some(text) => text.lines().any(|l| l.trim() == "populated 0"),
+            };
+            let now = Instant::now();
+            if empty {
+                return Ok(true);
+            }
+            if now >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(pause.min(deadline - now));
+            pause = (pause * 2).min(Duration::from_millis(100));
+        }
+    }
+
+    /// Number of OOM kills (`oom_kill` in `memory.events`); 0 if the file is missing.
+    ///
+    /// # Errors
+    /// Fails on read errors or a malformed number.
+    pub fn oom_kills(&self) -> io::Result<u64> {
+        match read_optional(&self.path.join("memory.events"))? {
+            None => Ok(0),
+            Some(text) => Ok(flat_value(&text, "oom_kill")?.unwrap_or(0)),
+        }
+    }
+
+    /// Memory in use by the job, `anon + shmem` of `memory.stat`; `None` if unavailable.
+    ///
+    /// # Errors
+    /// Fails on read errors or a malformed number.
+    pub fn sample_mem_bytes(&self) -> io::Result<Option<u64>> {
+        let Some(text) = read_optional(&self.path.join("memory.stat"))? else {
+            return Ok(None);
+        };
+        let anon = flat_value(&text, "anon")?;
+        let shmem = flat_value(&text, "shmem")?;
+        Ok(match (anon, shmem) {
+            (None, None) => None,
+            (a, s) => Some(a.unwrap_or(0).saturating_add(s.unwrap_or(0))),
+        })
+    }
+
+    /// Removes the group directory, retrying briefly while it is busy; a missing one is fine.
+    ///
+    /// # Errors
+    /// Fails if `rmdir` keeps failing.
+    pub fn remove(self) -> io::Result<()> {
+        const EBUSY: i32 = 16;
+        const ATTEMPTS: u32 = 20;
+        for attempt in 1..=ATTEMPTS {
+            match fs::remove_dir(&self.path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) if e.raw_os_error() == Some(EBUSY) && attempt < ATTEMPTS => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("{}: {e}", self.path.display()),
+                    ));
+                }
+            }
+        }
+        unreachable!("the last attempt returns")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    const BOTH: Controllers = Controllers {
+        cpuset: true,
+        memory: true,
+    };
+
+    fn read(p: &Path) -> String {
+        fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn format_cpu_list_ranges() {
+        assert_eq!(format_cpu_list(&[]), "");
+        assert_eq!(format_cpu_list(&[5]), "5");
+        assert_eq!(format_cpu_list(&[0, 1, 2, 3, 8]), "0-3,8");
+        assert_eq!(format_cpu_list(&[3, 1, 2]), "1-3");
+        assert_eq!(format_cpu_list(&[2, 2, 3]), "2-3");
+    }
+
+    #[test]
+    fn create_writes_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = JobCgroup::create(tmp.path(), "abc", &[0, 1, 4], Some(64), BOTH).unwrap();
+        let dir = tmp.path().join("job-abc");
+        assert_eq!(read(&dir.join("cpuset.cpus")), "0-1,4");
+        assert_eq!(read(&dir.join("memory.max")), "67108864");
+        assert_eq!(read(&dir.join("memory.swap.max")), "0");
+        assert_eq!(read(&dir.join("memory.oom.group")), "1");
+        assert_eq!(g.procs_path(), dir.join("cgroup.procs"));
+    }
+
+    #[test]
+    fn create_large_limit_does_not_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        JobCgroup::create(tmp.path(), "big", &[0], Some(u32::MAX), BOTH).unwrap();
+        let expected = u64::from(u32::MAX) * 1024 * 1024;
+        assert_eq!(
+            read(&tmp.path().join("job-big/memory.max")),
+            expected.to_string()
+        );
+    }
+
+    #[test]
+    fn create_skips_unavailable_controllers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let none = Controllers {
+            cpuset: false,
+            memory: false,
+        };
+        JobCgroup::create(tmp.path(), "a", &[0], Some(64), none).unwrap();
+        assert_eq!(fs::read_dir(tmp.path().join("job-a")).unwrap().count(), 0);
+
+        let cpuset_only = Controllers {
+            cpuset: true,
+            memory: false,
+        };
+        JobCgroup::create(tmp.path(), "c", &[0], Some(64), cpuset_only).unwrap();
+        assert!(tmp.path().join("job-c/cpuset.cpus").exists());
+        assert!(!tmp.path().join("job-c/memory.max").exists());
+
+        JobCgroup::create(tmp.path(), "b", &[0], None, BOTH).unwrap();
+        let b = tmp.path().join("job-b");
+        assert!(!b.join("memory.max").exists());
+        assert_eq!(read(&b.join("memory.swap.max")), "0");
+        assert_eq!(read(&b.join("memory.oom.group")), "1");
+    }
+
+    #[test]
+    fn create_rejects_existing_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        JobCgroup::create(tmp.path(), "abc", &[0], None, BOTH).unwrap();
+        let err = JobCgroup::create(tmp.path(), "abc", &[0], None, BOTH).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn create_fails_for_missing_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_root = tmp.path().join("nope");
+        assert!(JobCgroup::create(&missing_root, "x", &[0], None, BOTH).is_err());
+        assert!(!missing_root.exists());
+    }
+
+    #[test]
+    fn unsafe_job_ids_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        for id in ["../x", "a/b", "", "a.b", "a b", "é"] {
+            let err = JobCgroup::create(&root, id, &[0], None, BOTH).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{id:?}");
+            assert!(JobCgroup::open(&root, id).is_none(), "{id:?}");
+        }
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn open_finds_only_existing_groups() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(JobCgroup::open(tmp.path(), "abc").is_none());
+        JobCgroup::create(tmp.path(), "abc", &[0], None, BOTH).unwrap();
+        assert!(JobCgroup::open(tmp.path(), "abc").is_some());
+    }
+
+    #[test]
+    fn oom_kills_parses_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = JobCgroup::create(
+            tmp.path(),
+            "abc",
+            &[0],
+            None,
+            Controllers {
+                cpuset: false,
+                memory: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(g.oom_kills().unwrap(), 0);
+        let events = tmp.path().join("job-abc/memory.events");
+        fs::write(
+            &events,
+            "low 0\nhigh 0\nmax 22\noom 1\noom_kill 4\noom_group_kill 1\n",
+        )
+        .unwrap();
+        assert_eq!(g.oom_kills().unwrap(), 4);
+        fs::write(&events, "oom_group_kill 7\n").unwrap();
+        assert_eq!(g.oom_kills().unwrap(), 0);
+        fs::write(&events, "oom_kill x\n").unwrap();
+        assert_eq!(g.oom_kills().unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn sample_adds_anon_and_shmem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = JobCgroup::create(
+            tmp.path(),
+            "abc",
+            &[0],
+            None,
+            Controllers {
+                cpuset: false,
+                memory: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(g.sample_mem_bytes().unwrap(), None);
+        let stat = tmp.path().join("job-abc/memory.stat");
+        fs::write(&stat, "anon 1000\nanon_thp 99999\nfile 5000\nshmem 24\n").unwrap();
+        assert_eq!(g.sample_mem_bytes().unwrap(), Some(1024));
+        fs::write(&stat, "anon 1000\nfile 5000\n").unwrap();
+        assert_eq!(g.sample_mem_bytes().unwrap(), Some(1000));
+        fs::write(&stat, "file 5000\nanon_thp 1\n").unwrap();
+        assert_eq!(g.sample_mem_bytes().unwrap(), None);
+        fs::write(&stat, "anon -1\n").unwrap();
+        assert_eq!(
+            g.sample_mem_bytes().unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn wait_empty_reads_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = JobCgroup::create(
+            tmp.path(),
+            "abc",
+            &[0],
+            None,
+            Controllers {
+                cpuset: false,
+                memory: false,
+            },
+        )
+        .unwrap();
+        let events = tmp.path().join("job-abc/cgroup.events");
+        fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+        assert!(!g.wait_empty(Duration::ZERO).unwrap());
+        assert!(!g.wait_empty(Duration::from_millis(50)).unwrap());
+        fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+        assert!(g.wait_empty(Duration::from_millis(50)).unwrap());
+    }
+
+    #[test]
+    fn wait_empty_missing_events_counts_as_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = JobCgroup::create(
+            tmp.path(),
+            "abc",
+            &[0],
+            None,
+            Controllers {
+                cpuset: false,
+                memory: false,
+            },
+        )
+        .unwrap();
+        assert!(g.wait_empty(Duration::ZERO).unwrap());
+    }
+
+    #[test]
+    fn wait_empty_sees_a_later_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = JobCgroup::create(
+            tmp.path(),
+            "abc",
+            &[0],
+            None,
+            Controllers {
+                cpuset: false,
+                memory: false,
+            },
+        )
+        .unwrap();
+        let events = tmp.path().join("job-abc/cgroup.events");
+        fs::write(&events, "populated 1\n").unwrap();
+        let t = std::thread::spawn({
+            let events = events.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(60));
+                fs::write(events, "populated 0\n").unwrap();
+            }
+        });
+        assert!(g.wait_empty(Duration::from_secs(5)).unwrap());
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn kill_writes_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = JobCgroup::create(
+            tmp.path(),
+            "abc",
+            &[0],
+            None,
+            Controllers {
+                cpuset: false,
+                memory: false,
+            },
+        )
+        .unwrap();
+        g.kill().unwrap();
+        assert_eq!(read(&tmp.path().join("job-abc/cgroup.kill")), "1");
+    }
+
+    #[test]
+    fn remove_deletes_empty_directory_and_tolerates_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = JobCgroup::create(
+            tmp.path(),
+            "abc",
+            &[0],
+            None,
+            Controllers {
+                cpuset: false,
+                memory: false,
+            },
+        )
+        .unwrap();
+        let g2 = JobCgroup::open(tmp.path(), "abc").unwrap();
+        g.remove().unwrap();
+        assert!(!tmp.path().join("job-abc").exists());
+        g2.remove().unwrap();
+    }
+
+    #[test]
+    fn list_job_groups_returns_sorted_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        for d in ["job-bbb", "job-aaa", "supervisor", "holder"] {
+            fs::create_dir(tmp.path().join(d)).unwrap();
+        }
+        fs::write(tmp.path().join("job-file"), "").unwrap();
+        assert_eq!(list_job_groups(tmp.path()).unwrap(), ["aaa", "bbb"]);
+    }
+
+    #[test]
+    fn job_group_name_prefixes() {
+        assert_eq!(job_group_name("abc"), "job-abc");
+    }
+
+    #[test]
+    fn prepare_root_errors_without_a_cgroup() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(prepare_root(&tmp.path().join("missing")).is_err());
+        assert!(prepare_root(tmp.path()).is_err());
+        assert!(!tmp.path().join(SUPERVISOR_GROUP).exists());
+    }
+
+    #[test]
+    fn prepare_root_creates_supervisor_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("cgroup.subtree_control"), "cpuset memory").unwrap();
+        prepare_root(tmp.path()).unwrap();
+        assert!(tmp.path().join(SUPERVISOR_GROUP).is_dir());
+        prepare_root(tmp.path()).unwrap();
+    }
+
+    #[test]
+    fn parse_controllers_matches_whole_words() {
+        let c = |cpuset, memory| Controllers { cpuset, memory };
+        assert_eq!(parse_controllers("cpuset memory"), c(true, true));
+        assert_eq!(parse_controllers("memory"), c(false, true));
+        assert_eq!(parse_controllers("cpu io memory pids\n"), c(false, true));
+        assert_eq!(parse_controllers(""), c(false, false));
+        assert_eq!(parse_controllers("cpuset.foo"), c(false, false));
+        assert_eq!(parse_controllers("memory_x cpuset"), c(true, false));
+    }
+}
