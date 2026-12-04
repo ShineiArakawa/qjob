@@ -9,7 +9,6 @@ publish = false
 workspace = true
 
 [dependencies]
-shlex.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

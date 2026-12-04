@@ -82,10 +82,75 @@ pub fn parse_script(path: &Path, overrides: &[String]) -> Result<Directives, Dir
 /// [`DirectiveError::Invalid`] for a malformed directive.
 pub fn parse_text(text: &str, overrides: &[String]) -> Result<Directives, DirectiveError> {
     let combined = extract_directive_lines(text).join(" ");
-    let mut argv = shlex::split(&combined)
-        .ok_or_else(|| DirectiveError::Invalid("No closing quotation".to_owned()))?;
+    let mut argv = split_words(&combined)?;
     argv.extend(overrides.iter().cloned());
     parse_argv(&argv)
+}
+
+/// Splits text into words exactly like Python's `shlex.split(s)` (POSIX mode, no comments).
+fn split_words(s: &str) -> Result<Vec<String>, DirectiveError> {
+    let is_space = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n');
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if is_space(c) => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\\' => {
+                let escaped = chars
+                    .next()
+                    .ok_or_else(|| invalid("No escaped character"))?;
+                word.push(escaped);
+                in_word = true;
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => word.push(c),
+                        None => return Err(invalid("No closing quotation")),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(e @ ('"' | '\\')) => word.push(e),
+                            Some(e) => {
+                                word.push('\\');
+                                word.push(e);
+                            }
+                            None => return Err(invalid("No escaped character")),
+                        },
+                        Some(c) => word.push(c),
+                        None => return Err(invalid("No closing quotation")),
+                    }
+                }
+            }
+            c => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+fn invalid(message: &str) -> DirectiveError {
+    DirectiveError::Invalid(message.to_owned())
 }
 
 /// Collects the arguments of `#QJOB` lines in the leading comment block.
@@ -611,6 +676,88 @@ mod tests {
         fn returns_job_directives() {
             let d: Directives = parse(PLAIN);
             assert_eq!(d, Directives::default());
+        }
+    }
+
+    mod tokenizer {
+        use super::*;
+        use rstest::rstest;
+
+        /// Expected values come from `python3 -I -c 'import shlex,sys; print(shlex.split(sys.argv[1]))'`.
+        #[rstest]
+        #[case(r"--name #1 --cpus 4", &["--name", "#1", "--cpus", "4"])]
+        #[case(r"--cpus 2 #x --gpus 1", &["--cpus", "2", "#x", "--gpus", "1"])]
+        #[case(r#"--name "a b""#, &["--name", "a b"])]
+        #[case(r#"--name 'a "b"'"#, &["--name", r#"a "b""#])]
+        #[case(r#"--name "a\$b""#, &["--name", r"a\$b"])]
+        #[case(r"--name a\ b", &["--name", "a b"])]
+        #[case(r#"--name """#, &["--name", ""])]
+        #[case(r#""a\\b" x"#, &[r"a\b", "x"])]
+        #[case(r#""a\"b""#, &[r#"a"b"#])]
+        #[case(r#"a"b c"d"#, &["ab cd"])]
+        #[case("a'b c'd", &["ab cd"])]
+        #[case("a\\\nb", &["a\nb"])]
+        #[case("  x\ty  ", &["x", "y"])]
+        #[case(r#""a\nb""#, &[r"a\nb"])]
+        #[case("", &[])]
+        fn matches_python(#[case] input: &str, #[case] expected: &[&str]) {
+            assert_eq!(split_words(input).unwrap(), expected);
+        }
+
+        #[rstest]
+        #[case(r"a\", "No escaped character")]
+        #[case(r#""a\"#, "No escaped character")]
+        #[case(r#""abc"#, "No closing quotation")]
+        #[case("'abc", "No closing quotation")]
+        fn errors_match_python(#[case] input: &str, #[case] message: &str) {
+            assert_eq!(split_words(input).unwrap_err().to_string(), message);
+        }
+    }
+
+    mod quoting_in_scripts {
+        use super::*;
+
+        #[test]
+        fn hash_token_is_a_value_not_a_comment() {
+            let d = parse("#QJOB --name #1\n#QJOB --cpus 4\npython x.py\n");
+            assert_eq!((d.name.as_deref(), d.cpus), (Some("#1"), 4));
+        }
+
+        #[test]
+        fn hash_token_is_an_unexpected_token() {
+            assert_eq!(
+                parse_err("#QJOB --cpus 2 #x\n#QJOB --gpus 1\npython x.py\n"),
+                "Unexpected token: '#x'"
+            );
+        }
+
+        #[test]
+        fn lines_are_joined() {
+            let d = parse("#QJOB --cpus 2\n#QJOB --gpus 1\npython x.py\n");
+            assert_eq!((d.cpus, d.gpus), (2, 1));
+        }
+
+        #[test]
+        fn quoted_names() {
+            assert_eq!(parse("#QJOB --name \"a b\"\n").name.as_deref(), Some("a b"));
+            assert_eq!(
+                parse("#QJOB --name 'a \"b\"'\n").name.as_deref(),
+                Some("a \"b\"")
+            );
+            assert_eq!(
+                parse("#QJOB --name \"a\\$b\"\n").name.as_deref(),
+                Some("a\\$b")
+            );
+            assert_eq!(parse("#QJOB --name a\\ b\n").name.as_deref(), Some("a b"));
+            assert_eq!(parse("#QJOB --name \"\"\n").name.as_deref(), Some(""));
+        }
+
+        #[test]
+        fn trailing_backslash() {
+            assert_eq!(
+                parse_err("#QJOB --name a\\\npython x.py\n"),
+                "No escaped character"
+            );
         }
     }
 
