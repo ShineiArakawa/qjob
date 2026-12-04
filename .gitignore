@@ -11,3 +11,6 @@
 
 # Snapshot review leftovers
 *.snap.new
+
+# Development environment
+/.dev/

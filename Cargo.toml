@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "signal", "process", "fs", "sync"] }
+axum = "0.8"
+tower-http = { version = "0.7", features = ["trace"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
+utoipa = { version = "6", features = ["axum_extras"] }
+utoipa-axum = "0.3"
+utoipa-scalar = { version = "0.4", features = ["axum"] }
+problem_details = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "macros", "migrate", "derive"] }
+jiff = { version = "1.1", features = ["serde"] }
+jiff-sqlx = { version = "1.0", features = ["postgres"] }
+nix = { version = "0.32", features = ["fs", "process", "signal", "sched", "user", "resource"] }
+sd-notify = "0.5"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+clap_complete = "4.6"
+shlex = "2"
+ratatui = "0.30"
+crossterm = "0.29"
+comfy-table = "8"
+dotenvy = "0.15"
+petname = "3.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-journald = "0.3"
+thiserror = "2.0"
+anyhow = "1.0"
+getrandom = "0.4"
+sha2 = "0.11"
+rstest = "0.29"
+insta = "1.49"
+proptest = "1.12"
+tempfile = "3.27"
+rcgen = "0.14"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Pinned up front; later tasks adopt them one by one.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
