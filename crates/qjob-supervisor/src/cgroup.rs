@@ -156,8 +156,9 @@ pub struct JobCgroup {
 impl JobCgroup {
     /// Creates `root/job-<id>` and writes the CPU and memory limits.
     ///
-    /// Limits of a controller that is not in `ctl` are skipped. `memory.max` is written
-    /// only when `mem_limit_mb` is set; `memory.swap.max` is 0 and `memory.oom.group` is 1.
+    /// Limits of a controller that is not in `ctl` are skipped. The memory settings are
+    /// written only when `mem_limit_mb` is set: `memory.max`, `memory.swap.max` = 0 and
+    /// `memory.oom.group` = 1. Without a limit the group gets no memory setting at all.
     ///
     /// # Errors
     /// `InvalidInput` for an id that is empty or not ASCII alphanumeric, `AlreadyExists` if
@@ -195,10 +196,8 @@ impl JobCgroup {
         if ctl.cpuset {
             self.write("cpuset.cpus", &format_cpu_list(cpus))?;
         }
-        if ctl.memory {
-            if let Some(mb) = mem_limit_mb {
-                self.write("memory.max", &(u64::from(mb) * 1024 * 1024).to_string())?;
-            }
+        if let (true, Some(mb)) = (ctl.memory, mem_limit_mb) {
+            self.write("memory.max", &(u64::from(mb) * 1024 * 1024).to_string())?;
             self.write("memory.swap.max", "0")?;
             self.write("memory.oom.group", "1")?;
         }
@@ -381,9 +380,9 @@ mod tests {
 
         JobCgroup::create(tmp.path(), "b", &[0], None, BOTH).unwrap();
         let b = tmp.path().join("job-b");
-        assert!(!b.join("memory.max").exists());
-        assert_eq!(read(&b.join("memory.swap.max")), "0");
-        assert_eq!(read(&b.join("memory.oom.group")), "1");
+        for f in ["memory.max", "memory.swap.max", "memory.oom.group"] {
+            assert!(!b.join(f).exists(), "{f}");
+        }
     }
 
     #[test]
