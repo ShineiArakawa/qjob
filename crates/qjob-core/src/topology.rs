@@ -176,6 +176,25 @@ pub(crate) mod fixtures {
         topo
     }
 
+    /// Three nodes without SMT; node `i` holds CPUs `16i..16i+16` and GPUs `2i`, `2i + 1`.
+    ///
+    /// Nodes 1 and 2 are both 21 from node 0 but 31 from each other.
+    pub(crate) fn three_node() -> Topology {
+        let rows = [[10, 21, 21], [21, 10, 31], [21, 31, 10]];
+        Topology {
+            nodes: (0u32..)
+                .zip(rows)
+                .map(|(id, row)| NumaNode {
+                    id,
+                    cores: (16 * id..16 * (id + 1)).map(|cpu| vec![cpu]).collect(),
+                    gpus: vec![2 * id, 2 * id + 1],
+                    distances: (0u32..).zip(row).collect(),
+                })
+                .collect(),
+            floating_gpus: Vec::new(),
+        }
+    }
+
     /// One node of 4 cores × 2 threads (core `i` holds CPUs `i` and `i + 4`), no GPUs.
     pub(crate) fn smt_single() -> Topology {
         Topology {

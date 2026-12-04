@@ -292,7 +292,16 @@ mod tests {
     use super::*;
     use crate::gpu_blocks::find_contiguous_block;
     use crate::topology::Topology;
-    use crate::topology::fixtures::{smt_single, two_socket, two_socket_swapped};
+    use crate::topology::fixtures::{smt_single, three_node, two_socket, two_socket_swapped};
+
+    /// `topo` with `gpu` detached from its node and floating.
+    fn with_floating(mut topo: Topology, gpu: u32) -> Topology {
+        for node in &mut topo.nodes {
+            node.gpus.retain(|&attached| attached != gpu);
+        }
+        topo.floating_gpus.push(gpu);
+        topo
+    }
 
     fn all_cpus(topo: &Topology) -> BTreeSet<u32> {
         topo.nodes
@@ -364,6 +373,69 @@ mod tests {
     )]
     #[case::too_many_cpus(two_socket(), Some((0..=3).collect()), None, (5, 0), None)]
     #[case::no_gpu_run(two_socket(), None, Some(vec![0, 2, 4]), (1, 2), None)]
+    #[case::spill_prefers_freer_of_equally_near(
+        three_node(),
+        Some((0..=19).chain(32..=41).collect()),
+        Some(vec![0]),
+        (20, 1),
+        Some((vec![0], (0..=15).chain(32..=35).collect()))
+    )]
+    #[case::spill_tie_goes_to_lower_id(
+        three_node(),
+        Some((0..=21).chain(32..=37).collect()),
+        Some(vec![0]),
+        (20, 1),
+        Some((vec![0], (0..=19).collect()))
+    )]
+    #[case::spill_prefers_nearer_over_freer(
+        three_node(),
+        Some((0..=3).chain(16..=47).collect()),
+        Some(vec![2]),
+        (20, 1),
+        Some((vec![2], (0..=3).chain(16..=31).collect()))
+    )]
+    #[case::cpu_only_grows_from_freest_by_distance(
+        three_node(),
+        Some((0..=7).chain(16..=27).chain(32..=47).collect()),
+        None,
+        (20, 0),
+        Some((vec![], (0..=3).chain(32..=47).collect()))
+    )]
+    #[case::cpu_only_growth_prefers_freer_of_equally_near(
+        three_node(),
+        Some((0..=19).chain(32..=41).collect()),
+        None,
+        (20, 0),
+        Some((vec![], (0..=15).chain(32..=35).collect()))
+    )]
+    #[case::cpu_only_growth_tie_goes_to_lower_id(
+        three_node(),
+        Some((0..=21).chain(32..=37).collect()),
+        None,
+        (20, 0),
+        Some((vec![], (0..=19).collect()))
+    )]
+    #[case::top_up_within_window(
+        two_socket(),
+        Some((0..=1).chain(48..=95).collect()),
+        Some(vec![3, 4]),
+        (10, 2),
+        Some((vec![3, 4], (0..=1).chain(48..=55).collect()))
+    )]
+    #[case::top_up_within_window_before_other_nodes(
+        three_node(),
+        Some((0..=1).chain(16..=47).collect()),
+        Some(vec![1, 2]),
+        (10, 2),
+        Some((vec![1, 2], (0..=1).chain(16..=23).collect()))
+    )]
+    #[case::mixed_window_with_floating_gpu(
+        with_floating(two_socket(), 3),
+        None,
+        Some(vec![3, 4]),
+        (10, 2),
+        Some((vec![3, 4], (48..=57).collect()))
+    )]
     fn places_by_the_rules(
         #[case] topo: Topology,
         #[case] free_cpus: Option<Vec<u32>>,
