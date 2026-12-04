@@ -15,5 +15,6 @@ export DATABASE_URL
 export SQLX_OFFLINE=true
 
 cargo fmt --check
+"$ROOT/scripts/sqlx-prepare.sh" --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

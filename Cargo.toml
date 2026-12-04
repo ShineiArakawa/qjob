@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.100"
 
 [workspace.dependencies]
+qjob-core = { path = "crates/qjob-core" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "signal", "process", "fs", "sync"] }
 axum = "0.8"
 tower-http = { version = "0.7", features = ["trace"] }

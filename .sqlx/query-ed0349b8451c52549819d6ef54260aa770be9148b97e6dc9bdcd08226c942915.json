@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE qjob.jobs SET status = 'cancelled', finished_at = $2\n         WHERE id = $1 AND status = 'queued'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ed0349b8451c52549819d6ef54260aa770be9148b97e6dc9bdcd08226c942915"
+}

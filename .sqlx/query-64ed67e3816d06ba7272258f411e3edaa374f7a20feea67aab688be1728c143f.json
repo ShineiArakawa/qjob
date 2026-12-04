@@ -1,0 +1,272 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, username, name, script_path, workdir, status, fail_reason,\n               req_cpus, req_gpus, req_mem_mb, walltime_sec, priority,\n               submitted_at AS \"submitted_at: jiff_sqlx::Timestamp\",\n               started_at AS \"started_at?: jiff_sqlx::Timestamp\",\n               finished_at AS \"finished_at?: jiff_sqlx::Timestamp\",\n               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr\n               FROM qjob.jobs\n               WHERE ($1::text IS NULL OR username = $1)\n                 AND ($2::text[] IS NULL OR status = ANY($2))\n                 AND ($3::timestamptz IS NULL OR submitted_at >= $3)\n               ORDER BY username ASC, submitted_at DESC LIMIT $4 OFFSET $5",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "username",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "username"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "script_path",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "script_path"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "workdir",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "workdir"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "fail_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "fail_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "req_cpus",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "req_cpus"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "req_gpus",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "req_gpus"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "req_mem_mb",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "req_mem_mb"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "walltime_sec",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "walltime_sec"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "priority",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "priority"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "submitted_at: jiff_sqlx::Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "submitted_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "started_at?: jiff_sqlx::Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "finished_at?: jiff_sqlx::Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "exit_code",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "exit_code"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "assigned_cpus",
+        "type_info": "Int4Array",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "assigned_cpus"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "assigned_gpus",
+        "type_info": "Int4Array",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "assigned_gpus"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "peak_mem_mb",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "peak_mem_mb"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "log_stdout",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "log_stdout"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "log_stderr",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "log_stderr"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Timestamptz",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "64ed67e3816d06ba7272258f411e3edaa374f7a20feea67aab688be1728c143f"
+}

@@ -1,0 +1,822 @@
+//! Queries for tokens, resources and jobs against a throwaway database.
+
+use jiff::Timestamp;
+use qjob_core::job::{FailReason, JobId, JobStatus};
+use qjob_db::{
+    Finalization, JobFilter, JobRow, JobSort, NewJob, ResourceRow, active_jobs, finalize_job,
+    get_job, get_resources, insert_job, insert_token, list_jobs, lock_job, lock_resources,
+    mark_cancelled_queued, mark_cancelling, mark_running, migrate, queued_jobs, update_resources,
+    user_for_token_hash,
+};
+use sqlx::PgPool;
+
+fn ts(s: &str) -> Timestamp {
+    s.parse().unwrap()
+}
+
+fn new_job(user: &str) -> NewJob {
+    NewJob {
+        id: JobId::generate(),
+        username: user.to_owned(),
+        name: None,
+        script_path: "/tmp/job.sh".to_owned(),
+        workdir: None,
+        req_cpus: 1,
+        req_gpus: 0,
+        req_mem_mb: 512,
+        walltime_sec: None,
+        priority: 50,
+        log_stdout: None,
+        log_stderr: None,
+    }
+}
+
+async fn insert(pool: &PgPool, job: NewJob) -> JobRow {
+    insert_job(pool, &job).await.unwrap()
+}
+
+/// Inserts a job and forces its status and timestamps, bypassing the state machine.
+async fn seed(
+    pool: &PgPool,
+    user: &str,
+    priority: u8,
+    status: JobStatus,
+    submitted: &str,
+    started: Option<&str>,
+    finished: Option<&str>,
+) -> JobId {
+    let mut job = new_job(user);
+    job.priority = priority;
+    let id = insert(pool, job).await.id;
+    sqlx::query(
+        "UPDATE qjob.jobs SET status = $2, submitted_at = $3::timestamptz, \
+         started_at = $4::timestamptz, finished_at = $5::timestamptz WHERE id = $1",
+    )
+    .bind(id.as_str())
+    .bind(status.as_str())
+    .bind(submitted)
+    .bind(started)
+    .bind(finished)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+fn filter(sort: JobSort) -> JobFilter {
+    JobFilter {
+        user: None,
+        states: None,
+        since: None,
+        sort,
+        limit: 100,
+        offset: 0,
+    }
+}
+
+async fn ids(pool: &PgPool, f: &JobFilter) -> Vec<JobId> {
+    list_jobs(pool, f)
+        .await
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|j| j.id)
+        .collect()
+}
+
+#[sqlx::test(migrations = false)]
+async fn insert_job_round_trips_all_fields(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let new = NewJob {
+        id: JobId::generate(),
+        username: "alice".to_owned(),
+        name: Some("test-job".to_owned()),
+        script_path: "/home/user/train.sh".to_owned(),
+        workdir: Some("/home/user".to_owned()),
+        req_cpus: 4,
+        req_gpus: 1,
+        req_mem_mb: 8192,
+        walltime_sec: Some(3600),
+        priority: 80,
+        log_stdout: Some("/logs/out".to_owned()),
+        log_stderr: Some("/logs/err".to_owned()),
+    };
+    let inserted = insert_job(&pool, &new).await.unwrap();
+    let got = get_job(&pool, &new.id).await.unwrap().unwrap();
+    for job in [&inserted, &got] {
+        assert_eq!(job.id, new.id);
+        assert_eq!(job.username, "alice");
+        assert_eq!(job.name.as_deref(), Some("test-job"));
+        assert_eq!(job.script_path, "/home/user/train.sh");
+        assert_eq!(job.workdir.as_deref(), Some("/home/user"));
+        assert_eq!((job.req_cpus, job.req_gpus, job.req_mem_mb), (4, 1, 8192));
+        assert_eq!(job.walltime_sec, Some(3600));
+        assert_eq!(job.priority, 80);
+        assert_eq!(job.log_stdout.as_deref(), Some("/logs/out"));
+        assert_eq!(job.log_stderr.as_deref(), Some("/logs/err"));
+        assert_eq!(job.status, JobStatus::Queued);
+        assert_eq!(job.fail_reason, None);
+        assert_eq!(job.started_at, None);
+        assert_eq!(job.finished_at, None);
+        assert_eq!(job.exit_code, None);
+        assert_eq!(job.peak_mem_mb, None);
+        assert!(job.assigned_cpus.is_empty() && job.assigned_gpus.is_empty());
+    }
+    assert_eq!(inserted.submitted_at, got.submitted_at);
+    assert!(got.submitted_at > ts("2020-01-01T00:00:00Z"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn insert_job_keeps_optional_fields_empty(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let job = insert(&pool, new_job("bob")).await;
+    assert_eq!(job.name, None);
+    assert_eq!(job.walltime_sec, None);
+    assert_eq!(job.workdir, None);
+}
+
+#[sqlx::test(migrations = false)]
+async fn get_job_returns_none_for_unknown_id(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    assert!(get_job(&pool, &JobId::generate()).await.unwrap().is_none());
+}
+
+#[sqlx::test(migrations = false)]
+async fn mark_running_stores_assignment_in_order_once(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let id = insert(&pool, new_job("alice")).await.id;
+    let started = ts("2026-01-02T03:04:05Z");
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        mark_running(&mut tx, &id, &[3, 1], &[0], started)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !mark_running(&mut tx, &id, &[5], &[], started)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let job = get_job(&pool, &id).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Running);
+    assert_eq!(job.assigned_cpus, vec![3, 1]);
+    assert_eq!(job.assigned_gpus, vec![0]);
+    assert_eq!(job.started_at, Some(started));
+}
+
+#[sqlx::test(migrations = false)]
+async fn mark_cancelling_only_affects_running(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let queued = insert(&pool, new_job("a")).await.id;
+    let running = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Running,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    assert!(!mark_cancelling(&mut tx, &queued).await.unwrap());
+    assert!(mark_cancelling(&mut tx, &running).await.unwrap());
+    assert!(!mark_cancelling(&mut tx, &running).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(
+        get_job(&pool, &queued).await.unwrap().unwrap().status,
+        JobStatus::Queued
+    );
+    assert_eq!(
+        get_job(&pool, &running).await.unwrap().unwrap().status,
+        JobStatus::Cancelling
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn mark_cancelled_queued_only_affects_queued(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let queued = insert(&pool, new_job("a")).await.id;
+    let running = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Running,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let now = ts("2026-02-03T04:05:06Z");
+    let mut tx = pool.begin().await.unwrap();
+    assert!(!mark_cancelled_queued(&mut tx, &running, now).await.unwrap());
+    assert!(mark_cancelled_queued(&mut tx, &queued, now).await.unwrap());
+    assert!(!mark_cancelled_queued(&mut tx, &queued, now).await.unwrap());
+    tx.commit().await.unwrap();
+    let job = get_job(&pool, &queued).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Cancelled);
+    assert_eq!(job.finished_at, Some(now));
+    let job = get_job(&pool, &running).await.unwrap().unwrap();
+    assert_eq!((job.status, job.finished_at), (JobStatus::Running, None));
+}
+
+fn failure() -> Finalization {
+    Finalization {
+        status: JobStatus::Failed,
+        fail_reason: Some(FailReason::Oom),
+        exit_code: Some(137),
+        finished_at: ts("2026-03-04T05:06:07Z"),
+        peak_mem_mb: Some(2048),
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn finalize_job_affects_only_running_and_cancelling(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let fin = failure();
+    for status in [
+        JobStatus::Queued,
+        JobStatus::Done,
+        JobStatus::Failed,
+        JobStatus::Cancelled,
+    ] {
+        let id = seed(&pool, "a", 50, status, "2026-01-01T00:00:00Z", None, None).await;
+        let before = get_job(&pool, &id).await.unwrap().unwrap();
+        assert!(!finalize_job(&pool, &id, &fin).await.unwrap(), "{status:?}");
+        let after = get_job(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(format!("{before:?}"), format!("{after:?}"));
+    }
+    for status in [JobStatus::Running, JobStatus::Cancelling] {
+        let id = seed(&pool, "a", 50, status, "2026-01-01T00:00:00Z", None, None).await;
+        assert!(finalize_job(&pool, &id, &fin).await.unwrap(), "{status:?}");
+        let job = get_job(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.fail_reason, Some(FailReason::Oom));
+        assert_eq!(job.exit_code, Some(137));
+        assert_eq!(job.finished_at, Some(fin.finished_at));
+        assert_eq!(job.peak_mem_mb, Some(2048));
+        assert!(!finalize_job(&pool, &id, &fin).await.unwrap());
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn finalize_job_keeps_the_assignment_history(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let id = insert(&pool, new_job("a")).await.id;
+    let started = ts("2026-01-01T01:00:00Z");
+    let mut tx = pool.begin().await.unwrap();
+    mark_running(&mut tx, &id, &[3, 1], &[2, 0], started)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let fin = Finalization {
+        status: JobStatus::Done,
+        fail_reason: None,
+        exit_code: Some(0),
+        finished_at: ts("2026-01-01T02:00:00Z"),
+        peak_mem_mb: None,
+    };
+    assert!(finalize_job(&pool, &id, &fin).await.unwrap());
+    let job = get_job(&pool, &id).await.unwrap().unwrap();
+    assert_eq!(job.assigned_cpus, vec![3, 1]);
+    assert_eq!(job.assigned_gpus, vec![2, 0]);
+    assert_eq!(job.started_at, Some(started));
+    assert_eq!(job.peak_mem_mb, None);
+}
+
+#[sqlx::test(migrations = false)]
+async fn lock_job_returns_row_or_none(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let id = insert(&pool, new_job("a")).await.id;
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(lock_job(&mut tx, &id).await.unwrap().unwrap().id, id);
+    assert!(
+        lock_job(&mut tx, &JobId::generate())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn queued_jobs_returns_only_queued_oldest_first(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let late = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Queued,
+        "2026-01-02T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let early = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Queued,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    for status in [JobStatus::Running, JobStatus::Cancelling, JobStatus::Done] {
+        seed(&pool, "a", 50, status, "2026-01-01T12:00:00Z", None, None).await;
+    }
+    let got: Vec<JobId> = queued_jobs(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|j| j.id)
+        .collect();
+    assert_eq!(got, vec![early, late]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn active_jobs_returns_running_and_cancelling_only(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let running = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Running,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let cancelling = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Cancelling,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    for status in [
+        JobStatus::Queued,
+        JobStatus::Done,
+        JobStatus::Failed,
+        JobStatus::Cancelled,
+    ] {
+        seed(&pool, "a", 50, status, "2026-01-01T00:00:00Z", None, None).await;
+    }
+    let mut got: Vec<JobId> = active_jobs(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|j| j.id)
+        .collect();
+    got.sort();
+    let mut want = vec![running, cancelling];
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[sqlx::test(migrations = false)]
+async fn active_jobs_ignores_queued_jobs_added_later(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Queued,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let before = active_jobs(&pool).await.unwrap().len();
+    seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Queued,
+        "2026-01-02T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(active_jobs(&pool).await.unwrap().len(), before);
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_sort_submitted_is_newest_first(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let a = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Queued,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let b = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Queued,
+        "2026-01-03T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let c = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Queued,
+        "2026-01-02T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ids(&pool, &filter(JobSort::Submitted)).await, vec![b, c, a]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_sort_started_is_descending_nulls_last_then_newest_submitted(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let s = "2026-01-05T00:00:00Z";
+    let old = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Running,
+        "2026-01-01T00:00:00Z",
+        Some("2026-01-02T00:00:00Z"),
+        None,
+    )
+    .await;
+    let new = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Running,
+        "2026-01-01T00:00:00Z",
+        Some("2026-01-04T00:00:00Z"),
+        None,
+    )
+    .await;
+    let tie_early = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Running,
+        "2026-01-02T00:00:00Z",
+        Some(s),
+        None,
+    )
+    .await;
+    let tie_late = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Running,
+        "2026-01-03T00:00:00Z",
+        Some(s),
+        None,
+    )
+    .await;
+    let null_early = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Queued,
+        "2026-01-06T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let null_late = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Queued,
+        "2026-01-07T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        ids(&pool, &filter(JobSort::Started)).await,
+        vec![tie_late, tie_early, new, old, null_late, null_early]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_sort_finished_is_descending_nulls_last_then_newest_submitted(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let f = "2026-02-01T00:00:00Z";
+    let old = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Done,
+        "2026-01-01T00:00:00Z",
+        None,
+        Some("2026-01-10T00:00:00Z"),
+    )
+    .await;
+    let tie_early = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Done,
+        "2026-01-02T00:00:00Z",
+        None,
+        Some(f),
+    )
+    .await;
+    let tie_late = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Done,
+        "2026-01-03T00:00:00Z",
+        None,
+        Some(f),
+    )
+    .await;
+    let null_early = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Queued,
+        "2026-01-04T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let null_late = seed(
+        &pool,
+        "a",
+        50,
+        JobStatus::Queued,
+        "2026-01-05T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        ids(&pool, &filter(JobSort::Finished)).await,
+        vec![tie_late, tie_early, old, null_late, null_early]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_sort_priority_is_descending_then_newest_submitted(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let low = seed(
+        &pool,
+        "a",
+        10,
+        JobStatus::Queued,
+        "2026-01-09T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let high_early = seed(
+        &pool,
+        "a",
+        90,
+        JobStatus::Queued,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let high_late = seed(
+        &pool,
+        "a",
+        90,
+        JobStatus::Queued,
+        "2026-01-02T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        ids(&pool, &filter(JobSort::Priority)).await,
+        vec![high_late, high_early, low]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_sort_user_is_ascending_then_newest_submitted(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let bob = seed(
+        &pool,
+        "bob",
+        50,
+        JobStatus::Queued,
+        "2026-01-09T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let alice_early = seed(
+        &pool,
+        "alice",
+        50,
+        JobStatus::Queued,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let alice_late = seed(
+        &pool,
+        "alice",
+        50,
+        JobStatus::Queued,
+        "2026-01-02T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        ids(&pool, &filter(JobSort::User)).await,
+        vec![alice_late, alice_early, bob]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_jobs_filters_and_total(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let a1 = seed(
+        &pool,
+        "alice",
+        50,
+        JobStatus::Queued,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let a2 = seed(
+        &pool,
+        "alice",
+        50,
+        JobStatus::Done,
+        "2026-01-02T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let a3 = seed(
+        &pool,
+        "alice",
+        50,
+        JobStatus::Failed,
+        "2026-01-03T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let b1 = seed(
+        &pool,
+        "bob",
+        50,
+        JobStatus::Queued,
+        "2026-01-04T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+
+    let all = filter(JobSort::Submitted);
+    assert_eq!(list_jobs(&pool, &all).await.unwrap().1, 4);
+
+    let mut f = filter(JobSort::Submitted);
+    f.user = Some("alice".to_owned());
+    assert_eq!(
+        ids(&pool, &f).await,
+        vec![a3.clone(), a2.clone(), a1.clone()]
+    );
+
+    f.states = Some(vec![JobStatus::Queued, JobStatus::Failed]);
+    assert_eq!(ids(&pool, &f).await, vec![a3.clone(), a1]);
+
+    let mut f = filter(JobSort::Submitted);
+    f.states = Some(vec![JobStatus::Queued]);
+    assert_eq!(ids(&pool, &f).await.len(), 2);
+
+    let mut f = filter(JobSort::Submitted);
+    f.since = Some(ts("2026-01-02T00:00:00Z"));
+    assert_eq!(ids(&pool, &f).await, vec![b1, a3, a2]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_jobs_pages_but_counts_all_matches(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let mut created = Vec::new();
+    for day in 1..=5 {
+        let at = format!("2026-01-0{day}T00:00:00Z");
+        created.push(seed(&pool, "alice", 50, JobStatus::Queued, &at, None, None).await);
+    }
+    seed(
+        &pool,
+        "bob",
+        50,
+        JobStatus::Queued,
+        "2026-01-06T00:00:00Z",
+        None,
+        None,
+    )
+    .await;
+    let mut f = filter(JobSort::Submitted);
+    f.user = Some("alice".to_owned());
+    f.limit = 2;
+    f.offset = 1;
+    let (page, total) = list_jobs(&pool, &f).await.unwrap();
+    assert_eq!(total, 5);
+    let got: Vec<JobId> = page.into_iter().map(|j| j.id).collect();
+    assert_eq!(got, vec![created[3].clone(), created[2].clone()]);
+    f.offset = 10;
+    let (page, total) = list_jobs(&pool, &f).await.unwrap();
+    assert_eq!((page.len(), total), (0, 5));
+}
+
+#[sqlx::test(migrations = false)]
+async fn unknown_status_in_database_is_an_error(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let id = insert(&pool, new_job("a")).await.id;
+    sqlx::query("ALTER TABLE qjob.jobs DROP CONSTRAINT jobs_status_check")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE qjob.jobs SET status = 'weird'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(get_job(&pool, &id).await.is_err());
+}
+
+#[sqlx::test(migrations = false)]
+async fn out_of_range_integer_in_database_is_an_error(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let id = insert(&pool, new_job("a")).await.id;
+    sqlx::query("UPDATE qjob.jobs SET req_cpus = -1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(get_job(&pool, &id).await.is_err());
+}
+
+#[sqlx::test(migrations = false)]
+async fn insert_token_reports_duplicates(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    assert!(insert_token(&pool, "alice", "h1").await.unwrap());
+    assert!(!insert_token(&pool, "alice", "h2").await.unwrap());
+    assert!(!insert_token(&pool, "bob", "h1").await.unwrap());
+    assert!(insert_token(&pool, "bob", "h3").await.unwrap());
+}
+
+#[sqlx::test(migrations = false)]
+async fn user_for_token_hash_finds_owner(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    insert_token(&pool, "alice", "h1").await.unwrap();
+    assert_eq!(
+        user_for_token_hash(&pool, "h1").await.unwrap().as_deref(),
+        Some("alice")
+    );
+    assert_eq!(user_for_token_hash(&pool, "nope").await.unwrap(), None);
+}
+
+#[sqlx::test(migrations = false)]
+async fn update_resources_round_trips_and_keeps_gpu_order(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let before = get_resources(&pool).await.unwrap();
+    assert_eq!(
+        (before.total_cpus, before.total_mem_mb, before.enforce_mem),
+        (1, 1024, true)
+    );
+    assert_eq!(before.gpu_ids, Vec::<u32>::new());
+    let row = ResourceRow {
+        total_cpus: 16,
+        gpu_ids: vec![2, 0, 1],
+        total_mem_mb: 65536,
+        max_walltime_sec: Some(86400),
+        enforce_mem: false,
+        updated_at: before.updated_at,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(lock_resources(&mut tx).await.unwrap(), before);
+    update_resources(&mut tx, &row).await.unwrap();
+    tx.commit().await.unwrap();
+    let after = get_resources(&pool).await.unwrap();
+    assert_eq!(after.total_cpus, 16);
+    assert_eq!(after.gpu_ids, vec![2, 0, 1]);
+    assert_eq!(after.total_mem_mb, 65536);
+    assert_eq!(after.max_walltime_sec, Some(86400));
+    assert!(!after.enforce_mem);
+    assert!(after.updated_at > before.updated_at);
+}

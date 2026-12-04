@@ -9,6 +9,9 @@ publish = false
 workspace = true
 
 [dependencies]
+qjob-core = { workspace = true }
+jiff = { workspace = true }
+jiff-sqlx = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 

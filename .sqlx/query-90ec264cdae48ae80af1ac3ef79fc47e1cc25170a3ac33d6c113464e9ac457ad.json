@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT total_cpus, gpu_ids, total_mem_mb, max_walltime_sec, enforce_mem,\n                  updated_at AS \"updated_at: jiff_sqlx::Timestamp\"\n           FROM qjob.resources FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "total_cpus",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "total_cpus"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "gpu_ids",
+        "type_info": "Int4Array",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "gpu_ids"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "total_mem_mb",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "total_mem_mb"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "max_walltime_sec",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "max_walltime_sec"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "enforce_mem",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "enforce_mem"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "updated_at: jiff_sqlx::Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "90ec264cdae48ae80af1ac3ef79fc47e1cc25170a3ac33d6c113464e9ac457ad"
+}
