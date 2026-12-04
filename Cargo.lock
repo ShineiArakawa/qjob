@@ -1047,12 +1047,20 @@ version = "2.0.0"
 dependencies = [
  "nix",
  "rustix",
+ "serde",
  "tempfile",
 ]
 
 [[package]]
 name = "qjob-supervisor"
 version = "2.0.0"
+dependencies = [
+ "jiff",
+ "qjob-spawn",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "quick-error"

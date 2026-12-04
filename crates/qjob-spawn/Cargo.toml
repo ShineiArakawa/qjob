@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 nix.workspace = true
 rustix.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

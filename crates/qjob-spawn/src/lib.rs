@@ -22,7 +22,7 @@ use nix::unistd::{
 use rustix::process::{PidfdFlags, Signal};
 
 /// User and groups the child switches to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Credentials {
     /// User ID.
     pub uid: u32,

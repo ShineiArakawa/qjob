@@ -5,5 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[dependencies]
+jiff.workspace = true
+qjob-spawn.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

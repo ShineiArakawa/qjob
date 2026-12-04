@@ -9,6 +9,7 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 qjob-core = { path = "crates/qjob-core" }
+qjob-spawn = { path = "crates/qjob-spawn" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "signal", "process", "fs", "sync"] }
 axum = "0.8"
 tower-http = { version = "0.7", features = ["trace"] }
