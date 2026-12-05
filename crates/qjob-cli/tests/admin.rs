@@ -17,7 +17,7 @@ use qjob_db::SchedulerLock;
 use sqlx::PgPool;
 use tempfile::TempDir;
 
-use common::fresh_db;
+use common::{db_password, fresh_db};
 
 /// Home directory, token path and env file for one run of the binary.
 struct Sandbox {
@@ -165,10 +165,13 @@ async fn migrate_never_prints_the_password(pool: PgPool) {
     let host = pool.connect_options().get_host().to_owned();
     let database = pool.connect_options().get_database().unwrap().to_owned();
     let sandbox = Sandbox::new();
+    let password = db_password(&pool);
     let silent = |output: &Output| {
         let (out, err) = (stdout(output), stderr(output));
         assert!(
-            !out.contains("s3cret") && !err.contains("s3cret"),
+            [password.as_str(), "s3cret"]
+                .iter()
+                .all(|secret| !out.contains(secret) && !err.contains(secret)),
             "{out}{err}"
         );
     };
@@ -198,10 +201,11 @@ async fn migrate_never_prints_the_password(pool: PgPool) {
 async fn migrate_prompt_and_lock_paths_never_print_the_password(pool: PgPool) {
     let url = fresh_db(&pool).await;
     let sandbox = Sandbox::new();
+    let password = db_password(&pool);
     let silent = |output: &Output| {
         let (out, err) = (stdout(output), stderr(output));
         assert!(
-            !out.contains("s3cret") && !err.contains("s3cret"),
+            !out.contains(&password) && !err.contains(&password),
             "{out}{err}"
         );
     };
@@ -261,7 +265,7 @@ async fn daemon_refuses_outdated_schema(pool: PgPool) {
     assert_eq!(output.status.code(), Some(78), "{}", stderr(&output));
     let err = stderr(&output);
     assert!(err.contains("qjob admin migrate"), "{err}");
-    assert!(!err.contains("s3cret"), "{err}");
+    assert!(!err.contains(&db_password(&pool)), "{err}");
 }
 
 #[sqlx::test(migrations = false)]

@@ -6,14 +6,18 @@ use qjob_db::{
     DbError, SchedulerLock, SchemaStatus, can_create_schema, connect, describe_target,
     legacy_tables_present, migrate, schema_status,
 };
-use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::{ConnectOptions, PgPool};
 
+/// The URL of the test database, with the password sqlx connected with, if any.
 fn test_url(pool: &PgPool) -> String {
     let o = pool.connect_options();
+    let url = o.to_url_lossy();
+    let password = url.password().map(|password| format!(":{password}"));
     format!(
-        "postgresql+psycopg://{}@{}:{}/{}",
+        "postgresql+psycopg://{}{}@{}:{}/{}",
         o.get_username(),
+        password.unwrap_or_default(),
         o.get_host(),
         o.get_port(),
         o.get_database().unwrap()

@@ -10,6 +10,7 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use common::{Finished, JobDir};
+use nix::errno::Errno;
 use nix::sys::signal::Signal;
 use nix::unistd::{Uid, User, geteuid};
 use qjob_spawn::Credentials;
@@ -281,7 +282,16 @@ fn runs_as_a_numeric_identity() {
     const GID: u32 = 54_322;
     const EXTRA_GROUP: u32 = 54_323;
     assert!(geteuid().is_root(), "run as root");
-    assert!(User::from_uid(Uid::from_raw(UID)).unwrap().is_none());
+    // POSIX lets getpwuid_r report an absent user with an errno instead of a null result, as
+    // NSS's `sss` does when sssd is not running.
+    let lookup = User::from_uid(Uid::from_raw(UID));
+    assert!(
+        matches!(
+            lookup,
+            Ok(None) | Err(Errno::ENOENT | Errno::ESRCH | Errno::EBADF | Errno::EPERM)
+        ),
+        "{lookup:?}"
+    );
     // Script and logs where the identity may write; the state files stay in the job directory.
     let work = tempfile::tempdir().unwrap();
     std::os::unix::fs::chown(work.path(), Some(UID), Some(GID)).unwrap();

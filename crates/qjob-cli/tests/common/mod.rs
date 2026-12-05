@@ -18,7 +18,7 @@ use qjob_supervisor::protocol::{
     JobResult, JobSpec, RESULT_FILE, SPEC_FILE, SUPERVISOR_FILE, SupervisorRecord, read_json,
     write_json,
 };
-use sqlx::PgPool;
+use sqlx::{ConnectOptions, PgPool};
 
 /// Job ID used by every test job.
 pub const JOB_ID: &str = "a1b2c3d4e5f6";
@@ -233,15 +233,22 @@ fn first_allowed_cpu() -> u32 {
         .unwrap()
 }
 
-/// The URL of the database `#[sqlx::test]` created, with the password `s3cret` inserted.
-///
-/// The test cluster ignores the password; tests use it to check that nothing prints it.
+/// The password in [`fresh_db`]: the one sqlx connected with (from `DATABASE_URL`,
+/// `PGPASSWORD` or `~/.pgpass`), or `s3cret` for a cluster that trusts every connection.
+pub fn db_password(pool: &PgPool) -> String {
+    let url = pool.connect_options().to_url_lossy();
+    url.password().unwrap_or("s3cret").to_owned()
+}
+
+/// The URL of the database `#[sqlx::test]` created, with [`db_password`]; tests check that
+/// nothing prints it.
 #[allow(clippy::unused_async)] // async to match the other database helpers
 pub async fn fresh_db(pool: &PgPool) -> String {
     let options = pool.connect_options();
     format!(
-        "postgresql+psycopg://{}:s3cret@{}:{}/{}",
+        "postgresql+psycopg://{}:{}@{}:{}/{}",
         options.get_username(),
+        db_password(pool),
         options.get_host(),
         options.get_port(),
         options.get_database().unwrap_or_default()

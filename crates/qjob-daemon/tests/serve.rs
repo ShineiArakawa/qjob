@@ -21,7 +21,7 @@ use qjob_daemon::serve::{DaemonError, Prepared, prepare, serve, tls_config};
 use qjob_db::{JobRow, SchedulerLock, get_job};
 use reqwest::{Certificate, Client, Version, tls};
 use sd_notify::NotifyState;
-use sqlx::PgPool;
+use sqlx::{ConnectOptions, PgPool};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -31,12 +31,20 @@ const NEVER: Duration = Duration::from_secs(3600);
 
 // Helpers
 
-/// The URL of the test database, with a password the server does not check.
+/// The password in [`test_url`]: the one sqlx connected with, or `s3cret` for a cluster that
+/// trusts every connection.
+fn test_password(pool: &PgPool) -> String {
+    let url = pool.connect_options().to_url_lossy();
+    url.password().unwrap_or("s3cret").to_owned()
+}
+
+/// The URL of the test database, with [`test_password`].
 fn test_url(pool: &PgPool) -> String {
     let o = pool.connect_options();
     format!(
-        "postgresql+psycopg://{}:s3cret@{}:{}/{}",
+        "postgresql+psycopg://{}:{}@{}:{}/{}",
         o.get_username(),
+        test_password(pool),
         o.get_host(),
         o.get_port(),
         o.get_database().unwrap()
@@ -242,7 +250,7 @@ async fn outdated_schema_is_config_error(pool: PgPool) {
     let message = config_error(prepare(&config).await);
 
     assert!(message.contains("qjob admin migrate"), "{message}");
-    assert!(!message.contains("s3cret"), "{message}");
+    assert!(!message.contains(&test_password(&pool)), "{message}");
     assert!(lock_is_free(&config.db_url).await);
 }
 
