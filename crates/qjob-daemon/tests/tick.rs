@@ -2,7 +2,10 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::time::{Duration, Instant};
@@ -508,6 +511,51 @@ async fn failed_supervisor_start_returns_the_pass_to_the_queue(pool: PgPool) {
     assert_eq!(engine.watched(), Vec::<JobId>::new());
     let jobs = fs::read_dir(tmp.path().join("state/jobs")).unwrap().count();
     assert_eq!(jobs, 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_job_whose_spec_cannot_be_written_fails_alone(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[], 8192).await;
+    let (engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    // Replaced after the submission by a link to a name that is not UTF-8, so the log paths,
+    // which are resolved at launch, are not either.
+    let target = tmp.path().join(OsStr::from_bytes(b"\xff.sh"));
+    fs::write(&target, "exit 0\n").unwrap();
+    let link = tmp.path().join("run.sh");
+    symlink(&target, &link).unwrap();
+    let broken = queued_job(&pool, tmp.path(), |job| {
+        job.script_path = link.to_str().unwrap().into();
+        job.req_cpus = 4;
+        job.req_gpus = 0;
+        job.priority = 90;
+    })
+    .await
+    .id;
+    let behind = queued_job(&pool, tmp.path(), |job| {
+        job.req_cpus = 4;
+        job.req_gpus = 0;
+        job.priority = 10;
+    })
+    .await
+    .id;
+
+    let run = tokio::spawn(engine.run());
+    handle.wake();
+    // Both need every CPU: the second starts only after the first has ended.
+    let started = wait_started(&pool, &behind).await;
+    let fakes = Fakes::of(tmp.path(), slice::from_ref(&behind)).await;
+
+    assert_eq!(started.status, JobStatus::Running);
+    let failed = row(&pool, &broken).await;
+    assert_eq!(
+        (failed.status, failed.fail_reason),
+        (JobStatus::Failed, Some(FailReason::Spawn))
+    );
+    assert!(!tmp.path().join("state/jobs").join(broken.as_str()).exists());
+    fakes.end(&pool).await;
+    stop(&handle, run).await;
 }
 
 // The event loop

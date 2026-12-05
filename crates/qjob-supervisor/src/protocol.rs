@@ -135,16 +135,24 @@ pub fn read_json<T: DeserializeOwned>(dir: &Path, file: &str) -> io::Result<Opti
     }
 }
 
-/// Atomically replaces `dir/file` with `value` (mode 0600).
+/// Atomically replaces `dir/file` with `value` as JSON; see [`write_atomic`].
+///
+/// # Errors
+/// Fails on serialization or I/O errors.
+pub fn write_json<T: Serialize>(dir: &Path, file: &str, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    write_atomic(dir, file, &bytes)
+}
+
+/// Atomically replaces `dir/file` with `bytes` (mode 0600).
 ///
 /// Writes a temporary file in `dir`, syncs it, renames it over the target and
 /// syncs the directory (best effort).
 ///
 /// # Errors
-/// Fails on serialization or I/O errors; the temporary file is removed.
-pub fn write_json<T: Serialize>(dir: &Path, file: &str, value: &T) -> io::Result<()> {
+/// Fails on I/O errors; the temporary file is removed.
+pub fn write_atomic(dir: &Path, file: &str, bytes: &[u8]) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     let tmp = dir.join(format!(
         ".{file}.{}.{}.tmp",
         std::process::id(),
@@ -156,7 +164,7 @@ pub fn write_json<T: Serialize>(dir: &Path, file: &str, value: &T) -> io::Result
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
-        f.write_all(&bytes)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
         std::fs::rename(&tmp, dir.join(file))
     };

@@ -16,7 +16,7 @@ use qjob_db::{
 use qjob_spawn::{Credentials, Output, SpawnSpec, pidfd_open, spawn};
 use qjob_supervisor::cgroup::SUPERVISOR_GROUP;
 use qjob_supervisor::protocol::{
-    CgroupSpec, JobSpec, LOG_FILE, SPEC_FILE, TERM_GRACE_SEC, write_json,
+    CgroupSpec, JobSpec, LOG_FILE, SPEC_FILE, TERM_GRACE_SEC, write_atomic,
 };
 use tracing::{error, info, warn};
 
@@ -25,7 +25,7 @@ use crate::jobenv::{FALLBACK_PATH, log_paths, lookup_user};
 
 /// Why a job's supervisor was not started.
 enum StartError {
-    /// The job itself cannot run, for example its user does not exist.
+    /// The job itself cannot run: its user does not exist, or its spec cannot be encoded.
     Job(anyhow::Error),
     /// The host failed: database, state directory, job cgroup or supervisor executable.
     Host(anyhow::Error),
@@ -116,7 +116,7 @@ impl Engine {
     }
 
     async fn start(&self, job: &JobRow) -> Result<(Child, OwnedFd), StartError> {
-        let spec = self.job_spec(job).await?;
+        let (spec, json) = self.job_spec(job).await?;
         set_log_paths(
             &self.deps.pool,
             &job.id,
@@ -129,13 +129,15 @@ impl Engine {
         let dir = self.job_dir(&job.id);
         let command = self.supervisor_command(&dir).map_err(StartError::Host)?;
         let jobs = self.deps.state_dir.join("jobs");
-        tokio::task::spawn_blocking(move || start_supervisor(&jobs, &dir, &spec, &command))
+        tokio::task::spawn_blocking(move || start_supervisor(&jobs, &dir, &json, &command))
             .await
             .map_err(|error| StartError::Unknown(error.into()))?
             .map_err(StartError::Host)
     }
 
-    async fn job_spec(&self, job: &JobRow) -> Result<JobSpec, StartError> {
+    /// The job's spec and its JSON. Its account and its values are the job's own: their faults
+    /// are [`StartError::Job`].
+    async fn job_spec(&self, job: &JobRow) -> Result<(JobSpec, Vec<u8>), StartError> {
         let mem_limit_mb = self
             .memory_limited()
             .await
@@ -159,7 +161,7 @@ impl Engine {
             job.name.as_deref(),
             &job.assigned_gpus,
         );
-        Ok(JobSpec {
+        let spec = JobSpec {
             job_id: job.id.to_string(),
             credentials: self.deps.drop_privileges.then(|| Credentials {
                 uid: user.uid,
@@ -180,7 +182,12 @@ impl Engine {
                 memory: root.controllers.memory,
             }),
             term_grace_sec: TERM_GRACE_SEC,
-        })
+        };
+        // Here, not when writing: a path resolved at launch may not be UTF-8.
+        let json = serde_json::to_vec(&spec)
+            .context("encoding the job's spec")
+            .map_err(StartError::Job)?;
+        Ok((spec, json))
     }
 
     /// Whether jobs get a memory limit: the controller is there and memory is enforced.
@@ -268,13 +275,14 @@ fn logs(job: &JobRow) -> (PathBuf, PathBuf) {
     )
 }
 
-/// Creates the job directory, writes `spec.json` and starts the supervisor. Blocking.
+/// Creates the job directory, writes `json` to `spec.json` and starts the supervisor. Blocking.
 ///
-/// On failure, a job directory created here is removed again.
+/// Only I/O and process creation can fail here. On failure, a job directory created here is
+/// removed again.
 fn start_supervisor(
     jobs: &Path,
     dir: &Path,
-    spec: &JobSpec,
+    json: &[u8],
     command: &SpawnSpec,
 ) -> anyhow::Result<(Child, OwnedFd)> {
     DirBuilder::new()
@@ -286,7 +294,7 @@ fn start_supervisor(
         .mode(0o700)
         .create(dir)
         .with_context(|| format!("creating {}", dir.display()))?;
-    let started = write_json(dir, SPEC_FILE, spec)
+    let started = write_atomic(dir, SPEC_FILE, json)
         .with_context(|| format!("writing {}", dir.join(SPEC_FILE).display()))
         .and_then(|()| spawn(command).context("starting the supervisor"))
         .and_then(with_pidfd);
