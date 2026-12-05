@@ -11,7 +11,11 @@ use qjob_core::job::{JobId, JobStatus};
 use qjob_core::topology::Topology;
 use qjob_daemon::engine::{Engine, EngineDeps, EngineHandle};
 use qjob_daemon::jobenv::JobEnv;
-use qjob_db::{JobRow, NewJob, get_job, insert_job, mark_cancelling, mark_running};
+use qjob_db::{
+    Finalization, JobRow, NewJob, NewReservation, ReservationRow, finalize_job, get_job,
+    insert_job, insert_reservation, lock_resources, mark_cancelling, mark_running,
+    update_reservation,
+};
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
 
@@ -94,15 +98,71 @@ pub async fn queued_job(pool: &PgPool, tmp: &Path, edit: impl FnOnce(&mut NewJob
 
 /// [`queued_job`], then marked running on [`CPUS`] and [`GPUS`].
 pub async fn running_job(pool: &PgPool, tmp: &Path, edit: impl FnOnce(&mut NewJob)) -> JobRow {
+    running_job_on(pool, tmp, &CPUS, &GPUS, None, edit).await
+}
+
+/// [`queued_job`], then marked running on `cpus` and `gpus` as started by `reservation`.
+pub async fn running_job_on(
+    pool: &PgPool,
+    tmp: &Path,
+    cpus: &[u32],
+    gpus: &[u32],
+    reservation: Option<i64>,
+    edit: impl FnOnce(&mut NewJob),
+) -> JobRow {
     let id = queued_job(pool, tmp, edit).await.id;
     let mut tx = pool.begin().await.unwrap();
     assert!(
-        mark_running(&mut tx, &id, &CPUS, &GPUS, Timestamp::now(), None)
+        mark_running(&mut tx, &id, cpus, gpus, Timestamp::now(), reservation)
             .await
             .unwrap()
     );
     tx.commit().await.unwrap();
     get_job(pool, &id).await.unwrap().unwrap()
+}
+
+/// Inserts reservation `lab` of the current user: active, without deadline, on GPUs 2–3, CPUs 4–7
+/// and 4096 MB.
+pub async fn reservation(pool: &PgPool, edit: impl FnOnce(&mut NewReservation)) -> ReservationRow {
+    let mut new = NewReservation {
+        name: "lab".into(),
+        owner: current_user(),
+        members: vec![current_user()],
+        gpu_ids: vec![2, 3],
+        cpu_ids: vec![4, 5, 6, 7],
+        mem_mb: 4096,
+        active: true,
+        duration_sec: None,
+        expires_at: None,
+    };
+    edit(&mut new);
+    let mut tx = pool.begin().await.unwrap();
+    lock_resources(&mut tx).await.unwrap();
+    let row = insert_reservation(&mut tx, &new, Timestamp::now())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    row
+}
+
+/// Overwrites a stored reservation with `row`.
+pub async fn store_reservation(pool: &PgPool, row: &ReservationRow) {
+    let mut tx = pool.begin().await.unwrap();
+    lock_resources(&mut tx).await.unwrap();
+    update_reservation(&mut tx, row).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Ends a job that no supervisor runs, as done.
+pub async fn complete(pool: &PgPool, id: &JobId) {
+    let done = Finalization {
+        status: JobStatus::Done,
+        fail_reason: None,
+        exit_code: Some(0),
+        finished_at: Timestamp::now(),
+        peak_mem_mb: None,
+    };
+    assert!(finalize_job(pool, id, &done).await.unwrap());
 }
 
 /// [`running_job`], then marked cancelling.

@@ -11,6 +11,7 @@ pub mod jobenv;
 pub mod logind;
 pub mod logs;
 pub mod peer;
+mod reservations;
 pub mod routes;
 pub mod serve;
 pub mod state;
