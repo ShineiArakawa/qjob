@@ -5,15 +5,21 @@
 mod common;
 
 use std::os::unix::net::UnixDatagram;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::daemon::{TestDaemon, WAIT, current_user, daemon_command, free_port, lock_sessions};
 use common::fresh_db;
+use jiff::Timestamp;
 use nix::sys::signal::Signal;
+use qjob_api::reservation::{ReservationStatus, WaitReason};
 use qjob_api::resource::ResourceUpdateRequest;
-use qjob_core::job::{FailReason, JobStatus};
+use qjob_core::job::{FailReason, JobId, JobStatus};
+use qjob_db::{Finalization, NewJob, finalize_job, insert_job, mark_running};
+use qjob_supervisor::procfs::{boot_id, process_start_time};
+use qjob_supervisor::protocol::{SUPERVISOR_FILE, SupervisorRecord, write_json};
 use sqlx::PgPool;
 
 fn stdout(output: &Output) -> String {
@@ -34,6 +40,15 @@ fn succeeded(output: &Output, what: &str) -> String {
         stderr(output)
     );
     stdout(output)
+}
+
+/// The job ID on the `Submitted job <id>` line of `qjob submit`.
+fn submitted_id(out: &str) -> String {
+    out.lines()
+        .find_map(|line| line.strip_prefix("Submitted job "))
+        .unwrap_or_else(|| panic!("no job ID in {out}"))
+        .trim()
+        .to_owned()
 }
 
 /// A `qjob admin daemon` that is not a [`TestDaemon`]; killed and reaped when dropped.
@@ -272,12 +287,7 @@ async fn cli_round_trip(pool: PgPool) {
         &daemon.cli(&["submit", script.to_str().unwrap()]),
         "qjob submit",
     );
-    let id = out
-        .lines()
-        .find_map(|line| line.strip_prefix("Submitted job "))
-        .unwrap_or_else(|| panic!("no job ID in {out}"))
-        .trim()
-        .to_owned();
+    let id = submitted_id(&out);
     let listed = succeeded(&daemon.cli(&["status"]), "qjob status");
     assert!(listed.contains(&id), "{listed}");
     let detail = succeeded(&daemon.cli(&["status", &id]), "qjob status <id>");
@@ -348,4 +358,209 @@ async fn daemon_notifies_systemd(pool: PgPool) {
     assert_eq!(daemon.wait_exit(WAIT).await.code(), Some(0));
     let ready = seen.iter().filter(|m| m.contains("READY=1")).count();
     assert_eq!(ready, 1, "{seen:?}");
+}
+
+/// A running job of another user, put in the database by the test, with a `sleep` in a process
+/// group of its own standing in for its supervisor; the sleep is killed when dropped.
+struct ForeignJob {
+    id: JobId,
+    supervisor: Child,
+}
+
+impl ForeignJob {
+    /// Records the job of `user` as running on `cpus` and `gpus` with a walltime of an hour.
+    ///
+    /// The daemon is stopped meanwhile, so that it never sees the job without its supervisor and
+    /// takes it for lost; it is started again before this returns.
+    async fn start(
+        daemon: &mut TestDaemon,
+        pool: &PgPool,
+        user: &str,
+        cpus: &[u32],
+        gpus: &[u32],
+    ) -> Self {
+        daemon.stop().await;
+        let job = NewJob {
+            id: JobId::generate(),
+            username: user.into(),
+            name: Some("foreign".into()),
+            script_path: daemon.work_dir().join("foreign.sh").display().to_string(),
+            workdir: None,
+            req_cpus: u32::try_from(cpus.len()).unwrap(),
+            req_gpus: u32::try_from(gpus.len()).unwrap(),
+            req_mem_mb: 512,
+            walltime_sec: Some(3600),
+            priority: 50,
+            log_stdout: None,
+            log_stderr: None,
+        };
+        let id = insert_job(pool, &job).await.unwrap().id;
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            mark_running(&mut tx, &id, cpus, gpus, Timestamp::now(), None)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+        let supervisor = Command::new("sleep")
+            .arg("300")
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let record = SupervisorRecord {
+            boot_id: boot_id().unwrap(),
+            pid: supervisor.id(),
+            start_time: process_start_time(supervisor.id()).unwrap().unwrap(),
+            job_pid: None,
+            job_start_time: None,
+        };
+        let dir = daemon.job_dir(id.as_str());
+        std::fs::create_dir_all(&dir).unwrap();
+        write_json(&dir, SUPERVISOR_FILE, &record).unwrap();
+        daemon.restart().await;
+        Self { id, supervisor }
+    }
+
+    /// Records the job as done, then ends its stand-in supervisor.
+    async fn finish(mut self, pool: &PgPool) {
+        let done = Finalization {
+            status: JobStatus::Done,
+            fail_reason: None,
+            exit_code: Some(0),
+            finished_at: Timestamp::now(),
+            peak_mem_mb: None,
+        };
+        assert!(finalize_job(pool, &self.id, &done).await.unwrap());
+        self.supervisor.kill().unwrap();
+        self.supervisor.wait().unwrap();
+    }
+}
+
+impl Drop for ForeignJob {
+    fn drop(&mut self) {
+        let _ = self.supervisor.kill();
+        let _ = self.supervisor.wait();
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_reservation_waits_for_a_foreign_job_then_confines_its_members(pool: PgPool) {
+    let mut daemon = TestDaemon::start(&pool).await;
+    daemon
+        .set_resources(&ResourceUpdateRequest {
+            total_mem_mb: Some(4096),
+            ..ResourceUpdateRequest::default()
+        })
+        .await;
+    let other = "qjob-e2e-other";
+    let foreign = ForeignJob::start(&mut daemon, &pool, other, &[2, 3], &[1]).await;
+    let me = current_user();
+    let held = format!("job {} ({other}): GPU 1, CPU 2-3", foreign.id);
+
+    // GPU 1 brings CPUs 2-3, its half of the node, and half of the memory; the other user's job
+    // holds them all.
+    let created = succeeded(
+        &daemon.cli(&["reservation", "create", "--gpu-ids", "1", "--for", "1h"]),
+        "qjob reservation create",
+    );
+    for wanted in [
+        format!("Created reservation {me}"),
+        "Status       : pending".into(),
+        "GPUs         : 1 (1 in use, free: —)".into(),
+        "CPUs         : 2-3 (2 in use)".into(),
+        "Memory       : 2048 MB (0 MB in use)".into(),
+        "Until        : 1h after ready".into(),
+        format!("Waiting for  : {held} (ends by "),
+        "Estimate     : ready by ".into(),
+    ] {
+        assert!(created.contains(&wanted), "no {wanted:?} in\n{created}");
+    }
+    let listed = succeeded(
+        &daemon.cli(&["reservation", "list"]),
+        "qjob reservation list",
+    );
+    for wanted in [format!("waiting for {held}"), "ready by ".into()] {
+        assert!(listed.contains(&wanted), "no {wanted:?} in\n{listed}");
+    }
+
+    // The member's job waits, though GPU 0 of the shared pool is free.
+    let script = daemon.work_dir().join("member.sh");
+    std::fs::write(
+        &script,
+        "echo \"gpus=$CUDA_VISIBLE_DEVICES\"\n\
+         grep Cpus_allowed_list /proc/self/status\n\
+         while [ ! -e finish ]; do sleep 0.1; done\n",
+    )
+    .unwrap();
+    let out = succeeded(
+        &daemon.cli(&["submit", script.to_str().unwrap(), "--gpus", "1"]),
+        "qjob submit",
+    );
+    assert!(
+        out.contains(&format!("Reservation: {me} (pending, ready by ")),
+        "{out}"
+    );
+    let id = submitted_id(&out);
+    let detail = succeeded(&daemon.cli(&["status", &id]), "qjob status <id>");
+    for wanted in [
+        format!("Reservation  : {me}"),
+        "Waiting      : reservation is pending".into(),
+    ] {
+        assert!(detail.contains(&wanted), "no {wanted:?} in\n{detail}");
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let waiting = daemon.client().job(&id).await.unwrap().unwrap();
+    assert_eq!(waiting.status, JobStatus::Queued, "{waiting:#?}");
+    assert_eq!(waiting.wait_reason, Some(WaitReason::ReservationPending));
+
+    // Once the other user's job has ended, the reservation activates and the job starts in it.
+    foreign.finish(&pool).await;
+    let running = daemon.wait_status(&id, JobStatus::Running, WAIT).await;
+    assert_eq!(running.assigned_gpus, [1], "{running:#?}");
+    assert_eq!(running.assigned_cpus.len(), 1, "{running:#?}");
+    assert!(
+        running.assigned_cpus.iter().all(|cpu| [2, 3].contains(cpu)),
+        "{running:#?}"
+    );
+    assert_eq!(running.reservation.as_deref(), Some(me.as_str()));
+    let reservation = daemon.client().reservation(&me).await.unwrap().unwrap();
+    assert_eq!(reservation.status, ReservationStatus::Active);
+    assert_eq!(reservation.used_gpus, 1);
+    let resources = succeeded(&daemon.cli(&["resources"]), "qjob resources");
+    let scope = |name: &str| {
+        resources
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(name))
+            .unwrap_or_else(|| panic!("no {name} scope in\n{resources}"))
+            .split_whitespace()
+            .take(4)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(scope("shared"), ["shared", "0", "0-1", "2G"]);
+    assert_eq!(scope(&me), [me.as_str(), "1", "2-3", "2G"]);
+
+    // Released, the reservation is gone and its job runs to the end.
+    let released = succeeded(
+        &daemon.cli(&["reservation", "release", "--yes"]),
+        "qjob reservation release",
+    );
+    assert!(
+        released.contains(&format!("Released reservation {me}")),
+        "{released}"
+    );
+    let listed = succeeded(
+        &daemon.cli(&["reservation", "list"]),
+        "qjob reservation list",
+    );
+    assert_eq!(listed.trim(), "No reservations.");
+    let after = daemon.client().job(&id).await.unwrap().unwrap();
+    assert_eq!(after.status, JobStatus::Running, "{after:#?}");
+    std::fs::write(daemon.work_dir().join("finish"), "").unwrap();
+    daemon.wait_status(&id, JobStatus::Done, WAIT).await;
+    let cpu = running.assigned_cpus[0];
+    assert_eq!(
+        daemon.log(&id).await,
+        format!("gpus=1\nCpus_allowed_list:\t{cpu}\n")
+    );
 }
