@@ -512,6 +512,26 @@ mod tests {
         }
     }
 
+    /// Three nodes without SMT; node `n` holds CPUs `16n..16n + 16`, node 0 GPUs 0, 1, node 1 none
+    /// and node 2 GPUs 2, 3. Node 2 is nearer to node 0 than node 1 is.
+    fn gpu_less_middle() -> Topology {
+        let rows = [[10, 31, 21], [31, 10, 21], [21, 21, 10]];
+        let gpus = [vec![0, 1], vec![], vec![2, 3]];
+        Topology {
+            nodes: (0u32..)
+                .zip(rows)
+                .zip(gpus)
+                .map(|((id, row), gpus)| NumaNode {
+                    id,
+                    cores: (16 * id..16 * id + 16).map(|cpu| vec![cpu]).collect(),
+                    gpus,
+                    distances: (0u32..).zip(row).collect(),
+                })
+                .collect(),
+            floating_gpus: Vec::new(),
+        }
+    }
+
     /// No other reservation.
     fn none() -> Taken<'static> {
         static EMPTY: BTreeSet<u32> = BTreeSet::new();
@@ -621,6 +641,16 @@ mod tests {
     }
 
     #[test]
+    fn a_nearer_node_comes_first_and_a_gpu_less_node_gives_its_lowest_cpus() {
+        // ノード 0 の 16 個、近いノード 2 の 16 個、遠い GPU なしのノード 1 の先頭 4 個。
+        let cpus: Vec<u32> = (0..20).chain(32..48).collect();
+        assert_eq!(
+            choose_cpus(&gpu_less_middle(), &[0], 36, none()),
+            Some(cpus)
+        );
+    }
+
+    #[test]
     fn a_gpu_without_a_node_gets_the_average_share() {
         let topo = Topology {
             floating_gpus: vec![8],
@@ -650,9 +680,11 @@ mod tests {
         assert_eq!(ReservationMode::SelfService.as_str(), "self");
         for mode in [ReservationMode::Admin, ReservationMode::SelfService] {
             assert_eq!(mode.as_str().parse::<ReservationMode>().unwrap(), mode);
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(json, format!("\"{}\"", mode.as_str()));
             assert_eq!(
-                serde_json::to_string(&mode).unwrap(),
-                format!("\"{}\"", mode.as_str())
+                serde_json::from_str::<ReservationMode>(&json).unwrap(),
+                mode
             );
         }
         assert!("bogus".parse::<ReservationMode>().is_err());
@@ -1061,7 +1093,7 @@ mod tests {
         /// `None` only when fewer than `count` are free.
         #[test]
         fn choice_respects_count_and_taken(
-            topo in prop_oneof![Just(two_nodes()), Just(smt()), Just(lab())],
+            topo in prop_oneof![Just(two_nodes()), Just(smt()), Just(lab()), Just(gpu_less_middle())],
             gpus in subsequence((0u32..8).collect::<Vec<_>>(), 1..=8),
             cpus in subset((0..96).collect()),
             held in subset((0..8).collect()),
