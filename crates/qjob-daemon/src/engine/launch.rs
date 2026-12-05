@@ -137,7 +137,7 @@ impl Engine {
             program: program.clone(),
             args,
             env: BTreeMap::from([("PATH".into(), path)]),
-            cwd: None,
+            cwd: Some(PathBuf::from("/")),
             cgroup_procs: self
                 .deps
                 .cgroup

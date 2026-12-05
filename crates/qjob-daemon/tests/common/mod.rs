@@ -1,6 +1,7 @@
-//! Helpers for tests that drive the daemon's router in process.
+//! Helpers for tests that drive the daemon's router or its engine in process.
 #![allow(dead_code)]
 
+pub mod engine_setup;
 pub mod fake_supervisor;
 
 use std::sync::Arc;

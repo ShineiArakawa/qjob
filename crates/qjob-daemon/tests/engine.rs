@@ -9,29 +9,25 @@ use std::path::{Path, PathBuf};
 use std::slice;
 use std::time::{Duration, Instant};
 
-use common::fake_supervisor::{Behavior, FINISHED_AT, Live, PEAK_MEM_MB, fake_supervisor};
+use common::engine_setup::{
+    CPUS, JOB_PATH, LIMIT, current_user, deps, engine, engine_with, fake_dir, running_job, stop,
+    wait_finished, wait_for_file,
+};
+use common::fake_supervisor::{Behavior, FINISHED_AT, Live, PEAK_MEM_MB};
 use jiff::Timestamp;
 use qjob_core::job::{FailReason, JobId, JobStatus};
-use qjob_core::topology::Topology;
-use qjob_daemon::engine::{CgroupRoot, Engine, EngineDeps, EngineHandle, Outcome, decide};
-use qjob_daemon::jobenv::{JobEnv, log_paths};
+use qjob_daemon::engine::{CgroupRoot, Event, Outcome, decide};
+use qjob_daemon::jobenv::log_paths;
 use qjob_db::{
-    JobRow, NewJob, active_jobs, get_job, insert_job, lock_resources, mark_cancelling,
-    mark_running, update_resources,
+    JobRow, active_jobs, get_job, lock_job, lock_resources, mark_cancelling, update_resources,
 };
 use qjob_spawn::Credentials;
 use qjob_supervisor::cgroup::Controllers;
 use qjob_supervisor::protocol::{
-    CgroupSpec, EndReason, JobResult, JobSpec, RESULT_FILE, read_json,
+    CgroupSpec, EndReason, JobResult, JobSpec, RESULT_FILE, read_json, write_json,
 };
 use rstest::rstest;
 use sqlx::PgPool;
-use tokio::task::JoinHandle;
-
-const LIMIT: Duration = Duration::from_secs(20);
-const CPUS: [u32; 2] = [0, 1];
-const GPUS: [u32; 2] = [1, 3];
-const JOB_PATH: &str = "/usr/bin:/bin";
 
 // decide: the final-state table of design §7.5
 
@@ -103,6 +99,35 @@ fn result(exit_code: Option<i32>, reason: Option<EndReason>, oom_kills: u64) -> 
     None,
     Some(2)
 )]
+#[case::cancelling_after_walltime(
+    JobStatus::Cancelling, Some(result(Some(-15), Some(EndReason::Walltime), 0)),
+    JobStatus::Cancelled, None, Some(-15)
+)]
+#[case::cancelling_after_spawn_failure(
+    JobStatus::Cancelling,
+    Some(result(None, Some(EndReason::Spawn), 0)),
+    JobStatus::Cancelled,
+    None,
+    None
+)]
+#[case::terminated_with_oom_kill(
+    JobStatus::Running, Some(result(Some(-15), Some(EndReason::Terminated), 1)),
+    JobStatus::Failed, Some(FailReason::Terminated), Some(-15)
+)]
+#[case::killed_by_oom(
+    JobStatus::Running,
+    Some(result(Some(-9), None, 1)),
+    JobStatus::Failed,
+    Some(FailReason::Oom),
+    Some(-9)
+)]
+#[case::no_exit_code(
+    JobStatus::Running,
+    Some(result(None, None, 0)),
+    JobStatus::Failed,
+    None,
+    None
+)]
 fn decide_follows_the_final_state_table(
     #[case] db_status: JobStatus,
     #[case] result: Option<JobResult>,
@@ -121,111 +146,6 @@ fn decide_follows_the_final_state_table(
 }
 
 // Helpers
-
-fn current_user() -> String {
-    nix::unistd::User::from_uid(nix::unistd::getuid())
-        .unwrap()
-        .unwrap()
-        .name
-}
-
-fn fake_dir(tmp: &Path) -> PathBuf {
-    tmp.join("fake")
-}
-
-fn deps(pool: &PgPool, tmp: &Path, behavior: Behavior) -> EngineDeps {
-    let fake = fake_dir(tmp);
-    fs::create_dir_all(&fake).unwrap();
-    let state = tmp.join("state");
-    fs::create_dir_all(&state).unwrap();
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    EngineDeps {
-        pool: pool.clone(),
-        state_dir: state,
-        cgroup: None,
-        supervisor_cmd: fake_supervisor(&fake, behavior),
-        host_topology: Topology::flat(4, &[0, 1, 2, 3]),
-        env: JobEnv::new(Some(JOB_PATH.into()), false),
-        drop_privileges: false,
-        max_workers: 64,
-        poll_interval: Duration::from_secs(30),
-    }
-}
-
-fn engine_with(deps: EngineDeps) -> (Engine, EngineHandle) {
-    let (handle, rx) = EngineHandle::channel();
-    (Engine::new(deps, handle.clone(), rx), handle)
-}
-
-fn engine(pool: &PgPool, tmp: &Path, behavior: Behavior) -> (Engine, EngineHandle) {
-    engine_with(deps(pool, tmp, behavior))
-}
-
-/// Inserts a job for the current user with `job.sh` in `tmp`, marked running on [`CPUS`] and [`GPUS`].
-async fn running_job(pool: &PgPool, tmp: &Path, edit: impl FnOnce(&mut NewJob)) -> JobRow {
-    let script = tmp.join("job.sh");
-    fs::write(&script, "exit 0\n").unwrap();
-    let mut job = NewJob {
-        id: JobId::generate(),
-        username: current_user(),
-        name: Some("train".into()),
-        script_path: script.to_str().unwrap().into(),
-        workdir: None,
-        req_cpus: 2,
-        req_gpus: 2,
-        req_mem_mb: 512,
-        walltime_sec: Some(60),
-        priority: 50,
-        log_stdout: None,
-        log_stderr: None,
-    };
-    edit(&mut job);
-    let id = insert_job(pool, &job).await.unwrap().id;
-    let mut tx = pool.begin().await.unwrap();
-    assert!(
-        mark_running(&mut tx, &id, &CPUS, &GPUS, Timestamp::now())
-            .await
-            .unwrap()
-    );
-    tx.commit().await.unwrap();
-    get_job(pool, &id).await.unwrap().unwrap()
-}
-
-async fn wait_finished(pool: &PgPool, id: &JobId) -> JobRow {
-    let deadline = Instant::now() + LIMIT;
-    loop {
-        let row = get_job(pool, id).await.unwrap().unwrap();
-        if row.status.is_terminal() {
-            return row;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "job {id} is still {:?}",
-            row.status
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn wait_for_file(path: &Path) {
-    let deadline = Instant::now() + LIMIT;
-    while !path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "{} never appeared",
-            path.display()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-/// Shuts the engine down and waits for `run` to return.
-async fn stop(handle: &EngineHandle, run: JoinHandle<()>) {
-    tokio::time::timeout(LIMIT, handle.shutdown())
-        .await
-        .expect("the engine did not stop");
-    run.await.unwrap();
-}
 
 fn spec_copy(tmp: &Path, id: &JobId) -> JobSpec {
     read_json(&fake_dir(tmp), &format!("{id}.spec.json"))
@@ -302,6 +222,8 @@ async fn exit_zero_becomes_done(pool: PgPool) {
 
     let modes = fs::read_to_string(fake_dir(tmp.path()).join(format!("{}.modes", job.id)));
     assert_eq!(modes.unwrap(), "700\n600\n");
+    let cwd = fs::read_to_string(fake_dir(tmp.path()).join(format!("{}.cwd", job.id)));
+    assert_eq!(cwd.unwrap(), "/\n");
     let jobs = fs::metadata(tmp.path().join("state/jobs")).unwrap();
     assert_eq!(jobs.permissions().mode() & 0o777, 0o700);
 }
@@ -611,4 +533,109 @@ async fn job_finalised_elsewhere_is_left_alone(pool: PgPool) {
     assert_eq!(row.exit_code, None);
     assert_eq!(engine.watched(), Vec::<JobId>::new());
     assert!(!dir.exists());
+}
+
+#[sqlx::test(migrations = false)]
+async fn cancellation_during_collect_wins(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut engine, _handle) = engine(&pool, tmp.path(), Behavior::Exit(0));
+    let job = running_job(&pool, tmp.path(), |_| {}).await;
+    engine.launch(&job).await.unwrap();
+    wait_for_file(&engine.job_dir(&job.id).join(RESULT_FILE)).await;
+
+    let mut tx = pool.begin().await.unwrap();
+    lock_job(&mut tx, &job.id).await.unwrap().unwrap();
+    let id = job.id.clone();
+    let collecting = tokio::spawn(async move { engine.collect(&id).await });
+    wait_for_lock_waiter(&pool).await;
+    assert!(mark_cancelling(&mut tx, &job.id).await.unwrap());
+    tx.commit().await.unwrap();
+    tokio::time::timeout(LIMIT, collecting)
+        .await
+        .expect("collect did not finish")
+        .unwrap()
+        .unwrap();
+
+    let row = get_job(&pool, &job.id).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Cancelled);
+    assert_eq!(row.exit_code, Some(0));
+}
+
+/// Waits until a session of this test's database waits for a lock.
+async fn wait_for_lock_waiter(pool: &PgPool) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "nothing waits for the row lock");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// Exit events
+
+/// Writes a successful `result.json` into `dir`, creating it.
+fn write_success(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    let mut success = result(Some(0), None, 0);
+    success.finished_at = finished_at();
+    write_json(dir, RESULT_FILE, &success).unwrap();
+}
+
+#[sqlx::test(migrations = false)]
+async fn exit_of_an_unknown_job_is_ignored(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, handle) = engine(&pool, tmp.path(), Behavior::Exit(0));
+    let job = running_job(&pool, tmp.path(), |_| {}).await;
+    let dir = engine.job_dir(&job.id);
+    write_success(&dir);
+
+    let run = tokio::spawn(engine.run());
+    handle.send(Event::SupervisorExited(job.id.clone()));
+    stop(&handle, run).await;
+
+    let row = get_job(&pool, &job.id).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Running);
+    assert!(dir.join(RESULT_FILE).exists());
+}
+
+#[sqlx::test(migrations = false)]
+async fn repeated_exit_is_ignored(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::Exit(0));
+    let job = running_job(&pool, tmp.path(), |_| {}).await;
+    engine.launch(&job).await.unwrap();
+    let dir = engine.job_dir(&job.id);
+    let run = tokio::spawn(engine.run());
+    assert_eq!(wait_finished(&pool, &job.id).await.status, JobStatus::Done);
+    let deadline = Instant::now() + LIMIT;
+    while dir.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the job directory was not removed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // A second collect would remove this directory as the leftover of a finalised job.
+    write_success(&dir);
+    handle.send(Event::SupervisorExited(job.id.clone()));
+    stop(&handle, run).await;
+
+    assert!(dir.join(RESULT_FILE).exists());
+    assert_eq!(
+        get_job(&pool, &job.id).await.unwrap().unwrap().status,
+        JobStatus::Done
+    );
 }

@@ -1,4 +1,4 @@
-//! Job engine: scheduling, supervisor start-up and job finalisation.
+//! Job engine: scheduling, supervisor start-up, reconciliation and job finalisation.
 //!
 //! One task owns every job's life-cycle and handles [`Event`]s one at a time. A job belongs to
 //! its supervisor process, which outlives the engine: the engine starts, watches and signals
@@ -6,6 +6,7 @@
 
 mod finalize;
 mod launch;
+mod reconcile;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -27,6 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
 pub use finalize::{Outcome, decide};
+pub use reconcile::{attach, stop_leftovers};
 
 use crate::jobenv::JobEnv;
 
@@ -160,12 +162,18 @@ impl Engine {
                     }
                 }
                 Event::Cancel(id) => self.cancel(&id),
+                Event::Tick => {
+                    self.retry_pending().await;
+                    if let Err(error) = self.reconcile().await {
+                        warn!("cannot reconcile the jobs: {error:#}");
+                    }
+                }
                 Event::Shutdown(reply) => {
                     let _ = reply.send(());
                     return;
                 }
-                // Scheduling and the periodic pass come with Task 18.
-                Event::Wake | Event::Tick => {}
+                // Scheduling comes with Task 18.
+                Event::Wake => {}
             }
         }
     }

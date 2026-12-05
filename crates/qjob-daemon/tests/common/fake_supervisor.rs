@@ -39,6 +39,7 @@ here='@HERE@'
 cp "$job_dir/spec.json" "$here/$id.spec.json"
 stat -c '%a' "$job_dir" "$job_dir/spec.json" > "$here/$id.modes"
 env > "$here/$id.env"
+pwd -P > "$here/$id.cwd"
 printf '{"boot_id":"fake","pid":%s,"start_time":0}' "$$" > "$job_dir/supervisor.json"
 result() {
     printf '{"exit_code":%s,"started_at":"@STARTED@","finished_at":"@FINISHED@","reason":%s,"oom_kills":0,"peak_mem_mb":@PEAK@}' "$1" "$2" > "$job_dir/.result.tmp"
@@ -72,7 +73,8 @@ done
 ///
 /// Started for the job directory `<state>/jobs/<id>`, the fake leaves in `dir`: `<id>.spec.json`
 /// (a copy of `spec.json`), `<id>.modes` (the octal modes of the job directory and of
-/// `spec.json`), `<id>.env` (its own environment) and, once it handles signals, `<id>.pid`.
+/// `spec.json`), `<id>.env` (its own environment), `<id>.cwd` (its working directory) and, once
+/// it handles signals, `<id>.pid`.
 pub fn fake_supervisor(dir: &Path, behavior: Behavior) -> Vec<OsString> {
     let here = dir.to_str().unwrap();
     assert!(!here.contains('\''), "{here}");
