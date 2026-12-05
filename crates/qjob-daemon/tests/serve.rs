@@ -7,6 +7,7 @@ mod common;
 
 use std::fs;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -304,6 +305,26 @@ async fn missing_job_cgroup_is_config_error(pool: PgPool) {
         assert!(message.contains(path.to_str().unwrap()), "{message}");
         assert!(lock_is_free(&config.db_url).await, "{message}");
     }
+}
+
+#[sqlx::test(migrations = false)]
+async fn unwritable_job_cgroup_is_config_error(pool: PgPool) {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = config(&pool, tmp.path());
+    let root = fake_cgroup(tmp.path());
+    let control = root.join("cgroup.subtree_control");
+    fs::set_permissions(&control, fs::Permissions::from_mode(0o444)).unwrap();
+    config.job_cgroup = Some(root);
+
+    let message = config_error(prepare(&config).await);
+
+    assert!(message.contains("cpuset controller"), "{message}");
+    assert!(message.contains(control.to_str().unwrap()), "{message}");
+    assert!(lock_is_free(&config.db_url).await, "{message}");
 }
 
 #[sqlx::test(migrations = false)]

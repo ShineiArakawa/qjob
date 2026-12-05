@@ -69,18 +69,43 @@ fn parse_controllers(subtree_control: &str) -> Controllers {
     }
 }
 
+/// Whether a failure to enable a controller only says that the cgroup cannot have it.
+///
+/// The kernel answers `ENOENT` for a controller missing from `cgroup.controllers`. Any other
+/// error, such as `EACCES`, `EROFS` or `EBUSY` (a process in the group itself), means the
+/// group cannot be set up.
+fn controller_unavailable(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(nix::libc::ENOENT)
+}
+
 /// Enables `cpuset` and `memory` in `root` and creates `supervisor/`.
 ///
 /// Each controller is written separately because one unavailable controller fails
-/// the whole write. Failed writes are ignored, as the kernel refuses an unavailable
-/// controller with `ENOENT`; availability is judged from the file content read back.
+/// the whole write. A controller the group cannot have is skipped; availability is judged
+/// from the file content read back.
 ///
 /// # Errors
-/// Fails if `root` has no readable `cgroup.subtree_control` or `supervisor/` cannot be created.
+/// Fails if enabling a controller fails for another reason (the message names the controller),
+/// if `root` has no readable `cgroup.subtree_control`, or if `supervisor/` cannot be created.
 pub fn prepare_root(root: &Path) -> io::Result<Controllers> {
     let control = root.join("cgroup.subtree_control");
-    for name in ["+cpuset", "+memory"] {
-        let _ = write_file(&control, name, false);
+    for name in ["cpuset", "memory"] {
+        let enabled = OpenOptions::new()
+            .write(true)
+            .open(&control)
+            .and_then(|mut file| file.write_all(format!("+{name}").as_bytes()));
+        match enabled {
+            Err(e) if !controller_unavailable(&e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "cannot enable the {name} controller in {}: {e}",
+                        control.display()
+                    ),
+                ));
+            }
+            _ => {}
+        }
     }
     let content = fs::read_to_string(&control)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", control.display())))?;
@@ -315,6 +340,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     const BOTH: Controllers = Controllers {
@@ -602,6 +628,32 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         assert!(prepare_root(&tmp.path().join("missing")).is_err());
         assert!(prepare_root(tmp.path()).is_err());
+        assert!(!tmp.path().join(SUPERVISOR_GROUP).exists());
+    }
+
+    #[test]
+    fn only_enoent_means_a_controller_is_unavailable() {
+        let os = io::Error::from_raw_os_error;
+        assert!(controller_unavailable(&os(nix::libc::ENOENT)));
+        for errno in [nix::libc::EACCES, nix::libc::EROFS, nix::libc::EBUSY] {
+            assert!(!controller_unavailable(&os(errno)), "{errno}");
+        }
+        assert!(!controller_unavailable(&io::Error::other("no errno")));
+    }
+
+    #[test]
+    fn prepare_root_fails_on_an_unwritable_subtree_control() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let control = tmp.path().join("cgroup.subtree_control");
+        fs::write(&control, "").unwrap();
+        fs::set_permissions(&control, fs::Permissions::from_mode(0o444)).unwrap();
+        let error = prepare_root(tmp.path()).unwrap_err().to_string();
+        assert!(error.contains("cpuset"), "{error}");
+        assert!(error.contains(control.to_str().unwrap()), "{error}");
+        assert!(error.contains("Permission denied"), "{error}");
         assert!(!tmp.path().join(SUPERVISOR_GROUP).exists());
     }
 

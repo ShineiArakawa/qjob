@@ -114,7 +114,8 @@ pub async fn run(config: DaemonConfig) -> Result<(), DaemonError> {
 /// The first half of the start-up: database, schema, lock, job cgroup and topology.
 ///
 /// Logs an error when memory limits are enforced but the job cgroup has no `memory`
-/// controller, and a warning when the managed CPUs include some the topology does not show.
+/// controller, a warning when it has no `cpuset` controller, and a warning when the managed
+/// CPUs include some the topology does not show.
 ///
 /// # Errors
 ///
@@ -346,6 +347,12 @@ fn open_cgroup(path: PathBuf) -> Result<CgroupRoot, DaemonError> {
     let controllers = prepare_root(&path).map_err(|error| {
         DaemonError::Config(format!("cannot prepare the job cgroup {shown}: {error}"))
     })?;
+    if !controllers.cpuset {
+        warn!(
+            "the cpuset controller is not available in {shown}: CPU sets cannot be enforced by \
+             the cgroup; jobs are only pinned by CPU affinity"
+        );
+    }
     info!(
         cpuset = controllers.cpuset,
         memory = controllers.memory,
