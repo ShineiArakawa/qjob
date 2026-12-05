@@ -4,6 +4,8 @@ use qjob_core::units::DB_INT_MAX;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::reservation::{ReservationMode, SharedPoolResponse};
+
 /// Most CPUs `total_cpus` may name: the most Linux numbers.
 pub const MAX_CPUS: u32 = 8192;
 /// Most GPUs `total_gpus` may name.
@@ -58,6 +60,18 @@ pub struct ResourceResponse {
     /// Per-NUMA-node layout and free capacity.
     #[serde(default)]
     pub numa_nodes: Vec<NumaNodeResponse>,
+    /// Who may create reservations.
+    #[serde(default)]
+    pub reservation_mode: ReservationMode,
+    /// Most GPUs one reservation may hold; null for no limit.
+    #[serde(default)]
+    pub reservation_max_gpus: Option<u32>,
+    /// Longest duration of one reservation in seconds; null for no limit.
+    #[serde(default)]
+    pub reservation_max_sec: Option<u32>,
+    /// The part of the node no reservation holds.
+    #[serde(default)]
+    pub shared: Option<SharedPoolResponse>,
 }
 
 /// Request body of `PUT /resources`; only the fields that are set change.
@@ -81,6 +95,15 @@ pub struct ResourceUpdateRequest {
     /// Enable or disable memory enforcement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enforce_mem: Option<bool>,
+    /// Who may create reservations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_mode: Option<ReservationMode>,
+    /// Most GPUs one reservation may hold; 0 removes the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_max_gpus: Option<u32>,
+    /// Longest duration of one reservation in seconds; 0 removes the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_max_sec: Option<u32>,
 }
 
 impl ResourceUpdateRequest {
@@ -88,7 +111,7 @@ impl ResourceUpdateRequest {
     ///
     /// # Errors
     ///
-    /// Returns the message when no field is set (`enforce_mem` counts), a positive-only field is
+    /// Returns the message when no field is set (`enforce_mem` and the reservation settings count), a positive-only field is
     /// zero, a field is above its bound ([`MAX_CPUS`], [`MAX_GPUS`] also for the length of
     /// `gpu_ids`, else what the database stores), `gpu_ids` has duplicates, or `total_gpus`
     /// disagrees with `gpu_ids`.
@@ -99,6 +122,9 @@ impl ResourceUpdateRequest {
             && self.total_mem_mb.is_none()
             && self.max_walltime_sec.is_none()
             && self.enforce_mem.is_none()
+            && self.reservation_mode.is_none()
+            && self.reservation_max_gpus.is_none()
+            && self.reservation_max_sec.is_none()
         {
             return Err("At least one of total_cpus, total_gpus, gpu_ids, total_mem_mb, max_walltime_sec must be set.".into());
         }
@@ -118,6 +144,8 @@ impl ResourceUpdateRequest {
             ("gpu_ids", gpu_ids_max, DB_INT_MAX),
             ("total_mem_mb", self.total_mem_mb, DB_INT_MAX),
             ("max_walltime_sec", self.max_walltime_sec, DB_INT_MAX),
+            ("reservation_max_gpus", self.reservation_max_gpus, MAX_GPUS),
+            ("reservation_max_sec", self.reservation_max_sec, DB_INT_MAX),
         ] {
             if value.is_some_and(|value| value > max) {
                 return Err(format!("{name} must be at most {max}."));

@@ -48,6 +48,9 @@ fn build_request(args: &SetResourcesArgs) -> Result<ResourceUpdateRequest, Strin
         total_mem_mb,
         max_walltime_sec,
         enforce_mem: args.enforce_mem.map(|switch| switch == OnOff::On),
+        reservation_mode: None,
+        reservation_max_gpus: None,
+        reservation_max_sec: None,
     })
 }
 

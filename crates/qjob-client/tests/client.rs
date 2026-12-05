@@ -17,6 +17,7 @@ use qjob_api::job::{
     DEFAULT_LOG_MAX_BYTES, JobListQuery, JobListResponse, JobLogQuery, JobLogResponse, JobResponse,
     JobSubmitRequest,
 };
+use qjob_api::reservation::ReservationMode;
 use qjob_api::resource::{ResourceResponse, ResourceUpdateRequest};
 use qjob_client::{Client, ClientConfig, ClientError, DEFAULT_API_URL, PAGE_SIZE, TIMEOUT};
 use qjob_core::job::JobStatus;
@@ -163,6 +164,8 @@ fn job(id: &str, status: JobStatus) -> JobResponse {
         assigned_gpus: vec![],
         fail_reason: None,
         peak_mem_mb: None,
+        reservation: None,
+        wait_reason: None,
     }
 }
 
@@ -190,6 +193,10 @@ fn resources() -> ResourceResponse {
         enforce_mem: false,
         mem_enforced: false,
         numa_nodes: vec![],
+        reservation_mode: ReservationMode::Admin,
+        reservation_max_gpus: None,
+        reservation_max_sec: None,
+        shared: None,
     }
 }
 

@@ -28,5 +28,7 @@ expression: job
     1
   ],
   "fail_reason": "walltime",
-  "peak_mem_mb": 512
+  "peak_mem_mb": 512,
+  "reservation": "night",
+  "wait_reason": "exceeds_reservation"
 }

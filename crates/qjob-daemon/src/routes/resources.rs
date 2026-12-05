@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use axum::extract::State;
 use qjob_api::problem::Problem;
+use qjob_api::reservation::ReservationMode;
 use qjob_api::resource::{NumaNodeResponse, ResourceResponse, ResourceUpdateRequest};
 use qjob_core::gpu_blocks::max_contiguous_run;
 use qjob_db::{JobRow, ResourceRow, active_jobs, lock_resources};
@@ -81,6 +82,10 @@ pub fn resource_response(
         enforce_mem: row.enforce_mem,
         mem_enforced: row.enforce_mem && memory_controller(host),
         numa_nodes,
+        reservation_mode: ReservationMode::Admin,
+        reservation_max_gpus: None,
+        reservation_max_sec: None,
+        shared: None,
     }
 }
 

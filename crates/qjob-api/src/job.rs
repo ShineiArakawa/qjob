@@ -5,6 +5,8 @@ use qjob_core::job::{FailReason, JobStatus};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
+use crate::reservation::WaitReason;
+
 /// Default page size of `GET /jobs`.
 pub const DEFAULT_JOB_LIST_LIMIT: u32 = 100;
 /// Largest page size accepted by `GET /jobs`.
@@ -99,6 +101,12 @@ pub struct JobResponse {
     /// Peak memory in megabytes; null when it could not be sampled.
     #[serde(default)]
     pub peak_mem_mb: Option<u32>,
+    /// Reservation the job waits for or runs in; null for the shared pool.
+    #[serde(default)]
+    pub reservation: Option<String>,
+    /// Why a queued job is not running; null when it is not queued.
+    #[serde(default)]
+    pub wait_reason: Option<WaitReason>,
 }
 
 /// Page of jobs returned by `GET /jobs`.

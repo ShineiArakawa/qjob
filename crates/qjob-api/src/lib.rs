@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod job;
 pub mod problem;
+pub mod reservation;
 pub mod resource;
 mod timestamp;
 

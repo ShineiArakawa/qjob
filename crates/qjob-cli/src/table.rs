@@ -287,6 +287,7 @@ fn format_time(time: Option<Timestamp>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use qjob_api::reservation::ReservationMode;
     use qjob_core::job::{FailReason, JobStatus};
 
     use super::*;
@@ -317,6 +318,8 @@ mod tests {
             assigned_gpus: vec![],
             fail_reason: None,
             peak_mem_mb: None,
+            reservation: None,
+            wait_reason: None,
         }
     }
 
@@ -442,6 +445,10 @@ mod tests {
             enforce_mem: true,
             mem_enforced: true,
             numa_nodes: vec![],
+            reservation_mode: ReservationMode::Admin,
+            reservation_max_gpus: None,
+            reservation_max_sec: None,
+            shared: None,
         }
     }
 

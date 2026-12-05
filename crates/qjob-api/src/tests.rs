@@ -1,4 +1,5 @@
 use qjob_core::job::{FailReason, JobStatus};
+use rstest::rstest;
 use serde_json::json;
 
 use crate::auth::TokenResponse;
@@ -6,6 +7,10 @@ use crate::job::{
     DEFAULT_JOB_LIST_LIMIT, DEFAULT_LOG_MAX_BYTES, JobListQuery, JobLogQuery, JobResponse,
 };
 use crate::problem::Problem;
+use crate::reservation::{
+    BlockerResponse, ReservationCreateRequest, ReservationListResponse, ReservationMode,
+    ReservationResponse, ReservationStatus, ReservationUpdateRequest, WaitReason,
+};
 use crate::resource::{ResourceResponse, ResourceUpdateRequest};
 
 fn python_job() -> serde_json::Value {
@@ -40,6 +45,8 @@ fn job_response_json_shape() {
         assigned_gpus: vec![0, 1],
         fail_reason: Some(FailReason::Walltime),
         peak_mem_mb: Some(512),
+        reservation: Some("night".into()),
+        wait_reason: Some(WaitReason::ExceedsReservation),
     };
     insta::assert_json_snapshot!(job);
 }
@@ -51,6 +58,8 @@ fn old_server_payload_is_accepted() {
     assert!(job.assigned_cpus.is_empty() && job.assigned_gpus.is_empty());
     assert_eq!(job.fail_reason, None);
     assert_eq!(job.peak_mem_mb, None);
+    assert_eq!(job.reservation, None);
+    assert_eq!(job.wait_reason, None);
 
     let res: ResourceResponse = serde_json::from_value(json!({
         "total_cpus": 8, "total_gpus": 2, "total_mem_mb": 100, "max_walltime_sec": null,
@@ -60,6 +69,10 @@ fn old_server_payload_is_accepted() {
     assert!(res.free_gpu_ids.is_empty() && res.numa_nodes.is_empty());
     assert_eq!(res.max_contiguous_free_gpus, 0);
     assert!(!res.enforce_mem && !res.mem_enforced);
+    assert_eq!(res.reservation_mode, ReservationMode::Admin);
+    assert_eq!(res.reservation_max_gpus, None);
+    assert_eq!(res.reservation_max_sec, None);
+    assert_eq!(res.shared, None);
 }
 
 #[test]
@@ -202,4 +215,252 @@ fn token_response_debug_hides_the_token() {
     let shown = format!("{response:?}");
     assert!(!shown.contains("s3cret-token"), "{shown}");
     assert!(shown.contains("alice"), "{shown}");
+}
+
+fn ts(text: &str) -> jiff::Timestamp {
+    text.parse().unwrap()
+}
+
+#[test]
+fn pending_reservation_json_shape() {
+    let reservation = ReservationResponse {
+        name: "night".into(),
+        owner: "alice".into(),
+        members: vec!["bob".into()],
+        gpu_ids: vec![2, 3],
+        cpu_ids: vec![8, 9, 10, 11],
+        mem_mb: 65536,
+        status: ReservationStatus::Pending,
+        created_at: ts("2026-01-02T03:04:05Z"),
+        activated_at: None,
+        expires_at: None,
+        duration_sec: Some(7200),
+        used_gpus: 0,
+        used_cpus: 0,
+        used_mem_mb: 0,
+        free_gpu_ids: vec![],
+        blockers: vec![BlockerResponse {
+            job_id: "j7".into(),
+            user: "carol".into(),
+            gpus: vec![3],
+            cpus: vec![10, 11],
+            ends_by: Some(ts("2026-01-02T05:00:00Z")),
+        }],
+        mem_shortfall_mb: 1024,
+        ready_by: None,
+    };
+    insta::assert_json_snapshot!(reservation);
+    let text = serde_json::to_string(&reservation).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ReservationResponse>(&text).unwrap(),
+        reservation
+    );
+}
+
+#[test]
+fn reservation_list_json_shape() {
+    let list = ReservationListResponse {
+        reservations: vec![],
+        mode: ReservationMode::SelfService,
+        max_gpus: Some(4),
+        max_sec: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&list).unwrap(),
+        json!({"reservations": [], "mode": "self", "max_gpus": 4, "max_sec": null})
+    );
+}
+
+#[test]
+fn enums_use_their_wire_names() {
+    assert_eq!(json!(ReservationStatus::Pending), json!("pending"));
+    assert_eq!(json!(ReservationStatus::Active), json!("active"));
+    assert_eq!(json!(ReservationMode::Admin), json!("admin"));
+    assert_eq!(json!(ReservationMode::SelfService), json!("self"));
+    assert_eq!(
+        json!(WaitReason::ReservationPending),
+        json!("reservation_pending")
+    );
+    assert_eq!(
+        json!(WaitReason::ExceedsReservation),
+        json!("exceeds_reservation")
+    );
+    assert_eq!(json!(WaitReason::ExceedsShared), json!("exceeds_shared"));
+    let mode: ReservationMode = serde_json::from_value(json!("self")).unwrap();
+    assert_eq!(mode, ReservationMode::SelfService);
+    assert_eq!(ReservationMode::default(), ReservationMode::Admin);
+}
+
+#[test]
+fn mode_converts_to_and_from_core() {
+    use qjob_core::reservation::ReservationMode as Core;
+    for (api, core) in [
+        (ReservationMode::Admin, Core::Admin),
+        (ReservationMode::SelfService, Core::SelfService),
+    ] {
+        assert_eq!(Core::from(api), core);
+        assert_eq!(ReservationMode::from(core), api);
+    }
+}
+
+#[test]
+fn reservation_requests_omit_unset_fields() {
+    let create = ReservationCreateRequest {
+        gpus: Some(2),
+        forever: true,
+        ..ReservationCreateRequest::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&create).unwrap(),
+        json!({"members": [], "gpus": 2, "forever": true})
+    );
+    let update: ReservationUpdateRequest =
+        serde_json::from_value(json!({"until": "2026-01-02T03:04:05"})).unwrap();
+    assert_eq!(update.until, Some(ts("2026-01-02T03:04:05Z")));
+    assert!(update.add_members.is_empty() && !update.forever);
+}
+
+fn create(value: serde_json::Value) -> ReservationCreateRequest {
+    serde_json::from_value(value).unwrap()
+}
+
+#[rstest]
+#[case::gpu_ids_forever(json!({"gpu_ids": [0, 1], "forever": true}))]
+#[case::gpus_for_sec(json!({"gpus": 2, "for_sec": 3600}))]
+#[case::gpus_until(json!({"gpus": 1, "until": "2030-01-01T00:00:00Z"}))]
+#[case::everything(json!({
+    "name": "n", "owner": "o", "members": ["m"], "gpu_ids": [0], "cpus": 4, "mem_mb": 1024,
+    "for_sec": 1
+}))]
+#[case::at_the_bounds(json!({"gpus": 1024, "cpus": 8192, "mem_mb": 2_147_483_647, "for_sec": 2_147_483_647}))]
+#[case::largest_gpu_id(json!({"gpu_ids": [2_147_483_647], "forever": true}))]
+fn create_accepts(#[case] body: serde_json::Value) {
+    assert_eq!(create(body).validate(), Ok(()));
+}
+
+#[rstest]
+#[case::no_gpu_spec(json!({"forever": true}), "Exactly one of gpu_ids and gpus must be set.")]
+#[case::both_gpu_specs(
+    json!({"gpu_ids": [0], "gpus": 1, "forever": true}),
+    "Exactly one of gpu_ids and gpus must be set."
+)]
+#[case::no_deadline(json!({"gpus": 1}), "Exactly one of until, for_sec and forever must be set.")]
+#[case::two_deadlines(
+    json!({"gpus": 1, "for_sec": 5, "forever": true}),
+    "Exactly one of until, for_sec and forever must be set."
+)]
+#[case::three_deadlines(
+    json!({"gpus": 1, "for_sec": 5, "forever": true, "until": "2030-01-01T00:00:00Z"}),
+    "Exactly one of until, for_sec and forever must be set."
+)]
+#[case::empty_gpu_ids(json!({"gpu_ids": [], "forever": true}), "gpu_ids must not be empty.")]
+#[case::zero_gpus(json!({"gpus": 0, "forever": true}), "gpus must be greater than 0.")]
+#[case::duplicate_gpu_ids(
+    json!({"gpu_ids": [1, 0, 1], "forever": true}),
+    "gpu_ids must not contain duplicates."
+)]
+#[case::zero_cpus(json!({"gpus": 1, "forever": true, "cpus": 0}), "cpus must be greater than 0.")]
+#[case::zero_mem(json!({"gpus": 1, "forever": true, "mem_mb": 0}), "mem_mb must be greater than 0.")]
+#[case::zero_for_sec(json!({"gpus": 1, "for_sec": 0}), "for_sec must be greater than 0.")]
+#[case::too_many_gpus(json!({"gpus": 1025, "forever": true}), "gpus must be at most 1024.")]
+#[case::too_many_cpus(json!({"gpus": 1, "forever": true, "cpus": 8193}), "cpus must be at most 8192.")]
+#[case::too_much_mem(
+    json!({"gpus": 1, "forever": true, "mem_mb": 2_147_483_648_u32}),
+    "mem_mb must be at most 2147483647."
+)]
+#[case::too_long(
+    json!({"gpus": 1, "for_sec": 2_147_483_648_u32}),
+    "for_sec must be at most 2147483647."
+)]
+#[case::gpu_id_too_large(
+    json!({"gpu_ids": [0, 2_147_483_648_u32], "forever": true}),
+    "gpu_ids must be at most 2147483647."
+)]
+fn create_refuses(#[case] body: serde_json::Value, #[case] message: &str) {
+    assert_eq!(create(body).validate().unwrap_err(), message);
+}
+
+#[test]
+fn create_refuses_too_many_gpu_ids() {
+    let ids: Vec<u32> = (0..1025).collect();
+    let err = create(json!({"gpu_ids": ids, "forever": true}))
+        .validate()
+        .unwrap_err();
+    assert_eq!(err, "gpu_ids must name at most 1024 GPUs.");
+}
+
+fn change(value: serde_json::Value) -> ReservationUpdateRequest {
+    serde_json::from_value(value).unwrap()
+}
+
+#[rstest]
+#[case::gpu_ids(json!({"gpu_ids": [3, 1]}))]
+#[case::cpus(json!({"cpus": 8}))]
+#[case::mem(json!({"mem_mb": 512}))]
+#[case::until(json!({"until": "2030-01-01T00:00:00Z"}))]
+#[case::for_sec(json!({"for_sec": 60}))]
+#[case::forever(json!({"forever": true}))]
+#[case::add(json!({"add_members": ["bob"]}))]
+#[case::remove(json!({"remove_members": ["bob"]}))]
+fn update_accepts(#[case] body: serde_json::Value) {
+    assert_eq!(change(body).validate(), Ok(()));
+}
+
+#[rstest]
+#[case::nothing(
+    json!({}),
+    "At least one of gpu_ids, cpus, mem_mb, until, for_sec, forever, add_members, remove_members must be set."
+)]
+#[case::forever_false(
+    json!({"forever": false}),
+    "At least one of gpu_ids, cpus, mem_mb, until, for_sec, forever, add_members, remove_members must be set."
+)]
+#[case::two_deadlines(
+    json!({"for_sec": 5, "forever": true}),
+    "At most one of until, for_sec and forever may be set."
+)]
+#[case::until_and_for_sec(
+    json!({"for_sec": 5, "until": "2030-01-01T00:00:00Z"}),
+    "At most one of until, for_sec and forever may be set."
+)]
+#[case::empty_gpu_ids(json!({"gpu_ids": []}), "gpu_ids must not be empty.")]
+#[case::duplicate_gpu_ids(json!({"gpu_ids": [2, 2]}), "gpu_ids must not contain duplicates.")]
+#[case::zero_cpus(json!({"cpus": 0}), "cpus must be greater than 0.")]
+#[case::zero_mem(json!({"mem_mb": 0}), "mem_mb must be greater than 0.")]
+#[case::zero_for_sec(json!({"for_sec": 0}), "for_sec must be greater than 0.")]
+#[case::too_many_cpus(json!({"cpus": 8193}), "cpus must be at most 8192.")]
+#[case::too_much_mem(json!({"mem_mb": 2_147_483_648_u32}), "mem_mb must be at most 2147483647.")]
+#[case::too_long(json!({"for_sec": 2_147_483_648_u32}), "for_sec must be at most 2147483647.")]
+fn update_refuses(#[case] body: serde_json::Value, #[case] message: &str) {
+    assert_eq!(change(body).validate().unwrap_err(), message);
+}
+
+#[test]
+fn resource_update_reservation_settings() {
+    assert_eq!(
+        update(json!({"reservation_mode": "self"})).reservation_mode,
+        Some(ReservationMode::SelfService)
+    );
+    for body in [
+        json!({"reservation_mode": "self"}),
+        json!({"reservation_max_gpus": 0}),
+        json!({"reservation_max_sec": 0}),
+        json!({"reservation_max_gpus": 1024, "reservation_max_sec": 2_147_483_647}),
+    ] {
+        assert_eq!(update(body).validate(), Ok(()));
+    }
+    assert_eq!(
+        update(json!({"reservation_max_gpus": 1025}))
+            .validate()
+            .unwrap_err(),
+        "reservation_max_gpus must be at most 1024."
+    );
+    assert_eq!(
+        update(json!({"reservation_max_sec": 2_147_483_648_u32}))
+            .validate()
+            .unwrap_err(),
+        "reservation_max_sec must be at most 2147483647."
+    );
+    let unset = serde_json::to_value(update(json!({"total_cpus": 1}))).unwrap();
+    assert_eq!(unset, json!({"total_cpus": 1}));
 }
