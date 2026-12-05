@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use axum::http::{Method, StatusCode};
 use common::engine_setup::{current_user, reservation, store_reservation};
 use common::{TestApp, assert_problem, issue_token};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use qjob_core::job::{FailReason, JobId, JobStatus};
 use qjob_daemon::engine::Event;
 use qjob_daemon::inspect::Inspector;
@@ -1337,6 +1337,42 @@ async fn a_job_queued_before_the_reservation_reports_exceeds_reservation(pool: P
     let (_, _, body) = alice_get(&mut app, "/jobs").await;
     let reason = json!("exceeds_reservation");
     assert_eq!(scopes_of(&body), [(id.as_str(), &json!("lab"), &reason)]);
+}
+
+/// A reservation past its deadline counts as removed before the scheduler removes it: its former
+/// members are in the shared pool, which the node is again.
+#[sqlx::test(migrations = false)]
+async fn a_member_of_an_expired_reservation_is_in_the_shared_pool(pool: PgPool) {
+    let mut lab = reserved_node(&pool, "alice", true, None).await;
+    let queued = persist(&pool, |j| j.req_gpus = 1).await;
+    lab.expires_at = Some(Timestamp::now() - SignedDuration::from_secs(1));
+    store_reservation(&pool, &lab).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+
+    // More GPUs than `lab` had, as many as the node has.
+    let (status, _, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#QJOB --gpus 4\n") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["reservation"], Value::Null);
+    assert_eq!(body["wait_reason"], Value::Null);
+    let submitted = body["id"].as_str().unwrap().to_owned();
+
+    let (status, _, body) = alice_get(&mut app, &format!("/jobs/{}", queued.id)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reservation"], Value::Null);
+    assert_eq!(body["wait_reason"], Value::Null);
+    let (_, _, body) = alice_get(&mut app, "/jobs?sort=submitted").await;
+    assert_eq!(
+        scopes_of(&body),
+        [
+            (submitted.as_str(), &Value::Null, &Value::Null),
+            (queued.id.as_str(), &Value::Null, &Value::Null),
+        ]
+    );
 }
 
 #[sqlx::test(migrations = false)]

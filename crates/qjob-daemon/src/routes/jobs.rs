@@ -14,23 +14,23 @@ use qjob_core::directive::{DirectiveError, Directives, parse_text};
 use qjob_core::gpu_blocks::max_contiguous_run;
 use qjob_core::job::{JobId, JobStatus};
 use qjob_core::reservation::Reservation;
-use qjob_core::schedule::{Limits, QueuedJob};
+use qjob_core::schedule::Limits;
 use qjob_core::scope::{reservation_limits, wait_reason};
 use qjob_core::units::{DB_INT_MAX, py_repr};
 use qjob_db::{
     JobFilter, JobRow, JobSort, NewJob, ReservationRow, get_job, get_resources, insert_job,
-    list_jobs, list_reservations, lock_job, mark_cancelled_queued, mark_cancelling,
+    list_jobs, lock_job, mark_cancelled_queued, mark_cancelling,
 };
 use sqlx::{PgConnection, PgPool};
 
-use super::support::{account_uid, blocking};
+use super::support::{account_uid, blocking, id_list};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
 use crate::extract::{Json, Path, Query};
 use crate::inspect::{InspectError, Inspection, Inspector, Script, WorkdirFault};
 use crate::jobenv::lookup_user;
 use crate::logs::{LogError, read_tail};
-use crate::reservations::{core_reservations, node_limits};
+use crate::reservations::{core_reservations, in_force, node_limits, queued_job};
 use crate::state::AppState;
 
 /// Primary-key collisions tolerated before giving up; a fresh ID is drawn each time.
@@ -190,13 +190,12 @@ fn fit_to_limits(
     if directives.gpus as usize > max_block {
         let mut sorted = limits.gpu_ids.clone();
         sorted.sort_unstable();
-        let ids: Vec<String> = sorted.iter().map(u32::to_string).collect();
         return too_big(format!(
             "Requested GPU count {} exceeds the largest block of consecutive GPU IDs ({max_block}) \
-             among the managed GPU IDs [{}]{within}. Multi-GPU jobs are placed on consecutive GPU \
+             among the managed GPU IDs {}{within}. Multi-GPU jobs are placed on consecutive GPU \
              IDs only.",
             directives.gpus,
-            ids.join(", ")
+            id_list(&sorted)
         ));
     }
     if directives.mem_mb < 1 || directives.mem_mb > limits.total_mem_mb {
@@ -545,7 +544,7 @@ async fn read_log(path: String, username: String, max_bytes: u64) -> Result<Stri
     .await?
 }
 
-/// The node and its reservations, read once per request to check and describe jobs.
+/// The node and the reservations in force, read once per request to check and describe jobs.
 struct Scopes {
     node: Limits,
     rows: Vec<ReservationRow>,
@@ -556,7 +555,7 @@ struct Scopes {
 impl Scopes {
     async fn read(conn: &mut PgConnection) -> Result<Self, ApiError> {
         let resources = get_resources(&mut *conn).await?;
-        let rows = list_reservations(&mut *conn).await?;
+        let rows = in_force(&mut *conn, Timestamp::now()).await?;
         Ok(Self {
             node: node_limits(&resources),
             reservations: core_reservations(&rows),
@@ -578,7 +577,12 @@ impl Scopes {
     /// names the reservation that started it, while that exists.
     fn response(&self, row: &JobRow) -> JobResponse {
         let (reservation, wait_reason) = if row.status == JobStatus::Queued {
-            let reason = wait_reason(&queued(row), &row.username, &self.node, &self.reservations);
+            let reason = wait_reason(
+                &queued_job(row),
+                &row.username,
+                &self.node,
+                &self.reservations,
+            );
             (
                 self.home(&row.username).map(|(home, _)| home.name.clone()),
                 reason.map(Into::into),
@@ -614,18 +618,5 @@ impl Scopes {
             reservation,
             wait_reason,
         }
-    }
-}
-
-/// A queued job as the scheduler sees it.
-fn queued(row: &JobRow) -> QueuedJob {
-    QueuedJob {
-        id: row.id.clone(),
-        cpus: row.req_cpus,
-        gpus: row.req_gpus,
-        mem_mb: row.req_mem_mb,
-        walltime_sec: row.walltime_sec,
-        priority: row.priority,
-        submitted_at: row.submitted_at,
     }
 }

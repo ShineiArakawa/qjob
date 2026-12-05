@@ -7,7 +7,7 @@ use axum::http::{Method, StatusCode};
 use common::engine_setup::{current_user, reservation};
 use common::logs::Logs;
 use common::{TestApp, assert_problem, default_host};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use qjob_core::job::JobId;
 use qjob_core::topology::{NumaNode, Topology};
 use qjob_daemon::auth::hash_token;
@@ -708,6 +708,44 @@ async fn a_fully_reserved_node_reports_an_empty_shared_pool(pool: PgPool) {
     );
     assert_eq!(body["free_gpu_ids"], json!([0, 1]));
     assert_eq!(body["total_cpus"], 4);
+}
+
+/// A reservation past its deadline counts as removed before the scheduler removes it, as the
+/// list of reservations shows it.
+#[sqlx::test(migrations = false)]
+async fn an_expired_reservation_leaves_the_whole_node_shared(pool: PgPool) {
+    let mut app = TestApp::new(pool.clone()).await;
+    let (status, _, body) = admin_put(
+        &mut app,
+        json!({ "total_cpus": 8, "gpu_ids": [0, 1, 2, 3], "total_mem_mb": 8192 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    reservation(&pool, |r| {
+        r.expires_at = Some(Timestamp::now() - SignedDuration::from_secs(1));
+    })
+    .await;
+    let token = app.alice.clone();
+    let (status, _, body) = get(&mut app, &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["shared"],
+        json!({
+            "cpus": 8,
+            "gpu_ids": [0, 1, 2, 3],
+            "mem_mb": 8192,
+            "used_cpus": 0,
+            "used_gpus": 0,
+            "used_mem_mb": 0,
+            "free_gpu_ids": [0, 1, 2, 3],
+            "max_contiguous_free_gpus": 4,
+        })
+    );
+    let (status, _, body) = app
+        .call(Method::GET, "/reservations", Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reservations"], json!([]));
 }
 
 #[sqlx::test(migrations = false)]

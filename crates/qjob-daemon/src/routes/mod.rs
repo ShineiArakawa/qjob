@@ -6,7 +6,7 @@ mod health;
 mod jobs;
 mod reservations;
 mod resources;
-mod support;
+pub(crate) mod support;
 
 pub use resources::resource_response;
 

@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use qjob_core::gpu_blocks::max_contiguous_run;
 use qjob_core::job::{JobId, JobStatus};
 use qjob_core::reservation::Reservation;
-use qjob_core::schedule::{AGING_FACTOR, Limits, QueuedJob};
+use qjob_core::schedule::{AGING_FACTOR, Limits};
 use qjob_core::scope::{
     ScopedStart, ScopesInput, Waiting, plan_scopes, reservation_limits, shared_limits,
 };
@@ -19,7 +19,7 @@ use qjob_supervisor::cgroup::check_ready;
 use tracing::{debug, error, warn};
 
 use super::{Engine, PassError};
-use crate::reservations::{core_reservations, holders_among, node_limits, settle};
+use crate::reservations::{core_reservations, holders_among, node_limits, queued_job, settle};
 
 /// Queued jobs already warned about as unsatisfiable, under one configuration.
 #[derive(Debug, Default)]
@@ -273,15 +273,7 @@ fn scope_note(
 
 fn waiting(job: &JobRow) -> Waiting {
     Waiting {
-        job: QueuedJob {
-            id: job.id.clone(),
-            cpus: job.req_cpus,
-            gpus: job.req_gpus,
-            mem_mb: job.req_mem_mb,
-            walltime_sec: job.walltime_sec,
-            priority: job.priority,
-            submitted_at: job.submitted_at,
-        },
+        job: queued_job(job),
         user: job.username.clone(),
     }
 }

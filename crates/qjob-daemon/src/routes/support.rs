@@ -1,4 +1,4 @@
-//! Helpers shared by the route handlers.
+//! Helpers shared by the route handlers and the reservations behind them.
 
 use tokio::task::spawn_blocking;
 
@@ -19,4 +19,15 @@ pub(super) fn account_uid(name: &str) -> Result<Option<u32>, ApiError> {
     find_user(name)
         .map(|user| user.map(|user| user.uid.as_raw()))
         .map_err(|e| ApiError::Internal(anyhow::Error::new(e).context("looking up an OS account")))
+}
+
+/// A count as the API reports it.
+pub(crate) fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// `ids` as `[1, 2, 3]`.
+pub(super) fn id_list(ids: &[u32]) -> String {
+    let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
+    format!("[{}]", ids.join(", "))
 }

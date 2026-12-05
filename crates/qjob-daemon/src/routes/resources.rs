@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use axum::extract::State;
+use jiff::Timestamp;
 use qjob_api::problem::Problem;
 use qjob_api::reservation::SharedPoolResponse;
 use qjob_api::resource::{NumaNodeResponse, ResourceResponse, ResourceUpdateRequest};
@@ -13,10 +14,11 @@ use qjob_db::{
     JobRow, ReservationRow, ResourceRow, active_jobs, list_reservations, lock_resources,
 };
 
+use super::support::{count, id_list};
 use crate::auth::{AdminUser, CurrentUser};
 use crate::error::ApiError;
 use crate::extract::Json;
-use crate::reservations::{core_reservations, holders_among, node_limits};
+use crate::reservations::{core_reservations, holders_among, in_force, node_limits};
 use crate::state::{AppState, HostInfo};
 use crate::topology::warn_unknown_cpus;
 
@@ -142,11 +144,6 @@ fn shared_pool(
     }
 }
 
-/// A count as the API reports it.
-fn count(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
-}
-
 fn memory_controller(host: &HostInfo) -> bool {
     host.controllers.is_some_and(|c| c.memory)
 }
@@ -171,7 +168,7 @@ pub(super) async fn get_resources(
         .await?;
     let row = qjob_db::get_resources(&mut *tx).await?;
     let active = active_jobs(&mut *tx).await?;
-    let reservations = list_reservations(&mut *tx).await?;
+    let reservations = in_force(&mut *tx, Timestamp::now()).await?;
     tx.commit().await?;
     Ok(Json(resource_response(
         &row,
@@ -319,12 +316,6 @@ fn refuse_taking_reserved(
         )));
     }
     Ok(())
-}
-
-/// `ids` as `[1, 2, 3]`.
-fn id_list(ids: &[u32]) -> String {
-    let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
-    format!("[{}]", ids.join(", "))
 }
 
 #[cfg(test)]

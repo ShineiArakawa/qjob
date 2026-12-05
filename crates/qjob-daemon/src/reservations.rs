@@ -15,18 +15,19 @@ use qjob_core::reservation::{
     Holder, ReadyBy, Reservation, ReservationMode, Taken, choose_block, choose_cpus, default_cpus,
     default_mem_mb, readiness,
 };
-use qjob_core::schedule::{Limits, RunningJob};
+use qjob_core::schedule::{Limits, QueuedJob, RunningJob};
 use qjob_core::topology::Topology;
 use qjob_core::units::py_repr;
 use qjob_db::{
     DbError, JobRow, NewReservation, ReservationRow, ResourceRow, active_jobs, delete_reservation,
     get_resources, insert_reservation, list_reservations, lock_resources, update_reservation,
 };
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use tracing::info;
 
 use crate::auth::CurrentUser;
 use crate::jobenv::find_user;
+use crate::routes::support::count;
 use crate::state::AppState;
 
 /// The node's managed resources.
@@ -78,6 +79,23 @@ pub(crate) fn holders_among(active: &[JobRow], rows: &[ReservationRow]) -> Vec<H
         }
     }
     holders
+}
+
+/// The reservations in force at `now`, oldest first.
+///
+/// Those past their deadline count as removed, as the next scheduling pass removes them; every
+/// view of the reservations read without the resource row lock sees them this way.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or a stored value is invalid.
+pub(crate) async fn in_force<'e>(
+    ex: impl PgExecutor<'e>,
+    now: Timestamp,
+) -> Result<Vec<ReservationRow>, DbError> {
+    let mut rows = list_reservations(ex).await?;
+    rows.retain(|row| row.expires_at.is_none_or(|deadline| deadline > now));
+    Ok(rows)
 }
 
 /// Deletes the reservations past their deadline and activates the pending ones that are ready;
@@ -146,6 +164,19 @@ fn running_job(job: &JobRow) -> RunningJob {
     }
 }
 
+/// A queued job as the scheduler sees it.
+pub(crate) fn queued_job(job: &JobRow) -> QueuedJob {
+    QueuedJob {
+        id: job.id.clone(),
+        cpus: job.req_cpus,
+        gpus: job.req_gpus,
+        mem_mb: job.req_mem_mb,
+        walltime_sec: job.walltime_sec,
+        priority: job.priority,
+        submitted_at: job.submitted_at,
+    }
+}
+
 /// `row`, which is `all[index]`, as the API shows it.
 ///
 /// `all` are the reservations, oldest first, and `active` the running and cancelling jobs. The
@@ -164,8 +195,9 @@ pub(crate) fn reservation_response(
     };
     let gpus_in_use = in_use(|job| &job.assigned_gpus);
     let cpus_in_use = in_use(|job| &job.assigned_cpus);
-    let used =
-        |ids: &[u32], in_use: &BTreeSet<u32>| count(ids.iter().filter(|id| in_use.contains(id)));
+    let used = |ids: &[u32], in_use: &BTreeSet<u32>| {
+        count(ids.iter().filter(|id| in_use.contains(id)).count())
+    };
     let (blockers, mem_shortfall_mb, ready_by) = if row.active {
         (Vec::new(), 0, None)
     } else {
@@ -236,10 +268,6 @@ fn started_mem_mb(active: &[JobRow], id: i64) -> u32 {
     u32::try_from(sum).unwrap_or(u32::MAX)
 }
 
-fn count<T>(items: impl Iterator<Item = T>) -> u32 {
-    u32::try_from(items.count()).unwrap_or(u32::MAX)
-}
-
 fn seconds(sec: u32) -> SignedDuration {
     SignedDuration::from_secs(i64::from(sec))
 }
@@ -299,24 +327,24 @@ pub(crate) async fn show(pool: &PgPool, name: &str) -> Result<ReservationRespons
 }
 
 /// Creates a reservation by design §6.3–§6.8 and returns it as settled.
+///
+/// The members' OS accounts are looked up before the resource row lock is taken, which a slow
+/// directory would otherwise hold; a caller who may not create it is refused before that.
 pub(crate) async fn create(
     state: &AppState,
     user: &CurrentUser,
     request: ReservationCreateRequest,
 ) -> Result<ReservationResponse, Refusal> {
+    let owner = request.owner.unwrap_or_else(|| user.name.clone());
+    let mode = get_resources(&state.pool).await?.reservation_mode;
+    authorize_create(mode, user, &owner)?;
+    let mut members: BTreeSet<String> = request.members.into_iter().collect();
+    members.insert(owner.clone());
+    require_accounts(members.iter().cloned().collect()).await?;
+
     let mut locked = Locked::take(state).await?;
     let (resources, rows, topology) = (&locked.resources, &locked.rows, &locked.topology);
-    let owner = request.owner.unwrap_or_else(|| user.name.clone());
-    if !user.admin {
-        if resources.reservation_mode == ReservationMode::Admin {
-            return Err(admin_mode("create"));
-        }
-        if owner != user.name {
-            return Err(Refusal::Forbidden(
-                "Only administrators may create a reservation for another user.".into(),
-            ));
-        }
-    }
+    authorize_create(resources.reservation_mode, user, &owner)?;
     let end = End::asked(request.until, request.for_sec, request.forever).ok_or_else(|| {
         Refusal::Invalid("Exactly one of until, for_sec and forever must be set.".into())
     })?;
@@ -330,9 +358,6 @@ pub(crate) async fn create(
         check_cpu_count(cpus, resources)?;
     }
 
-    let mut members: BTreeSet<String> = request.members.into_iter().collect();
-    members.insert(owner.clone());
-    require_accounts(members.iter().cloned().collect()).await?;
     let name = request.name.unwrap_or_else(|| owner.clone());
     if let Some(row) = rows.iter().find(|row| row.name == name) {
         return Err(Refusal::Conflict(format!(
@@ -353,7 +378,7 @@ pub(crate) async fn create(
     } else {
         locked.pick_block(request.gpus.unwrap_or_default(), request.cpus, &members)?
     };
-    check_cpu_share(user, topology, &gpu_ids, count(cpu_ids.iter()))?;
+    check_cpu_share(user, topology, &gpu_ids, count(cpu_ids.len()))?;
     let mem_mb = request
         .mem_mb
         .unwrap_or_else(|| memory_share(resources, gpu_ids.len()));
@@ -393,13 +418,19 @@ pub(crate) async fn create(
 /// Changes reservation `name` by design §6.9 and returns it as settled.
 ///
 /// A change of its GPUs, CPUs or memory sends an active reservation back to `pending` when a
-/// job outside it holds one of its IDs or its memory is short.
+/// job outside it holds one of its IDs or its memory is short. The added members' OS accounts
+/// are looked up as [`create`] looks them up.
 pub(crate) async fn change(
     state: &AppState,
     user: &CurrentUser,
     name: &str,
     request: ReservationUpdateRequest,
 ) -> Result<ReservationResponse, Refusal> {
+    let seen = Snapshot::read(&state.pool).await?;
+    let row = &seen.rows[position(&seen.rows, name)?];
+    authorize_change(seen.resources.reservation_mode, user, row, &request)?;
+    require_accounts(request.add_members.clone()).await?;
+
     let mut locked = Locked::take(state).await?;
     let index = position(&locked.rows, name)?;
     let current = locked.rows[index].clone();
@@ -416,7 +447,7 @@ pub(crate) async fn change(
         end.check(&locked.resources, user, locked.now)?;
         end.apply(&mut next, locked.now);
     }
-    next.members = members_after(&current, &request, &others).await?;
+    next.members = members_after(&current, &request, &others)?;
     locked.resize(&mut next, &request, user, &others)?;
     let resized = (&next.gpu_ids, &next.cpu_ids, next.mem_mb)
         != (&current.gpu_ids, &current.cpu_ids, current.mem_mb);
@@ -468,19 +499,17 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    /// Reads the snapshot; reservations past their deadline count as removed, as the next
-    /// scheduling pass removes them.
+    /// Reads the snapshot, with the reservations [`in_force`] now.
     async fn read(pool: &PgPool) -> Result<Self, Refusal> {
+        let now = Timestamp::now();
         let mut tx = pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
         let resources = get_resources(&mut *tx).await?;
-        let mut rows = list_reservations(&mut *tx).await?;
+        let rows = in_force(&mut *tx, now).await?;
         let active = active_jobs(&mut *tx).await?;
         tx.commit().await?;
-        let now = Timestamp::now();
-        rows.retain(|row| row.expires_at.is_none_or(|deadline| deadline > now));
         Ok(Self {
             resources,
             rows,
@@ -635,7 +664,7 @@ impl Locked {
             if new_gpus {
                 default_cpus(&self.topology, &gpus)
             } else {
-                count(next.cpu_ids.iter())
+                count(next.cpu_ids.len())
             }
         });
         if new_gpus || cpus as usize != next.cpu_ids.len() {
@@ -757,6 +786,22 @@ fn may_manage(mode: ReservationMode, user: &CurrentUser, owner: &str) -> bool {
     user.admin || (mode == ReservationMode::SelfService && user.name == owner)
 }
 
+/// Refuses `user` a reservation of `owner`: only administrators create in `admin` mode or for
+/// another user (design §6.8).
+fn authorize_create(mode: ReservationMode, user: &CurrentUser, owner: &str) -> Result<(), Refusal> {
+    if user.admin {
+        Ok(())
+    } else if mode == ReservationMode::Admin {
+        Err(admin_mode("create"))
+    } else if owner != user.name {
+        Err(Refusal::Forbidden(
+            "Only administrators may create a reservation for another user.".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Refuses a change `user` may not make: in `self` mode a member may take only themselves out.
 fn authorize_change(
     mode: ReservationMode,
@@ -794,8 +839,9 @@ fn admin_mode(verb: &str) -> Refusal {
     ))
 }
 
-/// The members of `row` once `request` has added and removed users.
-async fn members_after(
+/// The members of `row` once `request` has added and removed users, whose OS accounts the caller
+/// has looked up.
+fn members_after(
     row: &ReservationRow,
     request: &ReservationUpdateRequest,
     others: &[ReservationRow],
@@ -830,7 +876,6 @@ async fn members_after(
         .filter(|name| !members.contains(*name))
         .cloned()
         .collect();
-    require_accounts(added.iter().cloned().collect()).await?;
     check_not_members(&added, others)?;
     members.extend(added);
     Ok(members.into_iter().collect())
@@ -943,7 +988,8 @@ fn count_free(topology: &Topology, taken: &BTreeSet<u32>) -> u32 {
             .nodes
             .iter()
             .flat_map(|node| node.cores.iter().flatten())
-            .filter(|cpu| !taken.contains(cpu)),
+            .filter(|cpu| !taken.contains(cpu))
+            .count(),
     )
 }
 

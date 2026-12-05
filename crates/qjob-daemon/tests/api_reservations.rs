@@ -780,6 +780,85 @@ async fn users_cannot_name_another_owner_or_forever(pool: PgPool) {
     assert_eq!(stored(&app.pool).await, NONE);
 }
 
+/// The accounts are looked up outside the resource row lock, but only for a caller who may make
+/// the request: anyone else learns nothing of them.
+#[sqlx::test(migrations = false)]
+async fn a_caller_without_the_right_is_refused_before_accounts_are_looked_up(pool: PgPool) {
+    let Lab {
+        mut app,
+        users: [owner, _, other],
+    } = lab(pool).await;
+    let admin = app.admin.clone();
+    created(
+        &mut app,
+        &admin,
+        json!({ "name": "lab", "owner": owner.name, "gpu_ids": [0], "forever": true }),
+    )
+    .await;
+    let stranger = json!([NO_ACCOUNT]);
+
+    let (status, headers, body) = create(
+        &mut app,
+        &other.token,
+        json!({ "members": stranger, "gpu_ids": [1], "for_sec": 60 }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "Only administrators may create reservations: the reservation mode is 'admin'.",
+    );
+    let (status, headers, body) = change(
+        &mut app,
+        &other.token,
+        "lab",
+        json!({ "add_members": stranger }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "Only administrators may change reservations: the reservation mode is 'admin'.",
+    );
+
+    self_mode(&app.pool, None, None).await;
+    let (status, headers, body) = create(
+        &mut app,
+        &other.token,
+        json!({ "owner": owner.name, "members": stranger, "gpu_ids": [1], "for_sec": 60 }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "Only administrators may create a reservation for another user.",
+    );
+    let (status, headers, body) = change(
+        &mut app,
+        &other.token,
+        "lab",
+        json!({ "add_members": stranger }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        &format!(
+            "Only the owner '{}' or an administrator may change reservation 'lab'.",
+            owner.name
+        ),
+    );
+    assert_eq!(stored(&app.pool).await, ["lab"]);
+}
+
 #[sqlx::test(migrations = false)]
 async fn self_mode_limits_bind_users_but_not_admins(pool: PgPool) {
     let Lab {
