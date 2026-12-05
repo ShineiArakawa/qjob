@@ -671,6 +671,7 @@ The `--env-file` option (default `.env`) loads variables from a file if it exist
 | `resources` | | shows the memory limit state and a per-NUMA-node table |
 | `dash` | connects to the database at start-up | uses only the API; no database URL needed |
 | Shell completion | typer's options | `qjob completions <shell>` |
+| Output | uncolored messages starting with `Error:` / `Warning:`; help formatted by typer and rich | colored on a terminal with cargo's palette: the help, the `error:` / `warning:` prefixes and the status word of success messages such as `Submitted`; `NO_COLOR` and `CLICOLOR_FORCE` are respected |
 | API errors | JSON `{"detail": ...}` | RFC 9457 `application/problem+json`, with the same `detail` text and status codes, except that a missing or malformed `Authorization` header answers `Invalid or missing token.` instead of `Not authenticated` |
 | `PUT /resources` | | refuses values the database cannot store (above 2147483647), more than 1024 GPUs (`total_gpus` or the length of `gpu_ids`) and `total_cpus` above 8192 (422); a job's walltime is bounded the same way when no maximum is set |
 | API | | TLS, `/health`, `/openapi.json` (3.1), `/docs` |

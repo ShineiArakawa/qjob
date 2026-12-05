@@ -8,8 +8,9 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use super::super::{Failure, Outcome, println_out};
+use super::super::{Failure, Outcome, println_styled};
 use crate::cli::InstallArgs;
+use crate::style;
 use crate::units::{
     DAEMON_UNIT, JOBS_UNIT, LEGACY_UNITS, LOGIND_CONFIG, LOGIND_DROPIN, daemon_unit, jobs_unit,
 };
@@ -75,8 +76,8 @@ fn all_units() -> impl Iterator<Item = &'static str> {
 }
 
 /// Prints a line of progress; a closed stdout is no reason to fail.
-fn say(text: &str) -> Result<()> {
-    println_out(text).map_err(|_| anyhow::anyhow!("cannot write to stdout"))
+fn say(line: impl std::fmt::Display) -> Result<()> {
+    println_styled(line).map_err(|_| anyhow::anyhow!("cannot write to stdout"))
 }
 
 fn require_root(sys: &dyn System, command: &str) -> Result<()> {
@@ -191,7 +192,11 @@ pub fn install(sys: &mut dyn System, dirs: &Dirs, opts: &InstallOpts) -> Result<
         let path = dirs.units.join(name);
         write_atomically(&path, &content)
             .with_context(|| format!("cannot write {}", path.display()))?;
-        say(&format!("Written {}", path.display()))?;
+        say(format_args!(
+            "{} {}",
+            style::success("Written"),
+            path.display()
+        ))?;
     }
     let logind = !args.no_logind_config;
     if logind {
@@ -200,26 +205,37 @@ pub fn install(sys: &mut dyn System, dirs: &Dirs, opts: &InstallOpts) -> Result<
         let path = dirs.logind.join(LOGIND_DROPIN);
         write_atomically(&path, LOGIND_CONFIG)
             .with_context(|| format!("cannot write {}", path.display()))?;
-        say(&format!("Written {}", path.display()))?;
+        say(format_args!(
+            "{} {}",
+            style::success("Written"),
+            path.display()
+        ))?;
     }
 
     must(sys, &["daemon-reload"])?;
-    say("Reloaded systemd daemon.")?;
+    say(format_args!(
+        "{} systemd daemon.",
+        style::success("Reloaded")
+    ))?;
     if logind {
         if sys.systemctl(&["reload", "systemd-logind"]).ok() == Some(true) {
-            say(
-                "Changed the logind configuration (RemoveIPC=no) so that logging out does \
+            say(format_args!(
+                "{} the logind configuration (RemoveIPC=no) so that logging out does \
                  not remove the files of jobs; systemd-logind was reloaded.",
-            )?;
+                style::success("Changed")
+            ))?;
         } else {
-            eprintln!(
-                "Warning: the logind configuration was written, but `systemctl reload \
-                 systemd-logind` failed; run it yourself."
+            style::warning(
+                "the logind configuration was written, but `systemctl reload \
+                 systemd-logind` failed; run it yourself.",
             );
         }
     }
     must(sys, &["enable", DAEMON_UNIT])?;
-    say("Service enabled (will start on boot).")?;
+    say(format_args!(
+        "Service {} (will start on boot).",
+        style::success("enabled")
+    ))?;
     say("Run `qjob admin up` to start qjob now.")?;
     Ok(())
 }
@@ -281,10 +297,14 @@ fn uninstall_with(
         match fs::remove_file(&path) {
             Ok(()) => {
                 logind_removed |= is_logind;
-                say(&format!("Removed {}", path.display()))?;
+                say(format_args!(
+                    "{} {}",
+                    style::success("Removed"),
+                    path.display()
+                ))?;
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                say(&format!("Not found, skipping: {}", path.display()))?;
+                say(format_args!("Not found, skipping: {}", path.display()))?;
             }
             Err(e) => return Err(e).with_context(|| format!("cannot remove {}", path.display())),
         }
@@ -293,7 +313,7 @@ fn uninstall_with(
     if logind_removed {
         let _ = sys.systemctl(&["reload", "systemd-logind"]);
     }
-    say("Services uninstalled.")?;
+    say(format_args!("Services {}.", style::success("uninstalled")))?;
     Ok(())
 }
 
@@ -310,7 +330,7 @@ pub fn up(sys: &mut dyn System) -> Result<()> {
     {
         bail!("`systemctl start {DAEMON_UNIT}` failed. Has `qjob admin install` been run?");
     }
-    say("qjob started.")?;
+    say(format_args!("qjob {}.", style::success("started")))?;
     Ok(())
 }
 
@@ -324,12 +344,16 @@ pub fn down(sys: &mut dyn System, kill_jobs: bool) -> Result<()> {
     must(sys, &["stop", DAEMON_UNIT])?;
     if kill_jobs {
         must(sys, &["stop", JOBS_UNIT])?;
-        say("qjob stopped; all running jobs were terminated.")?;
+        say(format_args!(
+            "qjob {}; all running jobs were terminated.",
+            style::success("stopped")
+        ))?;
     } else {
-        say(
-            "qjob stopped; running jobs continue. Use `qjob admin down --kill-jobs` to \
+        say(format_args!(
+            "qjob {}; running jobs continue. Use `qjob admin down --kill-jobs` to \
              terminate them.",
-        )?;
+            style::success("stopped")
+        ))?;
     }
     Ok(())
 }

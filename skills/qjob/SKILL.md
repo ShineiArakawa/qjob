@@ -36,9 +36,9 @@ restarting the scheduler kills every running job. Use a skill written for 1.x th
 | Result | Action |
 | --- | --- |
 | `qjob` not found | Check `systemctl is-active qjob qjob-scheduler` (the 2.x and 1.x daemon units). Any `active` → the CLI is just not on PATH; ask the user where it lives. Otherwise this host has no scheduler: the skill does not apply, run work normally. |
-| `Error: No API token found at <path>. …` | Ask the user to get a token from the qjob admin and save it to that path (default `~/.config/qjob/token`) with mode 600. |
-| `Error: API request failed [401]: Invalid or missing token.`, or `Error: Cannot connect to the qjob API at …` | Token invalid or daemon down. Tell the user. Do not work around it by launching GPU work directly, and do not start or restart the services yourself. |
-| `Warning: cannot parse line N of .env; the line is ignored.` | Harmless: every `qjob` command reads `.env` in the current directory (see *Traps*). |
+| `error: No API token found at <path>. …` | Ask the user to get a token from the qjob admin and save it to that path (default `~/.config/qjob/token`) with mode 600. |
+| `error: API request failed [401]: Invalid or missing token.`, or `error: Cannot connect to the qjob API at …` | Token invalid or daemon down. Tell the user. Do not work around it by launching GPU work directly, and do not start or restart the services yourself. |
+| `warning: cannot parse line N of .env; the line is ignored.` | Harmless: every `qjob` command reads `.env` in the current directory (see *Traps*). |
 
 `Memory limit` in `qjob resources` is `on` when `--mem` is enforced; `off`, or
 `on (not enforced: memory cgroup unavailable)`, means `--mem` is accounting only, as in 1.x.
@@ -63,7 +63,7 @@ waiting; otherwise submit it with `--priority high` and a short `--walltime`.
 ## Workflow
 
 1. Write a job script with `#QJOB` directives in a persistent directory you own (logs
-   are written next to it). `qjob submit` warns (`Warning: <path> is under <dir>, which
+   are written next to it). `qjob submit` warns (`warning: <path> is under <dir>, which
    may be cleaned up …`) when the script or the current directory is under `/tmp`,
    `/var/tmp`, `/dev/shm`, `/run`, `$TMPDIR`, or `$XDG_RUNTIME_DIR`: move them.
 2. `qjob submit path/to/job.sh` → prints `Submitted job <id>` (12 lowercase hex
@@ -110,7 +110,7 @@ override the script's directives; directives not overridden keep the script's va
 
 ## Sizing the request
 
-A request the host can never satisfy is rejected at submit time (`Error: API request
+A request the host can never satisfy is rejected at submit time (`error: API request
 failed [422]: …`) rather than queued forever: more CPUs, GPUs, or memory than the host
 manages, more GPUs than its longest run of consecutive GPU IDs, or a walltime above the
 admin maximum. Within those limits each resource behaves differently:

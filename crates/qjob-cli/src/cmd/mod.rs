@@ -19,11 +19,12 @@ use qjob_client::{Client, ClientConfig, ClientError};
 
 use crate::cli::Command;
 use crate::env::Env;
+use crate::style;
 
 /// Why a command failed.
 #[derive(Debug)]
 pub enum Failure {
-    /// Not reported yet; `main` prints it as `Error: <message>`.
+    /// Not reported yet; `main` prints it as `error: <message>`.
     Message(String),
     /// Already reported on stderr; only the exit code remains.
     Reported,
@@ -61,7 +62,7 @@ pub fn report(outcome: Outcome) -> ExitCode {
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Message(message)) => {
-            eprintln!("Error: {message}");
+            style::error(message);
             ExitCode::FAILURE
         }
         Err(Failure::Reported) => ExitCode::FAILURE,
@@ -101,7 +102,19 @@ pub fn println_out(text: &str) -> Outcome {
 /// Prints `text` to stdout as it is; a closed pipe ends the output quietly.
 pub fn print_out(text: &str) -> Outcome {
     let mut out = io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+    quiet_pipe(out.write_all(text.as_bytes()).and_then(|()| out.flush()))
+}
+
+/// Prints `line` and a newline to stdout through anstream, which drops its styles unless
+/// stdout is a terminal or colors are forced; a closed pipe ends the output quietly.
+pub fn println_styled(line: impl Display) -> Outcome {
+    let mut out = anstream::stdout().lock();
+    quiet_pipe(writeln!(out, "{line}").and_then(|()| out.flush()))
+}
+
+/// Turns a write result into an outcome: a closed pipe is no failure.
+fn quiet_pipe(result: io::Result<()>) -> Outcome {
+    match result {
         Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(Failure::msg(e)),
         _ => Ok(()),
     }

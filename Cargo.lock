@@ -2319,6 +2319,8 @@ dependencies = [
 name = "qjob"
 version = "2.0.0"
 dependencies = [
+ "anstream",
+ "anstyle",
  "anyhow",
  "axum",
  "clap",

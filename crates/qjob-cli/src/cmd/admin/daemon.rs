@@ -14,6 +14,7 @@ use tracing_subscriber::prelude::*;
 use super::{MISSING_DB_URL, db_url_from};
 use crate::cli::DaemonArgs;
 use crate::env::Env;
+use crate::style;
 
 /// How long the runtime may take to drop its tasks once the daemon has returned.
 const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(3);
@@ -33,7 +34,7 @@ pub fn run(args: &DaemonArgs, env: &Env) -> ExitCode {
             ..config
         },
         Err(message) => {
-            eprintln!("Error: {message}");
+            style::error(message);
             return ExitCode::from(EXIT_CONFIG);
         }
     };
@@ -43,7 +44,7 @@ pub fn run(args: &DaemonArgs, env: &Env) -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(e) => {
-            eprintln!("Error: cannot start the async runtime: {e}");
+            style::error(format_args!("cannot start the async runtime: {e}"));
             return ExitCode::FAILURE;
         }
     };
@@ -53,11 +54,11 @@ pub fn run(args: &DaemonArgs, env: &Env) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(DaemonError::Config(message)) => {
-            eprintln!("Error: {message}");
+            style::error(message);
             ExitCode::from(EXIT_CONFIG)
         }
         Err(error) => {
-            eprintln!("Error: {error:#}");
+            style::error(format_args!("{error:#}"));
             ExitCode::FAILURE
         }
     }

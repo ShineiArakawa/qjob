@@ -5,9 +5,10 @@ use qjob_client::Client;
 use qjob_core::job::JobStatus;
 use qjob_core::units::py_repr;
 
-use super::{Failure, Outcome, api_message, block_on, client, println_out};
+use super::{Failure, Outcome, api_message, block_on, client, println_out, println_styled};
 use crate::cli::CancelArgs;
 use crate::env::Env;
+use crate::style;
 
 /// Cancels the given jobs, or all of the user's queued and running jobs.
 ///
@@ -59,7 +60,7 @@ async fn cancel(client: &Client, args: &CancelArgs, user: Option<String>) -> Out
     let mut missing = false;
     for id in &ids {
         if client.job(id).await.map_err(Failure::msg)?.is_none() {
-            eprintln!("Error: Job {} not found.", py_repr(id));
+            style::error(format_args!("Job {} not found.", py_repr(id)));
             missing = true;
         }
     }
@@ -70,13 +71,17 @@ async fn cancel(client: &Client, args: &CancelArgs, user: Option<String>) -> Out
     let mut failed = false;
     for id in &ids {
         match client.cancel(id).await {
-            Ok(Some(job)) => println_out(&format!("Cancelled job {}", job.id))?,
+            Ok(Some(job)) => println_styled(format_args!(
+                "{} job {}",
+                style::success("Cancelled"),
+                job.id
+            ))?,
             Ok(None) => {
-                eprintln!("Error: Job {} not found.", py_repr(id));
+                style::error(format_args!("Job {} not found.", py_repr(id)));
                 failed = true;
             }
             Err(e) => {
-                eprintln!("Error: {}", api_message(&e, &[403, 409]));
+                style::error(api_message(&e, &[403, 409]));
                 failed = true;
             }
         }

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
+use anstyle::AnsiColor;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{Method, StatusCode, Uri};
@@ -71,6 +72,9 @@ impl Sandbox {
         command
     }
 }
+
+/// Log content with the job's own color sequences.
+const ANSI_LOG: &str = "\x1b[31mred\x1b[0m\n";
 
 /// A URL on which nothing listens.
 fn closed_url() -> String {
@@ -175,6 +179,10 @@ async fn answer(
         ("DELETE", ["jobs", "finished"]) => (409, json!({"detail": "Job is already done."})),
         ("GET" | "DELETE", ["jobs", id]) => (200, job(id, "running")),
         ("GET", ["jobs", "broken", "log"]) => (400, json!({"detail": "Invalid stream."})),
+        ("GET", ["jobs", "ansi", "log"]) => (
+            200,
+            json!({"job_id": "ansi", "stream": "stdout", "content": ANSI_LOG}),
+        ),
         ("GET", ["jobs", _, "log"]) => {
             let stream = if uri.query().is_some_and(|q| q.contains("stderr")) {
                 "stderr"
@@ -276,7 +284,7 @@ fn dash_needs_a_terminal() {
     };
     let output = child.wait_with_output().unwrap();
     assert_eq!(status.code(), Some(1));
-    assert_eq!(stderr(&output), "Error: qjob dash needs a terminal.\n");
+    assert_eq!(stderr(&output), "error: qjob dash needs a terminal.\n");
     assert_eq!(stdout(&output), "");
 }
 
@@ -336,7 +344,7 @@ fn status_without_a_daemon_names_the_url() {
     assert_eq!(output.status.code(), Some(1));
     let message = stderr(&output);
     assert!(
-        message.starts_with("Error: Cannot connect to the qjob API at "),
+        message.starts_with("error: Cannot connect to the qjob API at "),
         "{message}"
     );
     assert!(message.contains(&url), "{message}");
@@ -406,11 +414,11 @@ fn value_options_accept_values_that_start_with_a_dash() {
     let cases: [(&[&str], &str); 2] = [
         (
             &["status", "--limit", "-4"],
-            "Error: --limit must be greater than 0.\n",
+            "error: --limit must be greater than 0.\n",
         ),
         (
             &["status", "--since", "-1h"],
-            "Error: relative since filter must be a positive duration.\n",
+            "error: relative since filter must be a positive duration.\n",
         ),
     ];
     for (args, message) in cases {
@@ -421,7 +429,7 @@ fn value_options_accept_values_that_start_with_a_dash() {
     std::fs::write(sandbox.path("job.sh"), "echo hi\n").unwrap();
     let output = sandbox.run(&api.url, &["submit", "job.sh", "--cpus", "-1"]);
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stderr(&output), "Error: --cpus must be > 0, got -1\n");
+    assert_eq!(stderr(&output), "error: --cpus must be > 0, got -1\n");
     assert_eq!(api.requests().len(), 0);
 }
 
@@ -466,7 +474,7 @@ fn a_broken_env_file_is_an_error_that_does_not_show_the_line() {
     assert_eq!(
         stderr(&output),
         format!(
-            "Error: Cannot parse line 2 of {}.\n",
+            "error: Cannot parse line 2 of {}.\n",
             sandbox.path("env").display()
         )
     );
@@ -498,7 +506,7 @@ fn a_broken_default_env_file_is_a_warning_and_its_other_lines_are_used() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
         stderr(&output),
-        "Warning: cannot parse line 1 of .env; the line is ignored.\n"
+        "warning: cannot parse line 1 of .env; the line is ignored.\n"
     );
     assert_eq!(*api.auth.lock().unwrap(), ["Bearer token-from-file"]);
 }
@@ -510,7 +518,7 @@ fn a_missing_token_names_the_file() {
     let output = sandbox.run(&closed_url(), &["status"]);
     let message = stderr(&output);
     assert!(
-        message.starts_with("Error: No API token found at "),
+        message.starts_with("error: No API token found at "),
         "{message}"
     );
 }
@@ -544,7 +552,7 @@ fn status_and_cancel_reject_bad_combinations() {
     for (args, message) in cases {
         let output = sandbox.run(&closed_url(), args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
-        assert_eq!(stderr(&output), format!("Error: {message}\n"), "{args:?}");
+        assert_eq!(stderr(&output), format!("error: {message}\n"), "{args:?}");
     }
 }
 
@@ -563,7 +571,7 @@ fn status_rejects_bad_filters() {
         let output = sandbox.run(&closed_url(), args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(
-            stderr(&output).starts_with(&format!("Error: {message}")),
+            stderr(&output).starts_with(&format!("error: {message}")),
             "{}",
             stderr(&output)
         );
@@ -578,7 +586,7 @@ fn submit_of_a_missing_script_makes_no_request() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         stderr(&output),
-        "Error: Script not found: no-such-script.sh\n"
+        "error: Script not found: no-such-script.sh\n"
     );
     assert_eq!(api.requests().len(), 0);
 }
@@ -592,7 +600,7 @@ fn submit_of_a_bad_directive_makes_no_request() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         stderr(&output),
-        "Error: --cpus must be an integer, got 'abc'\n"
+        "error: --cpus must be an integer, got 'abc'\n"
     );
     assert_eq!(api.requests().len(), 0);
 }
@@ -655,7 +663,7 @@ fn submit_warns_about_a_script_in_a_temporary_directory_and_continues() {
     assert_eq!(
         stderr(&output),
         format!(
-            "Warning: {} is under /tmp, which may be cleaned up when your session ends.\n\
+            "warning: {} is under /tmp, which may be cleaned up when your session ends.\n\
              Job scripts, logs and working files should live in a persistent directory.\n",
             script.canonicalize().unwrap().display()
         )
@@ -674,7 +682,7 @@ fn submit_warns_about_a_working_directory_in_a_temporary_directory() {
     assert!(output.status.success(), "{}", stderr(&output));
     let workdir = sandbox.dir.path().canonicalize().unwrap();
     assert!(
-        stderr(&output).starts_with(&format!("Warning: {} is under /tmp,", workdir.display())),
+        stderr(&output).starts_with(&format!("warning: {} is under /tmp,", workdir.display())),
         "{}",
         stderr(&output)
     );
@@ -733,7 +741,7 @@ fn status_of_one_job_and_of_a_missing_one() {
     );
     let output = sandbox.run(&api.url, &["status", "missing"]);
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stderr(&output), "Error: Job 'missing' not found.\n");
+    assert_eq!(stderr(&output), "error: Job 'missing' not found.\n");
 }
 
 #[test]
@@ -754,7 +762,7 @@ fn cancel_shows_the_bare_detail_of_a_refusal_and_keeps_going() {
     assert_eq!(stdout(&output), "Cancelled job ok\n");
     assert_eq!(
         stderr(&output),
-        "Error: You do not own this job.\nError: Job is already done.\n"
+        "error: You do not own this job.\nerror: Job is already done.\n"
     );
 }
 
@@ -764,7 +772,7 @@ fn cancel_checks_every_id_before_cancelling() {
     let api = Api::start();
     let output = sandbox.run(&api.url, &["cancel", "one", "missing"]);
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stderr(&output), "Error: Job 'missing' not found.\n");
+    assert_eq!(stderr(&output), "error: Job 'missing' not found.\n");
     assert!(
         api.requests().iter().all(|r| !r.starts_with("DELETE")),
         "{:?}",
@@ -810,7 +818,7 @@ fn log_shows_the_bare_detail_of_a_bad_request() {
     let api = Api::start();
     let output = sandbox.run(&api.url, &["log", "broken"]);
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stderr(&output), "Error: Invalid stream.\n");
+    assert_eq!(stderr(&output), "error: Invalid stream.\n");
 }
 
 #[test]
@@ -822,4 +830,54 @@ fn resources_prints_the_view() {
     assert!(out.starts_with("RESOURCE "), "{out}");
     assert!(out.contains("Free GPU IDs       0,2,3\n"), "{out}");
     assert!(out.contains("Memory limit"), "{out}");
+}
+
+#[test]
+fn errors_have_a_styled_prefix_and_a_plain_body_when_colors_are_forced() {
+    let sandbox = Sandbox::new();
+    let mut command = sandbox.command(
+        &sandbox.path("no-such-env-file"),
+        &closed_url(),
+        true,
+        &["status", "--limit", "0"],
+    );
+    let output = command.env("CLICOLOR_FORCE", "1").output().unwrap();
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "{ERROR}error:{ERROR:#} --limit must be greater than 0.\n",
+            ERROR = AnsiColor::Red.on_default().bold()
+        )
+    );
+}
+
+#[test]
+fn nothing_is_colored_without_a_terminal_or_the_variable() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&closed_url(), &["status", "--limit", "0"]);
+    assert!(!stderr(&output).contains('\x1b'));
+    let help = sandbox.run(&closed_url(), &["submit", "--help"]);
+    assert!(!stdout(&help).contains('\x1b'));
+}
+
+#[test]
+fn help_is_colored_when_colors_are_forced() {
+    let sandbox = Sandbox::new();
+    for args in [
+        &["--help"][..],
+        &["submit", "--help"],
+        &["admin", "install", "--help"],
+    ] {
+        let mut command = sandbox.command(&sandbox.path("env"), &closed_url(), true, args);
+        let output = command.env("CLICOLOR_FORCE", "1").output().unwrap();
+        assert!(stdout(&output).contains("\x1b["), "{args:?}");
+    }
+}
+
+#[test]
+fn log_passes_the_ansi_sequences_of_the_job_through() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["log", "ansi"]);
+    assert_eq!(stdout(&output), ANSI_LOG);
 }

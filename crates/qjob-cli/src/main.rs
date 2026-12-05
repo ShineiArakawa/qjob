@@ -4,6 +4,7 @@ mod cli;
 mod cmd;
 mod dashboard;
 mod env;
+mod style;
 mod table;
 mod units;
 mod volatile;
@@ -30,7 +31,7 @@ fn main() -> ExitCode {
         match Env::load(path) {
             Ok(env) => env,
             Err(message) => {
-                eprintln!("Error: {message}");
+                style::error(message);
                 // A daemon that systemd restarted would only fail again.
                 return match command {
                     Command::Admin(AdminCommand::Daemon(_)) => ExitCode::from(EXIT_CONFIG),
@@ -41,7 +42,7 @@ fn main() -> ExitCode {
     } else {
         let (env, warnings) = Env::load_default(Path::new(".env"));
         for warning in warnings {
-            eprintln!("Warning: {warning}.");
+            style::warning(format_args!("{warning}."));
         }
         env
     };

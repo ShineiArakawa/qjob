@@ -7,10 +7,11 @@ use qjob_db::{
 };
 use sqlx::PgPool;
 
-use super::super::{Failure, Outcome, block_on, print_out, println_out};
+use super::super::{Failure, Outcome, block_on, print_out, println_out, println_styled};
 use super::{connect, db_url};
 use crate::cli::MigrateArgs;
 use crate::env::Env;
+use crate::style;
 
 /// Reports on the migrations (`--check`) or applies them, following design §8.2.
 pub fn run(args: &MigrateArgs, env: &Env) -> Outcome {
@@ -58,7 +59,11 @@ async fn migrate_database(url: &str, args: &MigrateArgs) -> Outcome {
             return Err(Failure::Message("Aborted. Nothing was changed.".into()));
         }
         apply(url, &pool).await?;
-        println_out(&format!("Applied {} migration(s).", pending.len()))?;
+        println_styled(format_args!(
+            "{} {} migration(s).",
+            style::success("Applied"),
+            pending.len()
+        ))?;
     }
     if legacy_tables_present(&pool).await.map_err(Failure::msg)? {
         println_out(

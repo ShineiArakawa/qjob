@@ -12,10 +12,11 @@ use qjob_core::units::py_repr;
 use qjob_daemon::auth::{generate_token, hash_token};
 use qjob_daemon::jobenv::find_user;
 
-use super::super::{Failure, Outcome, api_message, block_on, println_out};
+use super::super::{Failure, Outcome, api_message, block_on, println_out, println_styled};
 use super::account::Account;
 use super::{connect, db_url, require_current_schema};
 use crate::env::Env;
+use crate::style;
 
 /// A token file written next to its final place; [`PendingFile::commit`] moves it there.
 ///
@@ -177,7 +178,11 @@ pub fn create(username: &str, env: &Env) -> Outcome {
             ))
         })?;
         println_out(&format!("Token for {username}: {token}"))?;
-        println_out(&format!("Token saved to {}", path.display()))
+        println_styled(format_args!(
+            "Token {} to {}",
+            style::success("saved"),
+            path.display()
+        ))
     })?
 }
 
@@ -218,7 +223,11 @@ pub fn init(username: Option<&str>, env: &Env) -> Outcome {
                     path.display()
                 ))
             })?;
-        println_out(&format!("Token saved to {}", path.display()))?;
+        println_styled(format_args!(
+            "Token {} to {}",
+            style::success("saved"),
+            path.display()
+        ))?;
     } else {
         println_out(&format!("Token for {target}: {}", created.token))?;
         println_out("Save this token \u{2014} it will not be shown again.")?;

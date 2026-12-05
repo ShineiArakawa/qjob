@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use qjob_api::job::JobSubmitRequest;
 use qjob_core::directive::parse_script;
 
-use super::{Failure, Outcome, block_on, client, println_out};
+use super::{Failure, Outcome, block_on, client, println_out, println_styled};
 use crate::cli::SubmitArgs;
 use crate::env::Env;
+use crate::style;
 use crate::table::job_table;
 use crate::volatile::{VolatileEnv, volatile_root};
 
@@ -26,7 +27,7 @@ pub fn run(args: &SubmitArgs, env: &Env) -> Outcome {
         xdg_runtime_dir: dir_setting(env, "XDG_RUNTIME_DIR"),
     };
     for warning in volatile_warnings(&script, &workdir, &volatile) {
-        eprintln!("{warning}");
+        style::warning(warning);
     }
 
     let request = JobSubmitRequest {
@@ -36,7 +37,11 @@ pub fn run(args: &SubmitArgs, env: &Env) -> Outcome {
     };
     let client = client(env)?;
     let job = block_on(client.submit(&request))?.map_err(Failure::msg)?;
-    println_out(&format!("Submitted job {}", job.id))?;
+    println_styled(format_args!(
+        "{} job {}",
+        style::success("Submitted"),
+        job.id
+    ))?;
     println_out(&job_table(&[job], true))
 }
 
@@ -61,14 +66,15 @@ fn dir_setting(env: &Env, name: &str) -> Option<PathBuf> {
     env.get(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// One warning for each of the script and the working directory that is in a volatile place.
+/// The text of one warning for each of the script and the working directory that is in a
+/// volatile place.
 fn volatile_warnings(script: &Path, workdir: &Path, env: &VolatileEnv) -> Vec<String> {
     [script, workdir]
         .into_iter()
         .filter_map(|path| {
             let root = volatile_root(path, env)?;
             Some(format!(
-                "Warning: {} is under {}, which may be cleaned up when your session ends.\n\
+                "{} is under {}, which may be cleaned up when your session ends.\n\
                  Job scripts, logs and working files should live in a persistent directory.",
                 path.display(),
                 root.display()
@@ -91,7 +97,7 @@ mod tests {
         assert_eq!(
             warnings,
             [
-                "Warning: /tmp/a/job.sh is under /tmp, which may be cleaned up when your session ends.\n\
+                "/tmp/a/job.sh is under /tmp, which may be cleaned up when your session ends.\n\
                  Job scripts, logs and working files should live in a persistent directory."
             ]
         );
@@ -102,7 +108,7 @@ mod tests {
         let env = VolatileEnv::default();
         let both = volatile_warnings(Path::new("/tmp/job.sh"), Path::new("/dev/shm/w"), &env);
         assert_eq!(both.len(), 2);
-        assert!(both[1].starts_with("Warning: /dev/shm/w is under /dev/shm,"));
+        assert!(both[1].starts_with("/dev/shm/w is under /dev/shm,"));
         let none = volatile_warnings(Path::new("/home/u/j.sh"), Path::new("/home/u"), &env);
         assert_eq!(none.len(), 0);
     }

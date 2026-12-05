@@ -3,9 +3,10 @@
 use qjob_api::resource::ResourceUpdateRequest;
 use qjob_core::units::{parse_mem_mb, parse_walltime_sec, py_repr};
 
-use super::super::{Failure, Outcome, api_message, block_on, client, println_out};
+use super::super::{Failure, Outcome, api_message, block_on, client, println_out, println_styled};
 use crate::cli::{OnOff, SetResourcesArgs};
 use crate::env::Env;
+use crate::style;
 use crate::table::resources_view;
 
 /// Sends the new limits to the API and shows the resulting resources.
@@ -14,7 +15,7 @@ pub fn run(args: &SetResourcesArgs, env: &Env) -> Outcome {
     let client = client(env)?;
     let resources = block_on(client.set_resources(&request))?
         .map_err(|e| Failure::Message(api_message(&e, &[400])))?;
-    println_out("Resources updated.")?;
+    println_styled(format_args!("Resources {}.", style::success("updated")))?;
     println_out(&resources_view(&resources))
 }
 

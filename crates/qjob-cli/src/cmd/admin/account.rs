@@ -97,7 +97,9 @@ impl Saved {
 impl Drop for Saved {
     fn drop(&mut self) {
         if let Err(message) = self.restore() {
-            eprintln!("Error: cannot return to the original identity ({message}); exiting.");
+            crate::style::error(format_args!(
+                "cannot return to the original identity ({message}); exiting."
+            ));
             std::process::exit(1);
         }
     }

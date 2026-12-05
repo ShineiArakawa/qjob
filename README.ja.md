@@ -671,6 +671,7 @@ Python 版の `QJOB_DB_POOL_ENABLED` と `QJOB_DB_MAX_OVERFLOW` は受け付け�
 | `resources` | | メモリ上限の状態と、NUMA ノードごとの表を表示します |
 | `dash` | 起動時にデータベースに接続します | API だけを使います。データベースの URL は不要です |
 | シェル補完 | typer のオプション | `qjob completions <shell>` |
+| 出力 | メッセージは色なしで、`Error:` / `Warning:` で始まります。ヘルプは typer と rich で整形します | 端末では cargo と同じ配色で色付けします。対象は、ヘルプ、`error:` / `warning:` の接頭辞、`Submitted` などの成功メッセージの状態を表す語です。`NO_COLOR` と `CLICOLOR_FORCE` に従います |
 | API のエラー | JSON `{"detail": ...}` | RFC 9457 の `application/problem+json`。`detail` の文言とステータスコードは同じです。ただし、`Authorization` ヘッダーがないか形式が誤っている場合は、`Not authenticated` ではなく `Invalid or missing token.` を返します |
 | `PUT /resources` | | データベースに格納できない値(2147483647 を超えるもの)、1024 を超える GPU(`total_gpus` または `gpu_ids` の長さ)、8192 を超える `total_cpus` を拒否します(422)。walltime の上限が設定されていないときは、ジョブの walltime も同じように制限されます |
 | API | | TLS、`/health`、`/openapi.json`(3.1)、`/docs` |

@@ -187,7 +187,7 @@ async fn migrate_never_prints_the_password(pool: PgPool) {
     let output = sandbox.run(&closed_db_url(), &["admin", "migrate", "--yes"]);
     assert_eq!(output.status.code(), Some(1));
     silent(&output);
-    assert!(stderr(&output).starts_with("Error: Cannot connect to the database"));
+    assert!(stderr(&output).starts_with("error: Cannot connect to the database"));
 
     let invalid = sandbox.run(
         "postgresql://qjob:s3cret@host:notaport/db",
@@ -303,7 +303,7 @@ fn daemon_with_a_broken_env_file_is_a_configuration_error() {
     assert_eq!(output.status.code(), Some(78), "{}", stderr(&output));
     assert_eq!(
         stderr(&output),
-        format!("Error: Cannot parse line 1 of {}.\n", env_file.display())
+        format!("error: Cannot parse line 1 of {}.\n", env_file.display())
     );
 }
 
@@ -407,7 +407,7 @@ async fn create_token_writes_file(pool: PgPool) {
     assert_eq!(second.status.code(), Some(1));
     assert_eq!(
         stderr(&second),
-        format!("Error: User '{user}' already has a token. Revoke it first.\n")
+        format!("error: User '{user}' already has a token. Revoke it first.\n")
     );
     assert_eq!(std::fs::read_to_string(&token_path).unwrap(), token);
     let leftovers = std::fs::read_dir(token_path.parent().unwrap())
@@ -460,7 +460,7 @@ async fn create_token_rejects_an_unknown_user(pool: PgPool) {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         stderr(&output),
-        "Error: OS user 'no-such-user-qjob-x' does not exist.\n"
+        "error: OS user 'no-such-user-qjob-x' does not exist.\n"
     );
 }
 
@@ -498,7 +498,7 @@ fn set_resources_and_list_jobs_parse_their_arguments() {
         let output = sandbox.run(&db, args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(
-            stderr(&output).starts_with("Error: Cannot connect to the qjob API"),
+            stderr(&output).starts_with("error: Cannot connect to the qjob API"),
             "{args:?}: {}",
             stderr(&output)
         );
@@ -507,23 +507,23 @@ fn set_resources_and_list_jobs_parse_their_arguments() {
     for (args, message) in [
         (
             &["admin", "set-resources"][..],
-            "Error: specify at least one of --cpus, --gpus, --gpu-ids, --mem, --max-walltime, --enforce-mem.\n",
+            "error: specify at least one of --cpus, --gpus, --gpu-ids, --mem, --max-walltime, --enforce-mem.\n",
         ),
         (
             &["admin", "set-resources", "--gpu-ids", "0,-1"],
-            "Error: GPU IDs must be greater than or equal to 0.\n",
+            "error: GPU IDs must be greater than or equal to 0.\n",
         ),
         (
             &["admin", "set-resources", "--gpu-ids", "0,x"],
-            "Error: GPU ID must be an integer, got 'x'.\n",
+            "error: GPU ID must be an integer, got 'x'.\n",
         ),
         (
             &["admin", "set-resources", "--gpu-ids", "1,1"],
-            "Error: GPU IDs must not contain duplicates.\n",
+            "error: GPU IDs must not contain duplicates.\n",
         ),
         (
             &["admin", "set-resources", "--mem", "lots"],
-            "Error: Invalid --mem value: 'lots'  (e.g. 8G, 512M, 2048)\n",
+            "error: Invalid --mem value: 'lots'  (e.g. 8G, 512M, 2048)\n",
         ),
     ] {
         let output = sandbox.run(&db, args);
@@ -585,7 +585,7 @@ fn create_token_for_another_user_needs_root_and_ignores_the_token_path() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         stderr(&output),
-        "Error: Only root can create a token for another user ('root').\n"
+        "error: Only root can create a token for another user ('root').\n"
     );
     assert_eq!(std::fs::read_to_string(&own).unwrap(), "mine");
 }
@@ -607,7 +607,7 @@ async fn create_token_rolls_back_when_the_file_cannot_be_written(pool: PgPool) {
     let failed = run(&blocker.join("token"));
     assert_eq!(failed.status.code(), Some(1));
     assert!(
-        stderr(&failed).starts_with("Error: Cannot write the token file"),
+        stderr(&failed).starts_with("error: Cannot write the token file"),
         "{}",
         stderr(&failed)
     );

@@ -17,6 +17,7 @@ pub const MAX_STATUS_LIMIT: i64 = 1000;
 #[command(
     name = "qjob",
     version,
+    styles = crate::style::STYLES,
     arg_required_else_help = true,
     about = "A lightweight job scheduler designed for single-node lab-scale GPU servers."
 )]
