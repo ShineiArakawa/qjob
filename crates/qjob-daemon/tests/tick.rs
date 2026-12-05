@@ -8,16 +8,17 @@ use std::slice;
 use std::time::{Duration, Instant};
 
 use common::engine_setup::{
-    LIMIT, current_user, deps, engine, engine_with, fake_dir, queued_job, running_job, stop,
-    wait_finished,
+    LIMIT, complete, current_user, deps, engine, engine_with, fake_dir, queued_job, reservation,
+    running_job, running_job_on, stop, store_reservation, wait_finished,
 };
 use common::fake_supervisor::{Behavior, Live};
 use common::logs::Logs;
-use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
+use jiff::{RoundMode, SignedDuration, Timestamp, TimestampRound, Unit};
 use qjob_core::job::{FailReason, JobId, JobStatus};
 use qjob_daemon::engine::{CgroupRoot, Engine, EngineHandle, Event, PassError};
 use qjob_db::{
-    JobRow, get_job, lock_resources, mark_cancelled_queued, queued_jobs, update_resources,
+    JobRow, ReservationRow, delete_reservation, get_job, list_reservations, lock_resources,
+    mark_cancelled_queued, queued_jobs, update_resources,
 };
 use qjob_supervisor::cgroup::Controllers;
 use sqlx::PgPool;
@@ -359,6 +360,362 @@ async fn failed_launch_does_not_stop_the_others(pool: PgPool) {
     assert_eq!(started.assigned_gpus, [1]);
     assert_eq!(engine.watched(), slice::from_ref(&good));
     wind_down(&pool, engine, &handle, fakes).await;
+}
+
+// Reservations
+
+/// A user without an account on the host: the engine cannot launch their jobs.
+const OTHER: &str = "no-such-user-for-qjob-tests";
+
+/// Every reservation, oldest first.
+async fn reservations(pool: &PgPool) -> Vec<ReservationRow> {
+    list_reservations(pool).await.unwrap()
+}
+
+/// The only reservation.
+async fn only_reservation(pool: &PgPool) -> ReservationRow {
+    let [only] = reservations(pool).await.try_into().unwrap();
+    only
+}
+
+/// One second ago.
+fn past() -> Timestamp {
+    Timestamp::now() - SignedDuration::from_secs(1)
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_member_job_runs_only_on_the_reserved_ids(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 8, &[0, 1, 2, 3], 8192).await;
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let lab = reservation(&pool, |_| {}).await;
+    let id = submit(&pool, tmp.path(), 2, 1).await;
+
+    engine.tick().await.unwrap();
+
+    let fakes = Fakes::of(tmp.path(), &engine.watched()).await;
+    let job = row(&pool, &id).await;
+    assert_eq!(
+        (job.status, job.reservation_id),
+        (JobStatus::Running, Some(lab.id))
+    );
+    assert!(matches!(job.assigned_gpus[..], [2 | 3]), "{job:?}");
+    assert_eq!(job.assigned_cpus.len(), 2);
+    assert!(
+        job.assigned_cpus.iter().all(|cpu| (4..8).contains(cpu)),
+        "{job:?}"
+    );
+    wind_down(&pool, engine, &handle, fakes).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn another_users_job_stays_out_of_the_reservation(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 8, &[0, 1, 2, 3], 8192).await;
+    let (mut engine, _handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    reservation(&pool, |_| {}).await;
+    // The shared GPUs 0 and 1 are taken; the reserved 2 and 3 are free.
+    running_job_on(&pool, tmp.path(), &[0, 1], &[0, 1], None, |job| {
+        job.username = OTHER.into();
+    })
+    .await;
+    let id = queued_job(&pool, tmp.path(), |job| {
+        job.username = OTHER.into();
+        job.req_gpus = 1;
+    })
+    .await
+    .id;
+
+    engine.tick().await.unwrap();
+
+    assert_eq!(row(&pool, &id).await.status, JobStatus::Queued);
+    assert_eq!(engine.watched(), Vec::<JobId>::new());
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_pending_reservation_activates_when_the_blocker_ends(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 8, &[0, 1, 2, 3], 8192).await;
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let blocker = running_job_on(&pool, tmp.path(), &[0, 1], &[2], None, |job| {
+        job.username = OTHER.into();
+    })
+    .await;
+    let lab = reservation(&pool, |new| new.active = false).await;
+    let id = submit(&pool, tmp.path(), 2, 1).await;
+
+    engine.tick().await.unwrap();
+
+    let pending = only_reservation(&pool).await;
+    assert_eq!((pending.active, pending.activated_at), (false, None));
+    // Neither the free GPU 3 of the reservation nor the shared GPUs take it.
+    assert_eq!(row(&pool, &id).await.status, JobStatus::Queued);
+    assert_eq!(engine.watched(), Vec::<JobId>::new());
+
+    complete(&pool, &blocker.id).await;
+    let before = micros(Timestamp::now());
+    engine.tick().await.unwrap();
+
+    let fakes = Fakes::of(tmp.path(), &engine.watched()).await;
+    let active = only_reservation(&pool).await;
+    assert!(active.active);
+    let activated_at = active.activated_at.expect("activated_at is set");
+    assert!(before <= activated_at && activated_at <= Timestamp::now());
+    let job = row(&pool, &id).await;
+    assert_eq!(
+        (job.status, job.reservation_id),
+        (JobStatus::Running, Some(lab.id))
+    );
+    assert!(matches!(job.assigned_gpus[..], [2 | 3]), "{job:?}");
+    wind_down(&pool, engine, &handle, fakes).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_for_reservation_gets_its_deadline_on_activation(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 8, &[0, 1, 2, 3], 8192).await;
+    let (mut engine, _handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    reservation(&pool, |new| {
+        new.active = false;
+        new.duration_sec = Some(3600);
+    })
+    .await;
+    let before = micros(Timestamp::now());
+
+    engine.tick().await.unwrap();
+
+    let lab = only_reservation(&pool).await;
+    assert!(lab.active);
+    let activated_at = lab.activated_at.expect("activated_at is set");
+    assert!(before <= activated_at && activated_at <= Timestamp::now());
+    assert_eq!(
+        lab.expires_at,
+        Some(activated_at + SignedDuration::from_secs(3600))
+    );
+    assert_eq!(lab.duration_sec, None);
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_expired_reservation_releases_its_queue_and_keeps_its_jobs(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 8, &[0, 1, 2, 3], 8192).await;
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let lab = reservation(&pool, |new| {
+        new.expires_at = Some(Timestamp::now() + SignedDuration::from_hours(1));
+    })
+    .await;
+    let inside = submit(&pool, tmp.path(), 2, 1).await;
+    engine.tick().await.unwrap();
+    // It waits for the reserved GPU the first job holds.
+    let waiting = submit(&pool, tmp.path(), 2, 2).await;
+    engine.tick().await.unwrap();
+    assert_eq!(row(&pool, &inside).await.reservation_id, Some(lab.id));
+    assert_eq!(row(&pool, &waiting).await.status, JobStatus::Queued);
+
+    store_reservation(
+        &pool,
+        &ReservationRow {
+            expires_at: Some(past()),
+            ..lab
+        },
+    )
+    .await;
+    engine.tick().await.unwrap();
+
+    let fakes = Fakes::of(tmp.path(), &engine.watched()).await;
+    assert_eq!(reservations(&pool).await, Vec::<ReservationRow>::new());
+    let inside = row(&pool, &inside).await;
+    assert_eq!(
+        (inside.status, inside.reservation_id),
+        (JobStatus::Running, None)
+    );
+    let started = row(&pool, &waiting).await;
+    assert_eq!(
+        (started.status, started.reservation_id),
+        (JobStatus::Running, None)
+    );
+    assert_eq!(started.assigned_gpus.len(), 2);
+    assert!(
+        started
+            .assigned_gpus
+            .iter()
+            .all(|gpu| !inside.assigned_gpus.contains(gpu)),
+        "{started:?}"
+    );
+    wind_down(&pool, engine, &handle, fakes).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_pending_reservation_past_its_deadline_is_removed_not_activated(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 8, &[0, 1, 2, 3], 8192).await;
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    // Nothing blocks it: only its deadline keeps it from becoming active.
+    reservation(&pool, |new| {
+        new.active = false;
+        new.expires_at = Some(past());
+    })
+    .await;
+    let id = submit(&pool, tmp.path(), 2, 1).await;
+    let logs = Logs::default();
+
+    engine.tick().instrument(logs.span()).await.unwrap();
+
+    let fakes = Fakes::of(tmp.path(), &engine.watched()).await;
+    assert_eq!(reservations(&pool).await, Vec::<ReservationRow>::new());
+    let infos = logs.at(Level::INFO);
+    let logged = |prefix| infos.iter().any(|message| message.starts_with(prefix));
+    assert!(logged("removed the reservation"), "{infos:#?}");
+    assert!(!logged("activated the reservation"), "{infos:#?}");
+    // Its member's job starts in the shared pool, as on a node without reservations.
+    let job = row(&pool, &id).await;
+    assert_eq!(
+        (job.status, job.reservation_id, job.assigned_gpus),
+        (JobStatus::Running, None, vec![0])
+    );
+    wind_down(&pool, engine, &handle, fakes).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_oversized_member_job_is_skipped_and_starts_after_release(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 8, &[0, 1, 2, 3], 8192).await;
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    // Queued before the reservation of 2 GPUs was made.
+    let large = submit(&pool, tmp.path(), 2, 3).await;
+    let lab = reservation(&pool, |_| {}).await;
+    let small = submit(&pool, tmp.path(), 1, 0).await;
+    let logs = Logs::default();
+
+    for _ in 0..2 {
+        engine.tick().instrument(logs.span()).await.unwrap();
+    }
+
+    let small = row(&pool, &small).await;
+    assert_eq!(
+        (small.status, small.reservation_id),
+        (JobStatus::Running, Some(lab.id))
+    );
+    assert_eq!(row(&pool, &large).await.status, JobStatus::Queued);
+    assert_eq!(
+        skip_warnings(&logs, &large),
+        [format!(
+            "Skipping job {large} (user={} name=train): it requests cpus=2 gpus=3 mem=512MB, \
+             which the current resource configuration can never satisfy (largest block of \
+             consecutive GPU IDs: 4). It stays queued until the configuration changes. It \
+             belongs to reservation lab, which it does not fit (cpus=4 largest block of \
+             consecutive GPU IDs: 2 mem=4096MB).",
+            current_user()
+        )]
+    );
+
+    let mut tx = pool.begin().await.unwrap();
+    lock_resources(&mut tx).await.unwrap();
+    assert!(delete_reservation(&mut tx, lab.id).await.unwrap());
+    tx.commit().await.unwrap();
+    engine.tick().instrument(logs.span()).await.unwrap();
+
+    let fakes = Fakes::of(tmp.path(), &engine.watched()).await;
+    let large = row(&pool, &large).await;
+    assert_eq!(
+        (large.status, large.reservation_id),
+        (JobStatus::Running, None)
+    );
+    assert_eq!(large.assigned_gpus.len(), 3);
+    assert_eq!(skip_warnings(&logs, &large.id).len(), 1);
+    wind_down(&pool, engine, &handle, fakes).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_job_too_large_for_the_shared_pool_is_warned_again_when_a_reservation_activates(
+    pool: PgPool,
+) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 8, &[0, 1, 2, 3], 8192).await;
+    let (mut engine, _handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let blocker = running_job_on(&pool, tmp.path(), &[4], &[2], None, |_| {}).await;
+    reservation(&pool, |new| {
+        new.members = vec![OTHER.into()];
+        new.active = false;
+    })
+    .await;
+    let id = submit(&pool, tmp.path(), 2, 3).await;
+    let logs = Logs::default();
+
+    for _ in 0..2 {
+        engine.tick().instrument(logs.span()).await.unwrap();
+    }
+    complete(&pool, &blocker.id).await;
+    for _ in 0..2 {
+        engine.tick().instrument(logs.span()).await.unwrap();
+    }
+
+    assert!(only_reservation(&pool).await.active);
+    let warning = format!(
+        "Skipping job {id} (user={} name=train): it requests cpus=2 gpus=3 mem=512MB, which the \
+         current resource configuration can never satisfy (largest block of consecutive GPU \
+         IDs: 4). It stays queued until the configuration changes. It belongs to the shared \
+         pool, which it does not fit as the reservations leave it now (cpus=4 largest block of \
+         consecutive GPU IDs: 2 mem=4096MB).",
+        current_user()
+    );
+    assert_eq!(skip_warnings(&logs, &id), [warning.clone(), warning]);
+    assert_eq!(row(&pool, &id).await.status, JobStatus::Queued);
+}
+
+#[sqlx::test(migrations = false)]
+async fn jobs_of_an_expired_reservation_count_in_the_shared_pool_at_once(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 8, &[0, 1, 2, 3], 8192).await;
+    let (mut engine, _handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let ended = reservation(&pool, |new| {
+        new.name = "ended".into();
+        new.gpu_ids = vec![0];
+        new.cpu_ids = vec![0];
+        new.expires_at = Some(past());
+    })
+    .await;
+    let inside = running_job_on(&pool, tmp.path(), &[0], &[0], Some(ended.id), |job| {
+        job.req_mem_mb = 4096;
+    })
+    .await;
+    running_job_on(&pool, tmp.path(), &[1], &[1], None, |job| {
+        job.username = OTHER.into();
+        job.req_mem_mb = 1024;
+    })
+    .await;
+    // It waits for the shared pool's jobs to free memory.
+    reservation(&pool, |new| {
+        new.members = vec![OTHER.into()];
+        new.active = false;
+    })
+    .await;
+    let id = queued_job(&pool, tmp.path(), |job| {
+        job.req_cpus = 1;
+        job.req_gpus = 0;
+        job.req_mem_mb = 1024;
+    })
+    .await
+    .id;
+
+    engine.tick().await.unwrap();
+
+    // The shared pool's jobs now hold 4096 + 1024 MB: 1024 MB more than the 8192 MB less `lab`.
+    let lab = only_reservation(&pool).await;
+    assert_eq!((lab.name.as_str(), lab.active), ("lab", false));
+    assert_eq!(row(&pool, &inside.id).await.reservation_id, None);
+    // Of the shared pool's 4096 MB, none is left; CPUs 2 and 3 are.
+    assert_eq!(row(&pool, &id).await.status, JobStatus::Queued);
+    assert_eq!(engine.watched(), Vec::<JobId>::new());
 }
 
 // Host failures

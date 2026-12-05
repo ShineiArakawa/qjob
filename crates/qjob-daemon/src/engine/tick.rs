@@ -1,4 +1,4 @@
-//! Starting queued jobs (design §7.3).
+//! Starting queued jobs (design §7.3), in each reservation and the shared pool.
 
 use std::collections::HashSet;
 
@@ -6,31 +6,53 @@ use anyhow::Context;
 use jiff::Timestamp;
 use qjob_core::gpu_blocks::max_contiguous_run;
 use qjob_core::job::{JobId, JobStatus};
-use qjob_core::schedule::{AGING_FACTOR, Limits, PlanInput, QueuedJob, RunningJob, plan};
+use qjob_core::reservation::Reservation;
+use qjob_core::schedule::{AGING_FACTOR, Limits, QueuedJob};
+use qjob_core::scope::{
+    ScopedStart, ScopesInput, Waiting, plan_scopes, reservation_limits, shared_limits,
+};
 use qjob_db::{
-    JobRow, ResourceRow, active_jobs, get_job, lock_resources, mark_running, queued_jobs,
+    JobRow, ReservationRow, ResourceRow, active_jobs, get_job, lock_resources, mark_running,
+    queued_jobs,
 };
 use qjob_supervisor::cgroup::check_ready;
 use tracing::{debug, error, warn};
 
 use super::{Engine, PassError};
+use crate::reservations::{core_reservations, holders_among, node_limits, settle};
 
-/// Queued jobs already warned about as unsatisfiable, under one resource configuration.
+/// Queued jobs already warned about as unsatisfiable, under one configuration.
 #[derive(Debug, Default)]
 pub(super) struct Unsatisfiable {
-    /// `updated_at` of the configuration the set belongs to.
-    config: Option<Timestamp>,
+    /// The configuration the set belongs to.
+    config: Option<Config>,
     warned: HashSet<JobId>,
 }
 
+/// What decides whether a job can fit its scope: when the resources were last changed, and the
+/// ID and state of each reservation.
+#[derive(Debug, PartialEq, Eq)]
+struct Config {
+    resources: Timestamp,
+    reservations: Vec<(i64, bool)>,
+}
+
+impl Config {
+    fn of(resources: &ResourceRow, rows: &[ReservationRow]) -> Self {
+        Self {
+            resources: resources.updated_at,
+            reservations: rows.iter().map(|row| (row.id, row.active)).collect(),
+        }
+    }
+}
+
 impl Unsatisfiable {
-    /// Records `now`, the jobs the configuration of `updated_at` cannot satisfy, and returns
-    /// those not warned about yet.
+    /// Records `now`, the jobs `config` cannot satisfy, and returns those not warned about yet.
     ///
     /// A new configuration forgets every warning; a job no longer in `now` is forgotten too.
-    fn update<'a>(&mut self, updated_at: Timestamp, now: &'a [JobId]) -> Vec<&'a JobId> {
-        if self.config != Some(updated_at) {
-            self.config = Some(updated_at);
+    fn update<'a>(&mut self, config: Config, now: &'a [JobId]) -> Vec<&'a JobId> {
+        if self.config.as_ref() != Some(&config) {
+            self.config = Some(config);
             self.warned.clear();
         }
         let fresh = now.iter().filter(|id| !self.warned.contains(id)).collect();
@@ -40,11 +62,12 @@ impl Unsatisfiable {
 }
 
 impl Engine {
-    /// Runs one scheduling pass: starts the queued jobs that fit now.
+    /// Runs one scheduling pass: settles the reservations, then starts the queued jobs that fit
+    /// their scope now.
     ///
     /// The plan is made and recorded in one transaction that holds the resource row; the
-    /// jobs are launched after the commit. A job the configuration can never satisfy is
-    /// warned about once, until the configuration changes.
+    /// jobs are launched after the commit. A job its scope can never satisfy is warned about
+    /// once, until the configuration or a reservation's state changes.
     ///
     /// # Errors
     ///
@@ -82,38 +105,45 @@ impl Engine {
         let queued = queued_jobs(&mut *tx).await.context("reading the queue")?;
         // Not earlier: a job read here may have been submitted while the pass waited.
         let now = Timestamp::now();
+        let rows = settle(&mut tx, &resources, &active, now)
+            .await
+            .context("settling the reservations")?;
 
-        let limits = Limits::node(
-            resources.total_cpus,
-            resources.gpu_ids.clone(),
-            resources.total_mem_mb,
-            resources.max_walltime_sec,
-        );
+        let node = node_limits(&resources);
         let topology = self
             .deps
             .host_topology
             .managed(resources.total_cpus, &resources.gpu_ids);
-        let running: Vec<RunningJob> = active.iter().map(running_job).collect();
-        let waiting: Vec<QueuedJob> = queued.iter().map(queued_job).collect();
-        let plan = plan(&PlanInput {
+        let reservations = core_reservations(&rows);
+        let holders = holders_among(&active, &rows);
+        let waiting: Vec<Waiting> = queued.iter().map(waiting).collect();
+        let plan = plan_scopes(&ScopesInput {
             now,
-            limits: &limits,
+            node: &node,
             topology: &topology,
-            running: &running,
+            reservations: &reservations,
+            holders: &holders,
             queued: &waiting,
-            slots: self.deps.max_workers.saturating_sub(running.len()),
+            max_workers: self.deps.max_workers,
             aging_factor: AGING_FACTOR,
         });
-        self.warn_unsatisfiable(&resources, &queued, &plan.unsatisfiable);
+        self.warn_unsatisfiable(&resources, &rows, &queued, &plan.unsatisfiable);
         if !plan.starts.is_empty() {
             self.check_cgroup().await.map_err(PassError::Fatal)?;
         }
 
         let mut started = Vec::with_capacity(plan.starts.len());
-        for start in plan.starts {
-            let marked = mark_running(&mut tx, &start.id, &start.cpus, &start.gpus, now, None)
-                .await
-                .with_context(|| format!("marking job {} running", start.id))?;
+        for ScopedStart { start, reservation } in plan.starts {
+            let marked = mark_running(
+                &mut tx,
+                &start.id,
+                &start.cpus,
+                &start.gpus,
+                now,
+                reservation,
+            )
+            .await
+            .with_context(|| format!("marking job {} running", start.id))?;
             let read = queued.iter().find(|job| job.id == start.id);
             if !marked {
                 debug!(job = %start.id, "the job left the queue before it could start");
@@ -123,6 +153,7 @@ impl Engine {
                     assigned_cpus: start.cpus,
                     assigned_gpus: start.gpus,
                     started_at: Some(now),
+                    reservation_id: reservation,
                     ..job.clone()
                 });
             } else {
@@ -169,21 +200,35 @@ impl Engine {
         self.launch(fresh.as_ref().unwrap_or(planned)).await
     }
 
-    fn warn_unsatisfiable(&mut self, resources: &ResourceRow, queued: &[JobRow], ids: &[JobId]) {
-        let fresh = self.unsatisfiable.update(resources.updated_at, ids);
+    /// Warns about the jobs of `ids` not warned about under this configuration yet.
+    fn warn_unsatisfiable(
+        &mut self,
+        resources: &ResourceRow,
+        rows: &[ReservationRow],
+        queued: &[JobRow],
+        ids: &[JobId],
+    ) {
+        let fresh = self.unsatisfiable.update(Config::of(resources, rows), ids);
         if fresh.is_empty() {
             return;
         }
         let largest = max_contiguous_run(resources.gpu_ids.iter().copied());
-        let rows = fresh
+        let node = node_limits(resources);
+        let reservations = core_reservations(rows);
+        let jobs = fresh
             .into_iter()
             .filter_map(|id| queued.iter().find(|job| job.id == *id));
-        for job in rows {
+        for job in jobs {
+            let scope = if rows.is_empty() {
+                String::new()
+            } else {
+                scope_note(job, &node, rows, &reservations)
+            };
             warn!(
                 "Skipping job {} (user={} name={}): it requests cpus={} gpus={} mem={}MB, which \
                  the current resource configuration can never satisfy (largest block of \
                  consecutive GPU IDs: {largest}). It stays queued until the configuration \
-                 changes.",
+                 changes.{scope}",
                 job.id,
                 job.username,
                 job.name.as_deref().unwrap_or("None"),
@@ -195,27 +240,49 @@ impl Engine {
     }
 }
 
-fn running_job(job: &JobRow) -> RunningJob {
-    RunningJob {
-        id: job.id.clone(),
-        cpus: job.assigned_cpus.clone(),
-        gpus: job.assigned_gpus.clone(),
-        mem_mb: job.req_mem_mb,
-        walltime_sec: job.walltime_sec,
-        started_at: job.started_at,
-        cancelling: job.status == JobStatus::Cancelling,
-    }
+/// A sentence naming the scope `job` does not fit, and its size.
+///
+/// `rows` and `reservations` are the same reservations, in the same order.
+fn scope_note(
+    job: &JobRow,
+    node: &Limits,
+    rows: &[ReservationRow],
+    reservations: &[Reservation],
+) -> String {
+    let home = rows
+        .iter()
+        .zip(reservations)
+        .find(|(row, _)| row.members.contains(&job.username));
+    let (scope, limits) = match home {
+        Some((row, reservation)) => (
+            format!("reservation {}, which it does not fit", row.name),
+            reservation_limits(node, reservation),
+        ),
+        None => (
+            "the shared pool, which it does not fit as the reservations leave it now".to_owned(),
+            shared_limits(node, reservations),
+        ),
+    };
+    format!(
+        " It belongs to {scope} (cpus={} largest block of consecutive GPU IDs: {} mem={}MB).",
+        limits.cpu_ids.len(),
+        max_contiguous_run(limits.gpu_ids.iter().copied()),
+        limits.total_mem_mb,
+    )
 }
 
-fn queued_job(job: &JobRow) -> QueuedJob {
-    QueuedJob {
-        id: job.id.clone(),
-        cpus: job.req_cpus,
-        gpus: job.req_gpus,
-        mem_mb: job.req_mem_mb,
-        walltime_sec: job.walltime_sec,
-        priority: job.priority,
-        submitted_at: job.submitted_at,
+fn waiting(job: &JobRow) -> Waiting {
+    Waiting {
+        job: QueuedJob {
+            id: job.id.clone(),
+            cpus: job.req_cpus,
+            gpus: job.req_gpus,
+            mem_mb: job.req_mem_mb,
+            walltime_sec: job.walltime_sec,
+            priority: job.priority,
+            submitted_at: job.submitted_at,
+        },
+        user: job.username.clone(),
     }
 }
 
@@ -229,6 +296,14 @@ mod tests {
         names.iter().map(|name| name.parse().unwrap()).collect()
     }
 
+    /// Resources changed at `resources`, and reservations as (ID, active) pairs.
+    fn at(resources: Timestamp, reservations: &[(i64, bool)]) -> Config {
+        Config {
+            resources,
+            reservations: reservations.to_vec(),
+        }
+    }
+
     #[test]
     fn each_job_is_reported_once_per_configuration() {
         let config = Timestamp::UNIX_EPOCH;
@@ -236,11 +311,14 @@ mod tests {
         let both = ids(&["aaaaaaaaaaaa", "bbbbbbbbbbbb"]);
         let mut reports = Unsatisfiable::default();
 
-        assert_eq!(reports.update(config, &both[..1]), [&both[0]]);
-        assert_eq!(reports.update(config, &both), [&both[1]]);
-        assert_eq!(reports.update(config, &both), NONE);
-        assert_eq!(reports.update(changed, &both), [&both[0], &both[1]]);
-        assert_eq!(reports.update(changed, &both), NONE);
+        assert_eq!(reports.update(at(config, &[]), &both[..1]), [&both[0]]);
+        assert_eq!(reports.update(at(config, &[]), &both), [&both[1]]);
+        assert_eq!(reports.update(at(config, &[]), &both), NONE);
+        assert_eq!(
+            reports.update(at(changed, &[]), &both),
+            [&both[0], &both[1]]
+        );
+        assert_eq!(reports.update(at(changed, &[]), &both), NONE);
     }
 
     #[test]
@@ -249,8 +327,25 @@ mod tests {
         let job = ids(&["aaaaaaaaaaaa"]);
         let mut reports = Unsatisfiable::default();
 
-        assert_eq!(reports.update(config, &job), [&job[0]]);
-        assert_eq!(reports.update(config, &[]), NONE);
-        assert_eq!(reports.update(config, &job), [&job[0]]);
+        assert_eq!(reports.update(at(config, &[]), &job), [&job[0]]);
+        assert_eq!(reports.update(at(config, &[]), &[]), NONE);
+        assert_eq!(reports.update(at(config, &[]), &job), [&job[0]]);
+    }
+
+    #[test]
+    fn each_job_is_reported_again_when_a_reservation_comes_changes_state_or_goes() {
+        let config = Timestamp::UNIX_EPOCH;
+        let job = ids(&["aaaaaaaaaaaa"]);
+        let mut reports = Unsatisfiable::default();
+
+        assert_eq!(reports.update(at(config, &[]), &job), [&job[0]]);
+        assert_eq!(reports.update(at(config, &[(1, false)]), &job), [&job[0]]);
+        assert_eq!(reports.update(at(config, &[(1, false)]), &job), NONE);
+        assert_eq!(reports.update(at(config, &[(1, true)]), &job), [&job[0]]);
+        assert_eq!(
+            reports.update(at(config, &[(1, true), (2, false)]), &job),
+            [&job[0]]
+        );
+        assert_eq!(reports.update(at(config, &[(2, false)]), &job), [&job[0]]);
     }
 }
