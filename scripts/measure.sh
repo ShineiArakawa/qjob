@@ -209,6 +209,7 @@ api_cli admin set-resources --cpus 4 --gpus 0 --mem 8G >/dev/null
 # Idle daemon, $IDLE_SECONDS after the start.
 while [ $((SECONDS - START)) -lt "$IDLE_SECONDS" ]; do sleep 0.2; done
 DAEMON_KB="$(rss_kb "$DAEMON_PID" || true)"
+DAEMON_DETAIL="$(mem_detail "$DAEMON_PID" || true)"
 
 # One running job.
 printf '#!/usr/bin/env bash\nsleep 60\n' >"$TMP/sleep.sh"
@@ -219,7 +220,6 @@ is_ours "$SUPERVISOR_PID" "$TMP" || fail "process $SUPERVISOR_PID is not this ru
 sleep 3
 SUPERVISOR_KB="$(rss_kb "$SUPERVISOR_PID" || true)"
 SUPERVISOR_DETAIL="$(mem_detail "$SUPERVISOR_PID" || true)"
-DAEMON_DETAIL="$(mem_detail "$DAEMON_PID" || true)"
 
 # `qjob status`, with the job running.
 BEGIN_NS="$(date +%s%N)"

@@ -261,7 +261,7 @@ Who runs what: `qjob admin migrate`, `install`, `uninstall`, `up`, `down` and `c
 
 7. When everything works, drop the Python tables from the database (`jobs`, `resources` and `api_tokens` in the `public` schema, and `alembic_version` if it exists), for example with `psql`. Keep them until then: they are your way back.
 
-To go back to the Python version: run `sudo qjob admin uninstall` with the Rust executable (it removes the new units and the logind drop-in, and stops the jobs), then, with the **Python** executable (use its full path, so that the units name it), run `sudo /path/to/python/qjob admin install --svc-env-file /absolute/path/to/.env` and `sudo /path/to/python/qjob admin up`. The Python tables were never changed, so its data and tokens are intact, but the token files on disk are now the Rust ones: restore the backed-up `~/.config/qjob/token` of each user. If a file was not backed up, the Python version cannot issue a new token while the old one exists: delete that user's row from the `api_tokens` table first, then run `qjob admin create-token <user>` with the Python executable. Jobs that were running when the Python services were stopped are gone.
+To go back to the Python version: run `sudo qjob admin uninstall` with the Rust executable (it removes the new units and the logind drop-in, and stops the jobs), then, with the **Python** executable (use its full path, so that the units name it), run `sudo /path/to/python/qjob admin install --svc-env-file /absolute/path/to/.env` and `sudo /path/to/python/qjob admin up`. The Python tables were never changed, so its data and tokens are intact, but the token files on disk are now the Rust ones: restore the backed-up `~/.config/qjob/token` of each user. If a file was not backed up, the Python version cannot issue a new token while the old one exists: delete that user's row from the Python version's table `public.api_tokens`, in the database that the Python `QJOB_DB_URL` points at (`DELETE FROM public.api_tokens WHERE username = '<user>';` in `psql`), first, then run `qjob admin create-token <user>` with the Python executable. Jobs that were running when the Python services were stopped are gone.
 
 ## User Management
 
@@ -661,15 +661,15 @@ Measured with `scripts/measure.sh` on a release build (`lto = "fat"`, `codegen-u
 
 | Measurement | Result | Target |
 | --- | ---: | ---: |
-| Daemon resident memory (RSS), idle | 13.0 MB | 50 MB |
+| Daemon resident memory (RSS), idle | 12.9 MB | 50 MB |
 | Supervisor resident memory (RSS), one running job | 6.9 MB | 5 MB |
-| `qjob status`, mean of 100 calls | 5.6 ms | 20 ms |
+| `qjob status`, mean of 100 calls | 5.7 ms | 20 ms |
 
 The 5 MB target for the supervisor's RSS is **not met**. RSS counts every resident page the process maps, including the pages of the shared `qjob` executable, which all supervisors (and the daemon and the CLI) map from the same file. Two more numbers from `/proc/<pid>/smaps_rollup` show what an additional job really costs:
 
 | Process | RSS | Pss | Private | Anonymous |
 | --- | ---: | ---: | ---: | ---: |
-| Daemon, idle | 13.0 MB | 8.5 MB | 6.5 MB | 2.8 MB |
+| Daemon, idle | 12.9 MB | 10.2 MB | 10.1 MB | 2.6 MB |
 | Supervisor, one job running | 6.9 MB | 2.7 MB | 0.7 MB | 0.6 MB |
 | Supervisor, two jobs running | 6.9 MB | 2.1 MB | 0.7 MB | 0.6 MB |
 

@@ -9,9 +9,9 @@ This is the procedure for the checks that need root on the real host: privilege 
 > - Part B uses a test database and a test port (8100) wherever a step allows it, so that it does not touch production data. The units, the logind drop-in and the cgroups are system-wide and cannot be separated from production.
 > - Steps 12 and 13 need a second terminal and an SSH login. Step 14 removes what Part B installed.
 
-Prerequisites: `jq`, `curl`, `docker` (step 1 only), `systemd-run`, `busctl`, `loginctl`, `pgrep`, `ssh` (step 13; add your public key to `~alice/.ssh/authorized_keys` for the test account), `sudo`, the Rust toolchain, and PostgreSQL with `psql` run through `sudo -u postgres`.
+Prerequisites: `jq`, `curl`, `docker` (step 1 only), `systemd-run`, `busctl`, `loginctl`, `pgrep`, `ssh` (step 13; add your public key to `~qjobsmoke/.ssh/authorized_keys` for the test account), `sudo`, the Rust toolchain, and PostgreSQL with `psql` run through `sudo -u postgres`.
 
-Conventions used below: `alice` is a **dedicated test account created in step 4** (not a real user: step 5 overwrites her token file), who submits jobs, `/srv/qjob` is a persistent directory (not `/tmp`), `qjob_smoke` is the test database, and `QJOB` is the executable under test.
+Conventions used below: `qjobsmoke` is a **dedicated test account created in step 4** (not a real user: step 5 overwrites her token file), who submits jobs, `/srv/qjob` is a persistent directory (not `/tmp`), `qjob_smoke` is the test database, and `QJOB` is the executable under test.
 
 ```bash
 cd /path/to/qjob                      # the checkout of the Rust version
@@ -101,18 +101,27 @@ Before you begin: no job is running or queued, you have a backup of the producti
 
 ### 4. A test database and the migration
 
-Create the test database and an env file for it. The daemon will read this file, so `QJOB_ADMIN_USERS` names the admin of the test.
+First create the dedicated test account (the check stops you if the name is taken), then the test database and an env file for it. The daemon will read this file, so `QJOB_ADMIN_USERS` names the admin of the test.
+
+```bash
+if id qjobsmoke >/dev/null 2>&1; then
+  echo "STOP: the account qjobsmoke already exists; do not continue (step 14 would remove it). Choose another name everywhere." >&2
+else
+  sudo useradd -m -s /bin/bash -c qjob-smoke-test-account qjobsmoke && echo "created qjobsmoke"
+fi
+```
+
+If it printed `STOP`, do not run anything below. Otherwise it printed `created qjobsmoke`; the account's comment field marks it as created here, and step 14 removes only an account that has this mark.
 
 ```bash
 sudo -u postgres psql -c "CREATE ROLE qjob_smoke LOGIN PASSWORD 'smokepass'" \
                       -c "CREATE DATABASE qjob_smoke OWNER qjob_smoke"
-sudo useradd -m -s /bin/bash alice           # the dedicated test account; step 14 removes it
 sudo install -d -m 0755 /srv/qjob /srv/qjob/smoke
-sudo chown alice: /srv/qjob/smoke
+sudo chown qjobsmoke: /srv/qjob/smoke
 sudo install -m 0600 /dev/null /srv/qjob/smoke.env
 sudo tee /srv/qjob/smoke.env >/dev/null <<'EOF'
 QJOB_DB_URL=postgresql://qjob_smoke:smokepass@127.0.0.1:5432/qjob_smoke
-QJOB_ADMIN_USERS=alice
+QJOB_ADMIN_USERS=qjobsmoke
 EOF
 sudo install -m 0755 target/release/qjob "$QJOB"
 ```
@@ -135,13 +144,13 @@ sudo "$QJOB" admin uninstall           # only when the Python units exist; answe
 sudo "$QJOB" admin install --env-file /srv/qjob/smoke.env --port 8100 --poll-interval 2
 systemctl cat qjob.service qjob-jobs.service
 sudo "$QJOB" admin up
-sudo "$QJOB" --env-file /srv/qjob/smoke.env admin create-token alice
+sudo "$QJOB" --env-file /srv/qjob/smoke.env admin create-token qjobsmoke
 ```
 
-From here on, keep two shells: yours, for the commands that start with `sudo`, and a second one for alice, who is the admin of this test (`QJOB_ADMIN_USERS`), for all the other commands (alice does not need `sudo` rights). Open the shell for alice and keep it for the following steps:
+From here on, keep two shells: yours, for the commands that start with `sudo`, and a second one for qjobsmoke, who is the admin of this test (`QJOB_ADMIN_USERS`), for all the other commands (qjobsmoke does not need `sudo` rights). Open the shell for qjobsmoke and keep it for the following steps:
 
 ```bash
-sudo -u alice -H bash --login
+sudo -u qjobsmoke -H bash --login
 export QJOB_API_URL=http://127.0.0.1:8100
 export QJOB=/usr/local/bin/qjob
 cd /srv/qjob/smoke
@@ -155,7 +164,7 @@ Expected:
 - `install` prints `Written /etc/systemd/system/qjob-jobs.service`, `Written /etc/systemd/system/qjob.service`, `Written /etc/systemd/logind.conf.d/50-qjob.conf`, `Reloaded systemd daemon.`, a line about `RemoveIPC=no` and `Service enabled (will start on boot).`
 - `systemctl cat` shows `qjob-jobs.service` with `Type=notify`, `ExecStart=/usr/local/bin/qjob internal hold`, `Delegate=yes`, `OOMPolicy=continue`, `OOMScoreAdjust=-1000`, and `qjob.service` with `Requires=qjob-jobs.service`, `ExecStart=/usr/local/bin/qjob --env-file /srv/qjob/smoke.env admin daemon --job-cgroup /sys/fs/cgroup/system.slice/qjob-jobs.service --host 127.0.0.1 --port 8100 ...`, `Restart=on-failure`, `RestartPreventExitStatus=78`, `KillMode=mixed`, `StateDirectory=qjob`.
 - `up` prints `qjob started.`; `systemctl is-active qjob.service qjob-jobs.service` prints `active` twice; `sudo systemctl status qjob` shows a `Status:` line such as `0 running, 0 queued`.
-- `create-token` prints `Token for alice: ...` and `Token saved to` alice's `~/.config/qjob/token`; the file belongs to alice.
+- `create-token` prints `Token for qjobsmoke: ...` and `Token saved to` qjobsmoke's `~/.config/qjob/token`; the file belongs to qjobsmoke.
 - `set-resources` prints `Resources updated.` and a table whose `Memory limit` row says `on` (not `on (not enforced: ...)`).
 
 ```bash
@@ -192,7 +201,7 @@ $QJOB log $JOB
 Expected:
 
 - `status` prints one `label : value` line per field, with the labels padded to 12 characters, including `Status       : done`, `CPUs         : 2 (IDs a,b)`, `GPUs         : 1 (IDs g)`, `Memory       : 512 MB`, and a `Peak memory  : <n> MB` line (the job is short, so the line can be missing if no sample was taken).
-- The log shows `uid=<alice's uid>(alice) gid=...` with alice's groups (not root), `2` for `nproc`, a `cpuset:` line that lists exactly the CPUs of `status` (for example `4-5`), and `CUDA_VISIBLE_DEVICES=g` with the GPU ID of `status`, and `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
+- The log shows `uid=<qjobsmoke's uid>(qjobsmoke) gid=...` with qjobsmoke's groups (not root), `2` for `nproc`, a `cpuset:` line that lists exactly the CPUs of `status` (for example `4-5`), and `CUDA_VISIBLE_DEVICES=g` with the GPU ID of `status`, and `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
 - On a host with several NUMA nodes, `qjob resources` shows a per-node table, and the assigned CPUs are on the node of the assigned GPU (compare with `lscpu -e=CPU,NODE`, `nvidia-smi topo -m`).
 
 ### 7. A job over its memory limit is killed alone
@@ -237,7 +246,7 @@ cat $CG/memory.max $CG/cpuset.cpus | diff - /tmp/before.txt && echo same
 $QJOB status $STAY
 ```
 
-Expected: `same` twice; the job is still `running` with the same process (`pgrep -u alice -f 'sleep 600'` prints the same PID before and after); `systemctl is-active qjob-jobs.service` stays `active`. Remove `/tmp/before.txt`. Leave `stay` running for the next step.
+Expected: `same` twice; the job is still `running` with the same process (`pgrep -u qjobsmoke -f 'sleep 600'` prints the same PID before and after); `systemctl is-active qjob-jobs.service` stays `active`. Remove `/tmp/before.txt`. Leave `stay` running for the next step.
 
 ### 9. The holder process dies
 
@@ -253,7 +262,7 @@ sudo journalctl -u qjob --since "1 min ago" --no-pager | tail -n 20
 $QJOB status $STAY
 ```
 
-Expected: both units are `active` again after at most 20 seconds, `MainPID` of the jobs unit is a new number, the journal shows the daemon exiting with an error about the job cgroup and being restarted (`Restart=on-failure`, 5 seconds), and `stay` is `failed` with `Fail reason` `terminated` or `lost`. No `sleep 600` process of alice remains (`pgrep -u alice -f 'sleep 600'` prints nothing). A new job runs normally (`$QJOB submit assign.sh` ends `done`).
+Expected: both units are `active` again after at most 20 seconds, `MainPID` of the jobs unit is a new number, the journal shows the daemon exiting with an error about the job cgroup and being restarted (`Restart=on-failure`, 5 seconds), and `stay` is `failed` with `Fail reason` `terminated` or `lost`. No `sleep 600` process of qjobsmoke remains (`pgrep -u qjobsmoke -f 'sleep 600'` prints nothing). A new job runs normally (`$QJOB submit assign.sh` ends `done`).
 
 ### 10. `qjob admin down` does not stop jobs; `--kill-jobs` does
 
@@ -263,7 +272,7 @@ $QJOB submit long.sh
 LONG=<id>
 sudo "$QJOB" admin down
 systemctl is-active qjob.service qjob-jobs.service
-pgrep -u alice -f 'sleep 900'
+pgrep -u qjobsmoke -f 'sleep 900'
 sudo "$QJOB" admin up
 sleep 10
 $QJOB status $LONG
@@ -274,7 +283,7 @@ Expected: `down` prints `qjob stopped; running jobs continue. Use ...`; the daem
 ```bash
 sudo "$QJOB" admin down --kill-jobs
 systemctl is-active qjob.service qjob-jobs.service
-pgrep -u alice -f 'sleep 900'
+pgrep -u qjobsmoke -f 'sleep 900'
 sudo "$QJOB" admin up
 sleep 15
 $QJOB status $LONG
@@ -284,7 +293,7 @@ Expected: `down --kill-jobs` prints `qjob stopped; all running jobs were termina
 
 ### 11. `qjob dash` leaves the terminal usable
 
-Run this in a real terminal (not in a pipe), as alice, once for each way of leaving. After each, type a few characters and check that they are echoed, the cursor is visible and the screen is back to the normal one with your earlier output.
+Run this in a real terminal (not in a pipe), as qjobsmoke, once for each way of leaving. After each, type a few characters and check that they are echoed, the cursor is visible and the screen is back to the normal one with your earlier output.
 
 ```bash
 $QJOB dash --refresh 1        # leave with q
@@ -292,7 +301,7 @@ $QJOB dash --refresh 1        # leave with Ctrl-C
 $QJOB dash --refresh 1        # leave with: kill -TERM <pid> from a second terminal
 ```
 
-For the third, find the PID in the second terminal with `pgrep -u alice -f 'qjob dash'`.
+For the third, find the PID in the second terminal with `pgrep -u qjobsmoke -f 'qjob dash'`.
 
 Expected: the dashboard shows the header, `Resources`/`Statistics`, `Running`, `Queued`, `Recently Completed` and a footer, and refreshes every second; in all three cases the shell prompt comes back with a normal terminal (`stty -a` shows `echo` and `icanon`). A broken terminal after any of them is a failure; run `reset` and report it.
 
@@ -308,12 +317,12 @@ Expected: `b false`; the file contains `[Login]` and `RemoveIPC=no`; no `RemoveI
 
 ### 13. A job survives the logout of its submitter
 
-This reproduces "logging out removes the files in the temporary directory and the job stops". It needs a login by SSH and no other session of alice (check with `loginctl list-sessions`, `who`, and close terminals, `tmux` and `screen` sessions of alice; `sudo -u alice` shells do not count as login sessions but close them too).
+This reproduces "logging out removes the files in the temporary directory and the job stops". It needs a login by SSH and no other session of qjobsmoke (check with `loginctl list-sessions`, `who`, and close terminals, `tmux` and `screen` sessions of qjobsmoke; `sudo -u qjobsmoke` shells do not count as login sessions but close them too).
 
-On your workstation, log in over SSH as alice and submit:
+On your workstation, log in over SSH as qjobsmoke and submit:
 
 ```bash
-ssh alice@<host>
+ssh qjobsmoke@<host>
 export QJOB_API_URL=http://127.0.0.1:8100
 cd /srv/qjob/smoke
 cat > shm.sh <<'EOF'
@@ -327,7 +336,7 @@ EOF
 /usr/local/bin/qjob submit shm.sh
 ```
 
-Note the job ID, wait until `qjob status <id>` shows `running` and `ls /dev/shm/qjob-smoke-*` shows the file, then **log out of every session of alice** (`exit` in all of them; confirm with `loginctl list-sessions` as root that alice has none). Wait 150 seconds, then log in again and:
+Note the job ID, wait until `qjob status <id>` shows `running` and `ls /dev/shm/qjob-smoke-*` shows the file, then **log out of every session of qjobsmoke** (`exit` in all of them; confirm with `loginctl list-sessions` as root that qjobsmoke has none). Wait 150 seconds, then log in again and:
 
 ```bash
 qjob status <id>
@@ -339,14 +348,18 @@ Expected: `Status       : done`, `Exit code    : 0`, and the log is `written by 
 ### 14. Clean up
 
 ```bash
-exit                                                   # leave alice's shell
+exit                                                   # leave qjobsmoke's shell
 sudo "$QJOB" admin uninstall --yes
 systemctl list-units 'qjob*' --all --no-pager
 ls /etc/systemd/system | grep -i qjob || echo "no qjob units"
 ls /etc/systemd/logind.conf.d 2>/dev/null | grep qjob || echo "no qjob logind drop-in"
 sudo -u postgres psql -c "DROP DATABASE qjob_smoke" -c "DROP ROLE qjob_smoke"
 sudo rm -rf /srv/qjob/smoke /srv/qjob/smoke.env
-sudo userdel -r alice
+if getent passwd qjobsmoke | grep -q ':qjob-smoke-test-account:'; then
+  sudo userdel -r qjobsmoke
+else
+  echo "qjobsmoke was not created by step 4 of this procedure: not removed" >&2
+fi
 ```
 
 Expected: `uninstall` stops both units and prints `Removed ...` for every file it removes (`Not found, skipping` for those that do not exist) and `Services uninstalled.`; no unit named `qjob*` remains; no logind drop-in remains; the test database and role are gone. The `RemoveIPC` setting returns to what it was before.
@@ -358,7 +371,7 @@ Expected: `uninstall` stops both units and prints `Removed ...` for every file i
 Part B replaces the Python units. If the test fails and you must restore production:
 
 1. `sudo "$QJOB" admin uninstall --yes` (step 14).
-2. With the **Python** executable (its full path, so that the units name it), install its units again: `sudo /path/to/python/qjob admin install --svc-env-file /absolute/path/to/.env` and `sudo /path/to/python/qjob admin up`, as that version's README describes. Its tables were never changed (the Rust version works in the `qjob` schema), so no data has to be restored, and because the test used only the account `alice` (which `userdel -r` removes), no real user's token file `~/.config/qjob/token` was overwritten (if you used a real account instead, restore its backed-up token file, or delete its row in the Python `api_tokens` table and issue a new token with the Python `create-token`); jobs that were running when the Python services were stopped are gone.
+2. With the **Python** executable (its full path, so that the units name it), install its units again: `sudo /path/to/python/qjob admin install --svc-env-file /absolute/path/to/.env` and `sudo /path/to/python/qjob admin up`, as that version's README describes. Its tables were never changed (the Rust version works in the `qjob` schema), so no data has to be restored, and because the test used only the account `qjobsmoke` (which `userdel -r` removes), no real user's token file `~/.config/qjob/token` was overwritten (if you used a real account instead, restore its backed-up token file, or delete its row in the Python `api_tokens` table and issue a new token with the Python `create-token`); jobs that were running when the Python services were stopped are gone.
 
 ## Result
 
