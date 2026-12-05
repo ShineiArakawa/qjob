@@ -16,6 +16,7 @@ use std::future::Future;
 use std::io::{self, BufRead, ErrorKind, Write};
 use std::process::ExitCode;
 
+use qjob_api::reservation::ReservationResponse;
 use qjob_client::{Client, ClientConfig, ClientError};
 
 use crate::cli::Command;
@@ -85,6 +86,21 @@ pub fn block_on<F: Future>(future: F) -> Result<F::Output, Failure> {
         .build()
         .map_err(Failure::msg)?;
     Ok(runtime.block_on(future))
+}
+
+/// Every reservation; none from a daemon older than reservations, which answers 404.
+///
+/// # Errors
+///
+/// Any [`ClientError`] other than a 404.
+pub async fn reservations_or_none(
+    client: &Client,
+) -> Result<Vec<ReservationResponse>, ClientError> {
+    match client.reservations().await {
+        Ok(list) => Ok(list.reservations),
+        Err(ClientError::Api { status: 404, .. }) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// The text shown for an API error: the bare `detail` for the given statuses, else the

@@ -164,6 +164,34 @@ fn reservation(name: &str, owner: &str, members: &[&str]) -> Value {
     })
 }
 
+/// The job a submission creates: one named `lab-job` goes to the active `lab`, one named
+/// `waiting-job` to the pending `waiting`.
+fn submitted(body: &str) -> Value {
+    let mut job = job("a1b2c3d4e5f6", "queued");
+    if body.contains(r#""lab-job""#) {
+        job["reservation"] = "lab".into();
+    } else if body.contains(r#""waiting-job""#) {
+        job["reservation"] = "waiting".into();
+        job["wait_reason"] = "reservation_pending".into();
+    }
+    job
+}
+
+/// 32 CPUs and GPUs 0-3; the reservations leave GPUs 0-1 and 28 CPUs to the shared pool.
+fn resources() -> Value {
+    json!({
+        "total_cpus": 32, "total_gpus": 4, "total_mem_mb": 131_072, "max_walltime_sec": null,
+        "gpu_ids": [0, 1, 2, 3], "used_cpus": 8, "used_gpus": 2, "used_mem_mb": 32768,
+        "free_gpu_ids": [0, 2, 3], "max_contiguous_free_gpus": 2,
+        "enforce_mem": true, "mem_enforced": true,
+        "shared": {
+            "cpus": 28, "gpu_ids": [0, 1], "mem_mb": 65536, "used_cpus": 8,
+            "used_gpus": 1, "used_mem_mb": 32768, "free_gpu_ids": [0],
+            "max_contiguous_free_gpus": 1,
+        },
+    })
+}
+
 async fn answer(
     State(seen): State<Seen>,
     headers: axum::http::HeaderMap,
@@ -187,7 +215,7 @@ async fn answer(
             "Bearer carol-token" => (200, json!({"username": "carol", "admin": true})),
             _ => (200, json!({"username": "alice", "admin": false})),
         },
-        ("POST", ["jobs"]) => (200, job("a1b2c3d4e5f6", "queued")),
+        ("POST", ["jobs"]) => (200, submitted(&body)),
         // More than was asked for, as a daemon that does not know the `user` filter sends.
         ("GET", ["jobs"]) if uri.query().is_some_and(|q| q.contains("user=carol")) => {
             let mut jobs = vec![
@@ -232,15 +260,10 @@ async fn answer(
                 json!({"job_id": "x", "stream": stream, "content": format!("{stream} text\nno newline")}),
             )
         }
-        ("GET" | "PUT", ["resources"]) => (
-            200,
-            json!({
-                "total_cpus": 32, "total_gpus": 4, "total_mem_mb": 131_072, "max_walltime_sec": null,
-                "gpu_ids": [0, 1, 2, 3], "used_cpus": 8, "used_gpus": 2, "used_mem_mb": 32768,
-                "free_gpu_ids": [0, 2, 3], "max_contiguous_free_gpus": 2,
-                "enforce_mem": true, "mem_enforced": true,
-            }),
-        ),
+        ("GET" | "PUT", ["resources"]) => (200, resources()),
+        ("GET", ["reservations"]) if authorization == "Bearer old-daemon-token" => {
+            (404, json!({"detail": "Not Found"}))
+        }
         // alice is a member of bob's `lab`; carol is in no reservation.
         ("GET", ["reservations"]) => (
             200,
@@ -257,6 +280,13 @@ async fn answer(
             json!({"detail": "GPU 2 is held by reservation 'lab' (bob) until 2026-12-12 09:00."}),
         ),
         ("POST", ["reservations"]) => (201, reservation("lab", "alice", &[])),
+        ("GET", ["reservations", "waiting"]) => {
+            let mut pending = reservation("waiting", "alice", &[]);
+            pending["status"] = "pending".into();
+            pending["activated_at"] = Value::Null;
+            pending["ready_by"] = "2026-12-06T04:59:30Z".into();
+            (200, pending)
+        }
         ("GET" | "PATCH", ["reservations", name]) => (200, reservation(name, "bob", &["alice"])),
         ("DELETE", ["reservations", _]) => (204, Value::Null),
         _ => (500, json!({"detail": "unexpected request"})),
@@ -876,6 +906,42 @@ fn submit_warns_about_a_working_directory_in_a_temporary_directory() {
     assert_eq!(api.requests().len(), 1);
 }
 
+#[test]
+fn submit_names_the_reservation_of_the_job() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    std::fs::write(sandbox.path("job.sh"), "echo hi\n").unwrap();
+    let output = sandbox.run(&api.url, &["submit", "job.sh", "--name", "lab-job"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.starts_with("Submitted job a1b2c3d4e5f6\nReservation: lab\nID"),
+        "{out}"
+    );
+    assert_eq!(api.requests().len(), 1);
+}
+
+#[test]
+fn submit_into_a_pending_reservation_says_when_it_should_be_ready() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    std::fs::write(sandbox.path("job.sh"), "echo hi\n").unwrap();
+    let output = sandbox.run(&api.url, &["submit", "job.sh", "--name", "waiting-job"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let out = stdout(&output);
+    assert!(
+        out.starts_with(
+            "Submitted job a1b2c3d4e5f6\n\
+             Reservation: waiting (pending, ready by 2026-12-06 05:00+00:00 at the latest)\nID"
+        ),
+        "{out}"
+    );
+    let requests = api.requests();
+    assert!(requests[0].starts_with("POST /jobs "), "{requests:?}");
+    assert_eq!(requests[1..], ["GET /reservations/waiting "]);
+}
+
 /// Whose jobs the user's own are is the daemon's answer: `$USER` is not sent.
 #[test]
 fn status_asks_for_ones_own_jobs_without_naming_a_user() {
@@ -1050,6 +1116,44 @@ fn resources_prints_the_view() {
     assert!(out.starts_with("RESOURCE "), "{out}");
     assert!(out.contains("Free GPU IDs       0,2,3\n"), "{out}");
     assert!(out.contains("Memory limit"), "{out}");
+}
+
+#[test]
+fn resources_shows_the_shared_pool_and_each_reservation() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["resources"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    let lines: Vec<&str> = out.lines().collect();
+    let at = lines.iter().position(|l| l.starts_with("SCOPE")).unwrap();
+    assert_eq!(lines[at - 1], "", "{out}");
+    assert_eq!(lines[at], "SCOPE   GPUS  CPUS        MEM  USED", "{out}");
+    assert!(lines[at + 1].chars().all(|c| c == '-'), "{out}");
+    assert_eq!(
+        lines[at + 2..],
+        [
+            "shared  0-1   0-15,20-31  64G  GPU 1/2, CPU 8/28, 32G/64G",
+            "lab     2-3   16-19       64G  GPU 0/2, CPU 0/4, 0G/64G",
+            "solo    2-3   16-19       64G  GPU 0/2, CPU 0/4, 0G/64G",
+        ],
+        "{out}"
+    );
+    assert_eq!(api.requests(), ["GET /resources ", "GET /reservations "]);
+}
+
+/// A daemon older than reservations answers 404 for them: the view is the one it always was.
+#[test]
+fn resources_from_an_older_daemon_are_shown_as_before() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let reserved = stdout(&sandbox.run(&api.url, &["resources"]));
+    std::fs::write(sandbox.path("token"), "old-daemon-token\n").unwrap();
+    let output = sandbox.run(&api.url, &["resources"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let (before, _) = reserved.split_once("\n\nSCOPE").unwrap();
+    assert_eq!(stdout(&output), format!("{before}\n"));
 }
 
 #[test]

@@ -1,0 +1,22 @@
+---
+source: crates/qjob-cli/src/table.rs
+expression: job_detail(&job_in_pending_reservation())
+---
+ID           : d4e5f6a1b2c3
+Name         : eval
+User         : sato
+Status       : queued
+Reservation  : araka
+Waiting      : reservation is pending
+CPUs         : 4
+GPUs         : 1
+Memory       : 16384 MB
+Priority     : 50
+Submitted    : 2026-05-01 12:00:00+00:00
+Started      : —
+Finished     : —
+Exit code    : —
+Script       : /home/sato/job.sh
+Workdir      : —
+Stdout log   : —
+Stderr log   : —

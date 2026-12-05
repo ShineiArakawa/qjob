@@ -18,7 +18,7 @@ pub fn run(args: &SetResourcesArgs, env: &Env) -> Outcome {
     let resources = block_on(client.set_resources(&request))?
         .map_err(|e| Failure::Message(api_message(&e, &[400])))?;
     println_styled(format_args!("Resources {}.", style::success("updated")))?;
-    println_out(&resources_view(&resources))
+    println_out(&resources_view(&resources, &[]))
 }
 
 /// Turns the arguments into a request, with Python's checks and messages.

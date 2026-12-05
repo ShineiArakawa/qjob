@@ -18,6 +18,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use jiff::Timestamp;
 use qjob_api::job::{JobListQuery, JobResponse};
+use qjob_api::reservation::ReservationResponse;
 use qjob_api::resource::ResourceResponse;
 use qjob_client::{Client, ClientError};
 use ratatui::DefaultTerminal;
@@ -26,6 +27,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, interval, sleep_until};
 
 use self::view::{Counts, DashData, MAX_DONE_ROWS, MAX_QUEUE_ROWS};
+use crate::cmd::reservations_or_none;
 
 /// How often the screen is redrawn for the clock and the elapsed times.
 const CLOCK_TICK: Duration = Duration::from_secs(1);
@@ -37,6 +39,7 @@ struct Fetched {
     resources: ResourceResponse,
     jobs: Vec<JobResponse>,
     counts: Counts,
+    reservations: Vec<ReservationResponse>,
 }
 
 type Fetch<'a> = Pin<Box<dyn Future<Output = Result<Fetched, ClientError>> + 'a>>;
@@ -104,6 +107,7 @@ async fn event_loop(
         resources: None,
         jobs: Vec::new(),
         counts: Counts::default(),
+        reservations: Vec::new(),
         error: None,
         now: Timestamp::now(),
     };
@@ -126,6 +130,7 @@ async fn event_loop(
                         data.resources = Some(fetched.resources);
                         data.jobs = fetched.jobs;
                         data.counts = fetched.counts;
+                        data.reservations = fetched.reservations;
                         data.error = None;
                     }
                     Err(e) => data.error = Some(describe(&e)),
@@ -187,8 +192,8 @@ fn describe(error: &ClientError) -> String {
     }
 }
 
-/// One refresh: the resources, every running job, the first queued jobs, the newest finished
-/// jobs, and the counts the statistics need.
+/// One refresh: the resources, the reservations, every running job, the first queued jobs, the
+/// newest finished jobs, and the counts the statistics need.
 ///
 /// The running jobs are few by nature, and only their number of rows is bounded by the screen,
 /// so all of them are asked for. The queue and the history can be long, so only the rows that
@@ -212,8 +217,9 @@ async fn fetch_all(client: &Client) -> Result<Fetched, ClientError> {
         query(Some("done"), "submitted", 1),
         query(Some("failed"), "submitted", 1),
     );
-    let (resources, running, queued, recent, total, done, failed) = tokio::try_join!(
+    let (resources, reservations, running, queued, recent, total, done, failed) = tokio::try_join!(
         client.resources(),
+        reservations_or_none(client),
         client.all_jobs(&running_q),
         client.jobs(&queued_q),
         client.jobs(&recent_q),
@@ -233,6 +239,7 @@ async fn fetch_all(client: &Client) -> Result<Fetched, ClientError> {
         resources,
         jobs,
         counts,
+        reservations,
     })
 }
 
@@ -261,7 +268,8 @@ mod tests {
         })
     }
 
-    /// Answers like the daemon; `fail_state` makes the jobs of that state answer 500.
+    /// Answers like the daemon; `fail_state` makes the jobs of that state answer 500, or names
+    /// how the reservations answer: `reservations` with 500, `old server` with 404.
     async fn answer(
         State((seen, fail_state)): State<(Seen, Option<&'static str>)>,
         uri: Uri,
@@ -274,6 +282,33 @@ mod tests {
                 "gpu_ids": [0, 1], "used_cpus": 1, "used_gpus": 0, "used_mem_mb": 1,
             });
             return (StatusCode::OK, axum::Json(body));
+        }
+        if uri.path() == "/reservations" {
+            return match fail_state {
+                Some("old server") => (
+                    StatusCode::NOT_FOUND,
+                    axum::Json(json!({"detail": "Not Found"})),
+                ),
+                Some("reservations") => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({"detail": "boom"})),
+                ),
+                _ => (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "reservations": [{
+                            "name": "lab", "owner": "bob", "members": ["alice"],
+                            "gpu_ids": [1], "cpu_ids": [4, 5, 6, 7], "mem_mb": 512,
+                            "status": "active", "created_at": "2026-05-01T12:00:00Z",
+                            "activated_at": "2026-05-01T12:00:00Z",
+                            "expires_at": "2026-05-08T12:00:00Z", "duration_sec": null,
+                            "used_gpus": 0, "used_cpus": 0, "used_mem_mb": 0,
+                            "free_gpu_ids": [1],
+                        }],
+                        "mode": "admin",
+                    })),
+                ),
+            };
         }
         let state = query
             .split('&')
@@ -335,6 +370,7 @@ mod tests {
         };
         let mut expected = vec![
             "/resources?".to_owned(),
+            "/reservations?".to_owned(),
             jobs("running%2Ccancelling", "submitted", 1000),
             jobs("queued", "submitted", 20),
             jobs("done%2Cfailed%2Ccancelled", "finished", 10),
@@ -357,6 +393,12 @@ mod tests {
         let ids: Vec<&str> = fetched.jobs.iter().map(|j| j.id.as_str()).collect();
         assert_eq!(ids, ["r1", "r2", "q1", "q2", "d1", "c1"]);
         assert_eq!(fetched.resources.total_cpus, 8);
+        let names: Vec<&str> = fetched
+            .reservations
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(names, ["lab"]);
     }
 
     #[tokio::test]
@@ -364,6 +406,25 @@ mod tests {
         let (client, _) = serve(Some("failed")).await;
         let error = fetch_all(&client).await.err().expect("must fail");
         assert!(describe(&error).contains("boom"), "{error}");
+    }
+
+    /// The reservations fail the refresh like any other request; the screen keeps what it had.
+    #[tokio::test]
+    async fn failing_reservations_fail_the_refresh() {
+        let (client, _) = serve(Some("reservations")).await;
+        let error = fetch_all(&client).await.err().expect("must fail");
+        assert!(describe(&error).contains("boom"), "{error}");
+    }
+
+    /// A server older than reservations answers 404: there are none, and the rest is shown.
+    #[tokio::test]
+    async fn an_older_server_has_no_reservations() {
+        let (client, seen) = serve(Some("old server")).await;
+        let fetched = fetch_all(&client).await.unwrap();
+        assert_eq!(fetched.reservations, []);
+        assert_eq!(fetched.counts.total, 500);
+        assert_eq!(fetched.jobs.len(), 6);
+        assert!(seen.lock().unwrap().contains(&"/reservations?".to_owned()));
     }
 
     #[test]

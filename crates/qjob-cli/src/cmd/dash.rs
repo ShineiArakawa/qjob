@@ -18,7 +18,7 @@ pub fn run(args: &DashArgs, env: &Env) -> Outcome {
     block_on(dashboard::run(client, refresh))?.map_err(Failure::msg)
 }
 
-/// The smallest refresh interval, in seconds; each refresh makes seven requests.
+/// The smallest refresh interval, in seconds; each refresh makes eight requests.
 const MIN_REFRESH_SECONDS: f64 = 0.1;
 
 /// The refresh option as a duration of at least [`MIN_REFRESH_SECONDS`].
