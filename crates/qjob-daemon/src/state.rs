@@ -8,6 +8,7 @@ use sqlx::PgPool;
 
 use crate::auth::AdminPolicy;
 use crate::engine::EngineHandle;
+use crate::inspect::Inspector;
 
 /// What the daemon found out about the host at start-up.
 #[derive(Clone, Debug)]
@@ -29,4 +30,9 @@ pub struct AppState {
     pub admin: Arc<AdminPolicy>,
     /// The host's resources.
     pub host: Arc<HostInfo>,
+    /// How a submission's script and working directory are looked at.
+    pub inspector: Inspector,
+    /// Whether a token counts, on a connection from this host, only from a process of the
+    /// token's user (see [`crate::peer`]).
+    pub peer_check: bool,
 }

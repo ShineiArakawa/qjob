@@ -65,6 +65,7 @@ fn api() -> OpenApiRouter<AppState> {
             resources::update_resources
         ))
         .routes(routes!(auth::create_token))
+        .routes(routes!(auth::whoami))
 }
 
 /// The API with `/openapi.json` and `/docs`; unknown paths and methods get problem responses.

@@ -440,7 +440,7 @@ fn can_probe(shell: &Path) -> bool {
 fn run_probe(spec: &SpawnSpec, timeout: Duration) -> Option<String> {
     let deadline = Instant::now() + timeout;
     let mut child = spawn(spec).ok()?;
-    let output = observe(&mut child, deadline);
+    let output = observe(&mut child, deadline, PROBE_OUTPUT_LIMIT);
     kill_group(&child);
     let status = child.wait().ok();
     let output = output?;
@@ -450,12 +450,12 @@ fn run_probe(spec: &SpawnSpec, timeout: Duration) -> Option<String> {
     parse_probe_output(&output)
 }
 
-/// Collects the shell's output until the shell exits, without reaping it.
+/// Collects the child's output until the child exits, without reaping it.
 ///
-/// Ends at the shell's exit (then only what already sits in the pipe is read, so a background
-/// child holding the pipe open does not matter), at `deadline`, or when the output passes
-/// [`PROBE_OUTPUT_LIMIT`]; the last two return `None`.
-fn observe(child: &mut Child, deadline: Instant) -> Option<Vec<u8>> {
+/// Ends at the child's exit (then only what already sits in the pipe is read, so a background
+/// process holding the pipe open does not matter), at `deadline`, or when the output passes
+/// `limit` bytes; the last two return `None`.
+pub(crate) fn observe(child: &mut Child, deadline: Instant, limit: usize) -> Option<Vec<u8>> {
     let mut stdout = child.stdout.take()?;
     let pidfd = pidfd_open(child.id()).ok()?;
     let mut data = Vec::new();
@@ -477,7 +477,7 @@ fn observe(child: &mut Child, deadline: Instant) -> Option<Vec<u8>> {
         let ready =
             |fd: Option<&PollFd>| fd.and_then(PollFd::revents).is_some_and(|r| !r.is_empty());
         if ready(fds.first()) {
-            drain(&mut stdout, &mut data)?;
+            drain(&mut stdout, &mut data, limit)?;
             return Some(data);
         }
         if ready(fds.get(1)) {
@@ -487,7 +487,7 @@ fn observe(child: &mut Child, deadline: Instant) -> Option<Vec<u8>> {
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => return None,
             }
-            if data.len() > PROBE_OUTPUT_LIMIT {
+            if data.len() > limit {
                 return None;
             }
         }
@@ -495,7 +495,7 @@ fn observe(child: &mut Child, deadline: Instant) -> Option<Vec<u8>> {
 }
 
 /// Appends what is in the pipe right now to `data` without waiting for more.
-fn drain(stdout: &mut ChildStdout, data: &mut Vec<u8>) -> Option<()> {
+fn drain(stdout: &mut ChildStdout, data: &mut Vec<u8>, limit: usize) -> Option<()> {
     let mut buffer = [0_u8; 4096];
     loop {
         let mut fds = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
@@ -511,14 +511,14 @@ fn drain(stdout: &mut ChildStdout, data: &mut Vec<u8>) -> Option<()> {
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return None,
         }
-        if data.len() > PROBE_OUTPUT_LIMIT {
+        if data.len() > limit {
             return None;
         }
     }
 }
 
-/// Sends SIGKILL to the process group led by the (unreaped) shell.
-fn kill_group(child: &Child) {
+/// Sends SIGKILL to the process group led by the (unreaped) child.
+pub(crate) fn kill_group(child: &Child) {
     if let Some(pid) = i32::try_from(child.id()).ok().filter(|pid| *pid > 1) {
         let _ = kill(Pid::from_raw(-pid), Signal::SIGKILL);
     }
@@ -567,15 +567,12 @@ fn prepend_user_bin_dirs(path: &str, home: &Path) -> String {
     entries.join(":")
 }
 
-/// Returns the stdout and stderr log paths, next to the script with symlinks resolved.
+/// Returns the stdout and stderr log paths, next to the script.
+///
+/// The path is used as it is: it was resolved as the job's user when the job was submitted,
+/// and the daemon, which may be root, must not resolve links for a user.
 #[must_use]
 pub fn log_paths(script: &Path, job_id: &str) -> (PathBuf, PathBuf) {
-    let script = script.canonicalize().unwrap_or_else(|_| {
-        match (script.parent().map(Path::canonicalize), script.file_name()) {
-            (Some(Ok(dir)), Some(name)) => dir.join(name),
-            _ => script.to_path_buf(),
-        }
-    });
     let name = script.file_name().unwrap_or_default();
     let log = |stream: &str| {
         let mut file = name.to_os_string();
@@ -1277,6 +1274,20 @@ mod tests {
             let (out, err) = log_paths(&dir.path().join("job.sh"), "abc123");
             assert_eq!(out, real.join("job.sh.abc123.stdout.log"));
             assert_eq!(err, real.join("job.sh.abc123.stderr.log"));
+        }
+
+        /// The daemon is root: resolving a link would tell where it points, even in a
+        /// directory the job's user may not enter.
+        #[test]
+        fn links_are_not_resolved() {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().canonicalize().unwrap();
+            std::fs::create_dir(real.join("target")).unwrap();
+            std::os::unix::fs::symlink(real.join("target"), real.join("link")).unwrap();
+            fs::write(real.join("target/job.sh"), "").unwrap();
+            let (out, err) = log_paths(&real.join("link/job.sh"), "abc123");
+            assert_eq!(out, real.join("link/job.sh.abc123.stdout.log"));
+            assert_eq!(err, real.join("link/job.sh.abc123.stderr.log"));
         }
     }
 

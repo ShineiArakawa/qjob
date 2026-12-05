@@ -43,6 +43,12 @@ pub struct DaemonConfig {
     pub env_file_vars: Vec<(String, String)>,
     /// Command that starts a supervisor; see [`Self::default_supervisor_cmd`].
     pub supervisor_cmd: Vec<OsString>,
+    /// Command that looks at a submission's files as its user; see
+    /// [`Inspector::default_command`](crate::inspect::Inspector::default_command).
+    pub inspector_cmd: Vec<OsString>,
+    /// Whether a token counts, on a connection from this host, only when the connecting
+    /// process belongs to the token's user (`QJOB_PEER_CHECK`, on by default).
+    pub peer_check: bool,
 }
 
 impl DaemonConfig {

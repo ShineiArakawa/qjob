@@ -163,6 +163,7 @@ fn job(id: &str, status: JobStatus) -> JobResponse {
         assigned_gpus: vec![],
         fail_reason: None,
         peak_mem_mb: None,
+        script_path: Some("/w/job.sh".into()),
     }
 }
 
@@ -650,6 +651,27 @@ async fn create_token_posts_the_username() {
         ("POST", "/auth/token")
     );
     assert_eq!(seen.json(), json!({"username": "bob"}));
+}
+
+#[tokio::test]
+async fn whoami_decodes_the_caller_and_takes_a_404_for_an_old_daemon() {
+    let server = Server::start(|_| {
+        json_response(StatusCode::OK, &json!({"username": "bob", "admin": true}))
+    })
+    .await;
+    let me = server.client().whoami().await.unwrap().unwrap();
+    assert_eq!((me.username.as_str(), me.admin), ("bob", true));
+    let seen = &server.seen()[0];
+    assert_eq!(
+        (seen.method.as_str(), seen.path.as_str()),
+        ("GET", "/auth/whoami")
+    );
+
+    let old = Server::start(|_| problem(StatusCode::NOT_FOUND, "Not Found")).await;
+    assert_eq!(old.client().whoami().await.unwrap(), None);
+    let broken =
+        Server::start(|_| problem(StatusCode::UNAUTHORIZED, "Invalid or missing token.")).await;
+    assert!(broken.client().whoami().await.is_err());
 }
 
 // Paging

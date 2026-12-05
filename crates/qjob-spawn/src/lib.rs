@@ -42,7 +42,7 @@ pub enum Output {
     /// A pipe whose read end is the matching field of the returned [`Child`].
     Piped,
     /// Opened in the child after the privilege drop with `O_WRONLY | O_CREAT | O_TRUNC` and
-    /// mode 0644 (before the umask).
+    /// mode 0600 (before the umask), so only the child's user may read it.
     File(PathBuf),
 }
 
@@ -271,6 +271,6 @@ fn open_log(path: &CString) -> nix::Result<OwnedFd> {
     open(
         path.as_c_str(),
         OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_CLOEXEC,
-        Mode::from_bits_truncate(0o644),
+        Mode::from_bits_truncate(0o600),
     )
 }

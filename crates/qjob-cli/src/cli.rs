@@ -5,7 +5,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum, ValueHint};
+use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter};
+
+use crate::cmd::completions;
 
 /// Jobs listed by `status` when `--limit` is not given.
 pub const DEFAULT_STATUS_LIMIT: i64 = 20;
@@ -64,7 +67,16 @@ pub enum Command {
     #[command(about = "Open the live TUI dashboard showing job status and resource usage.")]
     Dash(DashArgs),
     /// Print a shell completion script.
-    #[command(about = "Print a shell completion script.")]
+    #[command(
+        about = "Print a shell completion script.",
+        long_about = "Print a shell completion script.\n\n\
+                      The script asks qjob for candidates on every Tab, so it also completes \
+                      the IDs of your jobs. Load it when the shell starts, so that it always \
+                      matches the installed qjob:\n\n  \
+                      bash: eval \"$(qjob completions bash)\"   in ~/.bashrc\n  \
+                      zsh:  eval \"$(qjob completions zsh)\"    in ~/.zshrc\n  \
+                      fish: qjob completions fish | source    in ~/.config/fish/config.fish"
+    )]
     Completions {
         /// Shell to generate the script for.
         #[arg(help = "Shell to generate the script for.")]
@@ -89,21 +101,15 @@ pub enum CompletionShell {
     Fish,
 }
 
-impl From<CompletionShell> for clap_complete::Shell {
-    fn from(shell: CompletionShell) -> Self {
-        match shell {
-            CompletionShell::Bash => Self::Bash,
-            CompletionShell::Zsh => Self::Zsh,
-            CompletionShell::Fish => Self::Fish,
-        }
-    }
-}
-
 /// Arguments of `qjob submit`.
 #[derive(Debug, Args)]
 pub struct SubmitArgs {
     /// Script to submit.
-    #[arg(value_name = "SCRIPT", help = "Path to the shell script to submit.")]
+    #[arg(
+        value_name = "SCRIPT",
+        value_hint = ValueHint::FilePath,
+        help = "Path to the shell script to submit."
+    )]
     pub script: String,
     /// `--name` override.
     #[arg(long, allow_hyphen_values = true, help = "Job name.")]
@@ -146,6 +152,7 @@ pub struct StatusArgs {
     /// Job to inspect.
     #[arg(
         value_name = "JOB_ID",
+        add = ArgValueCandidates::new(completions::jobs),
         help = "Job ID to inspect. Omit to list all jobs."
     )]
     pub job_id: Option<String>,
@@ -176,6 +183,7 @@ pub struct StatusArgs {
         long = "state",
         allow_hyphen_values = true,
         value_name = "STATE_FILTER",
+        add = ArgValueCompleter::new(completions::states),
         help = "Filter by state. Comma-separated values are accepted."
     )]
     pub state_filter: Option<String>,
@@ -193,6 +201,7 @@ pub struct StatusArgs {
         allow_hyphen_values = true,
         value_name = "SORT_KEY",
         default_value = "submitted",
+        add = ArgValueCandidates::new(completions::sort_keys),
         help = "Sort by submitted, started, finished, priority, or user."
     )]
     pub sort_key: String,
@@ -202,7 +211,11 @@ pub struct StatusArgs {
 #[derive(Debug, Args)]
 pub struct CancelArgs {
     /// Jobs to cancel.
-    #[arg(value_name = "JOB_IDS", help = "IDs of the jobs to cancel.")]
+    #[arg(
+        value_name = "JOB_IDS",
+        add = ArgValueCandidates::new(completions::cancellable_jobs),
+        help = "IDs of the jobs to cancel."
+    )]
     pub job_ids: Vec<String>,
     /// Cancel every queued and running job of the current user.
     #[arg(
@@ -217,7 +230,11 @@ pub struct CancelArgs {
 #[derive(Debug, Args)]
 pub struct LogArgs {
     /// Job whose log to print.
-    #[arg(value_name = "JOB_ID", help = "ID of the job whose log to display.")]
+    #[arg(
+        value_name = "JOB_ID",
+        add = ArgValueCandidates::new(completions::jobs),
+        help = "ID of the job whose log to display."
+    )]
     pub job_id: String,
     /// Print stderr instead of stdout.
     #[arg(short = 'e', long, help = "Show stderr instead of stdout.")]
@@ -301,6 +318,7 @@ pub enum AdminCommand {
             short = 's',
             long = "status",
             allow_hyphen_values = true,
+            add = ArgValueCompleter::new(completions::states),
             help = "Filter by status."
         )]
         status: Option<String>,
@@ -586,6 +604,15 @@ pub enum InternalCommand {
     },
     /// Keep the jobs unit alive.
     Hold,
+    /// Print what a submission's files look like to the user running this.
+    Inspect {
+        /// The script to read.
+        #[arg(long)]
+        script: PathBuf,
+        /// The working directory to resolve.
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+    },
 }
 
 #[cfg(test)]

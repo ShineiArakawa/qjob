@@ -11,7 +11,8 @@ use crate::cli::{DEFAULT_STATUS_LIMIT, MAX_STATUS_LIMIT, StatusArgs};
 use crate::env::Env;
 use crate::table::{job_detail, job_table};
 
-const JOB_STATES: [&str; 6] = [
+/// Job states that `--state` accepts.
+pub const JOB_STATES: [&str; 6] = [
     "queued",
     "running",
     "cancelling",
@@ -19,7 +20,8 @@ const JOB_STATES: [&str; 6] = [
     "failed",
     "cancelled",
 ];
-const JOB_SORT_KEYS: [&str; 5] = ["submitted", "started", "finished", "priority", "user"];
+/// Keys that `--sort` accepts.
+pub const JOB_SORT_KEYS: [&str; 5] = ["submitted", "started", "finished", "priority", "user"];
 
 /// A checked `status` request.
 #[derive(Debug, PartialEq)]
@@ -40,16 +42,9 @@ pub fn run(args: &StatusArgs, env: &Env) -> Outcome {
         return println_out(&job_detail(&job));
     }
 
-    let user = if args.all_users {
-        None
-    } else {
-        args.user
-            .clone()
-            .filter(|u| !u.is_empty())
-            .or_else(|| env.get("USER").map(|u| u.to_string_lossy().into_owned()))
-    };
+    // Without a named user, the daemon lists the jobs of the token's owner.
     let mut query = JobListQuery {
-        user,
+        user: args.user.clone().filter(|u| !u.is_empty()),
         all_users: args.all_users,
         state: plan.states.map(|s| s.join(",")),
         since: plan.since,

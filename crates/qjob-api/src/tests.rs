@@ -40,6 +40,7 @@ fn job_response_json_shape() {
         assigned_gpus: vec![0, 1],
         fail_reason: Some(FailReason::Walltime),
         peak_mem_mb: Some(512),
+        script_path: Some("/w/job.sh".into()),
     };
     insta::assert_json_snapshot!(job);
 }
@@ -51,6 +52,7 @@ fn old_server_payload_is_accepted() {
     assert!(job.assigned_cpus.is_empty() && job.assigned_gpus.is_empty());
     assert_eq!(job.fail_reason, None);
     assert_eq!(job.peak_mem_mb, None);
+    assert_eq!(job.script_path, None);
 
     let res: ResourceResponse = serde_json::from_value(json!({
         "total_cpus": 8, "total_gpus": 2, "total_mem_mb": 100, "max_walltime_sec": null,
