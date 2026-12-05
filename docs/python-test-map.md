@@ -2,7 +2,7 @@
 
 Maps each Python test to its Rust counterpart, or records why it was not ported.
 
-| Python のテスト | Rust のテスト | 備考 |
+| Python test | Rust test | Note |
 | --- | --- | --- |
 | `tests/test_parser.py::TestFullDirectives::test_name` | `qjob-core::directive::tests::full_directives::name` |  |
 | `tests/test_parser.py::TestFullDirectives::test_cpus` | `qjob-core::directive::tests::full_directives::cpus` |  |
@@ -61,7 +61,7 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_gpu_blocks.py::TestContiguousRuns::test_unsorted_input_with_duplicate_is_normalised` | `qjob-core::gpu_blocks::tests::contiguous_runs_tests::unsorted_input_with_duplicate_is_normalised` |  |
 | `tests/test_gpu_blocks.py::TestContiguousRuns::test_isolated_ids_form_single_element_runs` | `qjob-core::gpu_blocks::tests::contiguous_runs_tests::isolated_ids_form_single_element_runs` |  |
 | `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_zero_count_returns_empty_list` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::zero_count_returns_empty` |  |
-| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_negative_count_returns_empty_list` | `qjob-core::—` | Not ported: count is usize, so a negative count cannot be expressed |
+| `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_negative_count_returns_empty_list` | (not ported) | The count is a `usize`, so a negative count cannot be expressed |
 | `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_zero_count_with_no_free_ids_returns_empty_list` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::zero_count_with_no_free_ids_returns_empty` |  |
 | `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_no_free_ids_returns_none` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::no_free_ids_returns_none` |  |
 | `tests/test_gpu_blocks.py::TestFindContiguousBlock::test_block_starts_at_beginning_of_run` | `qjob-core::gpu_blocks::tests::find_contiguous_block_tests::block_starts_at_beginning_of_run` |  |
@@ -106,16 +106,16 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_models_database.py::TestInitDb::test_reinit_with_different_url_raises` | (not ported) | No process-wide init state to protect; each `connect` call returns an independent pool |
 | `tests/test_models_database.py::TestInitDb::test_default_engine_uses_null_pool` | (not ported) | SQLAlchemy pool-class mechanics; the Rust port always uses a pool |
 | `tests/test_models_database.py::TestInitDb::test_pool_can_be_enabled_explicitly` | (not ported) | `QJOB_DB_POOL_ENABLED` and `QJOB_DB_MAX_OVERFLOW` are accepted and ignored; the size limit is passed to `connect` |
-| `tests/test_models_database.py::TestInitDb::test_invalid_pool_size_raises` | (not ported) | Parsing `QJOB_DB_POOL_SIZE` belongs to the configuration code (a later task) |
+| `tests/test_models_database.py::TestInitDb::test_invalid_pool_size_raises` | `qjob::cmd::admin::daemon::tests::configuration_errors_name_the_setting` | `QJOB_DB_POOL_SIZE` must be a positive integer; the error names the setting |
 | `tests/test_models_database.py::TestGetEngine::test_raises_before_init` | (not ported) | No global engine; a pool cannot be used before it exists |
-| `tests/test_models_database.py::TestGetSession::test_add_and_retrieve_job` | (not ported) | SQLAlchemy session mechanics; job insert and fetch queries come with Task 7 |
-| `tests/test_models_database.py::TestGetSession::test_update_job_status` | (not ported) | SQLAlchemy session mechanics; status transitions come with Task 7 |
+| `tests/test_models_database.py::TestGetSession::test_add_and_retrieve_job` | `qjob-db/tests/queries.rs::insert_job_round_trips_all_fields` | Rust passes an executor, not a session; the insert and fetch queries carry the check |
+| `tests/test_models_database.py::TestGetSession::test_update_job_status` | `qjob-db/tests/queries.rs::mark_running_stores_assignment_in_order_once` | Status transitions are explicit queries, not attribute writes on a session object |
 | `tests/test_models_database.py::TestGetSession::test_rollback_on_exception` | (not ported) | SQLAlchemy session mechanics; transaction rollback is sqlx's drop behaviour |
-| `tests/test_models_database.py::TestGetSession::test_multiple_jobs_queryable` | (not ported) | SQLAlchemy session mechanics; listing queries come with Task 7 |
+| `tests/test_models_database.py::TestGetSession::test_multiple_jobs_queryable` | `qjob-db/tests/queries.rs::list_jobs_filters_and_total` | Rust passes an executor, not a session; the listing query carries the check |
 | `tests/test_models_database.py::TestGetSession::test_raises_before_init` | (not ported) | No global session factory |
 | `tests/test_models_database.py::TestDefaultResource::test_default_resource_row_exists` | `qjob-db/tests/schema.rs::migrate_creates_schema_and_default_row` | The migration inserts the single row |
 | `tests/test_models_database.py::TestDefaultResource::test_default_resource_values` | `qjob-db/tests/schema.rs::migrate_creates_schema_and_default_row` | Asserts the exact defaults (1 CPU, no GPUs, 1024 MB); `resources_stays_a_single_row` covers the one-row constraint |
-| `tests/test_models_database.py::TestDefaultResource::test_resource_is_updatable` | (not ported) | Updating resources comes with the Task 7 queries |
+| `tests/test_models_database.py::TestDefaultResource::test_resource_is_updatable` | `qjob-db/tests/queries.rs::update_resources_round_trips_and_keeps_gpu_order` |  |
 | `tests/test_scheduling.py::TestEffectivePriority::test_returns_base_priority_when_no_wait` | `qjob-core::schedule::tests::effective_priority_tests::returns_base_priority_when_no_wait` | Exact value; the clock is fixed |
 | `tests/test_scheduling.py::TestEffectivePriority::test_priority_increases_with_wait_time` | `qjob-core::schedule::tests::effective_priority_tests::priority_increases_with_wait_time` | Asserts the exact 55.0 instead of > 50 |
 | `tests/test_scheduling.py::TestEffectivePriority::test_priority_capped_at_100` | `qjob-core::schedule::tests::effective_priority_tests::priority_capped_at_100` |  |
@@ -150,7 +150,7 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_scheduling.py::TestContiguousGpuAllocation::test_single_gpu_job_prefers_isolated_gpu` | `qjob-core::schedule::tests::contiguous_gpu_allocation::single_gpu_job_prefers_isolated_gpu` |  |
 | `tests/test_scheduling.py::TestContiguousGpuAllocation::test_unsorted_configured_ids` | `qjob-core::schedule::tests::contiguous_gpu_allocation::unsorted_configured_ids` |  |
 | `tests/test_scheduling.py::TestContiguousGpuAllocation::test_failed_launch_keeps_block_reserved_for_rest_of_tick` | `qjob-daemon/tests/tick.rs::failed_launch_does_not_stop_the_others` | Every start of a pass is recorded before the commit and launched after it: a job of an unknown user is recorded `failed` (`spawn`) on GPU 0, and the next job of the same pass still starts on GPU 1 |
-| `tests/test_scheduling.py::TestContiguousGpuAllocation::test_counters_must_also_fit` | (not ported) | カウンタを廃止。`plan` と `place` のテストが担う. Usage is derived from `running`, so no counter can disagree with the free IDs |
+| `tests/test_scheduling.py::TestContiguousGpuAllocation::test_counters_must_also_fit` | (not ported) | The usage counters are gone; the `plan` and `place` tests cover the behaviour. Usage is derived from `running`, so no counter can disagree with the free IDs |
 | `tests/test_scheduling.py::TestContiguousGpuAllocation::test_backfill_jobs_get_disjoint_contiguous_blocks` | `qjob-core::schedule::tests::contiguous_gpu_allocation::backfill_jobs_get_disjoint_contiguous_blocks` |  |
 | `tests/test_scheduling.py::TestContiguousGpuAllocation::test_same_tick_launch_shortens_the_backfill_window` | `qjob-core::schedule::tests::contiguous_gpu_allocation::same_tick_launch_shortens_the_backfill_window` |  |
 | `tests/test_scheduling.py::TestUnsatisfiableJobs::test_unsatisfiable_gpu_job_is_skipped` | `qjob-core::schedule::tests::unsatisfiable_jobs::unsatisfiable_gpu_job_is_skipped` | Asserts `Plan::unsatisfiable` in both plans; `qjob-daemon/tests/tick.rs::unsatisfiable_job_is_skipped_once` asserts that three passes log one `Skipping job <id>` warning, in the Python wording with the largest block of consecutive GPU IDs |
@@ -168,33 +168,33 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_scheduling.py::TestAgingIntegration::test_base_priority_unchanged_after_sort` | (not ported) | As `test_db_priority_not_mutated`: `plan` borrows its input immutably |
 | `tests/test_scheduling.py::TestEasyBackfillSingleReservation::test_breaks_at_first_blocked_head_when_reservation_unknown` | `qjob-core::schedule::tests::easy_backfill_single_reservation::breaks_at_first_blocked_head_when_reservation_unknown` | Asserts that nothing starts |
 | `tests/test_scheduling.py::TestEasyBackfillSingleReservation::test_backfill_is_launched_when_head_has_estimable_window` | `qjob-core::schedule::tests::easy_backfill_single_reservation::backfill_is_launched_when_head_has_estimable_window` | Asserts the exact start |
-| `tests/test_scheduler.py::TestResourcePoolProperties::test_free_cpus_initial` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestResourcePoolProperties::test_free_gpus_initial` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestResourcePoolProperties::test_free_mem_mb_initial` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestResourcePoolProperties::test_free_mem_mb_after_partial_use` | `qjob-core::schedule::tests::resource_usage::starts_only_when_every_resource_is_free` | カウンタを廃止。`plan` と `place` のテストが担う. Cases `fits_exactly` and `too_much_memory` |
-| `tests/test_scheduler.py::TestResourcePoolFromRow::test_total_cpus` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestResourcePoolFromRow::test_all_cpus_free_initially` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestResourcePoolFromRow::test_all_gpus_free_initially` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestResourcePoolFromRow::test_configured_gpu_ids_free_initially` | `qjob-core::schedule::tests::tick_allocation::gpu_allocations_use_configured_device_ids` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestCanFit::test_fits_when_resources_sufficient` | `qjob-core::schedule::tests::resource_usage::starts_only_when_every_resource_is_free` | カウンタを廃止。`plan` と `place` のテストが担う. Case `fits_exactly` |
-| `tests/test_scheduler.py::TestCanFit::test_does_not_fit_insufficient_cpus` | `qjob-core::schedule::tests::resource_usage::starts_only_when_every_resource_is_free` | カウンタを廃止。`plan` と `place` のテストが担う. Case `too_many_cpus` |
-| `tests/test_scheduler.py::TestCanFit::test_does_not_fit_insufficient_gpus` | `qjob-core::schedule::tests::resource_usage::starts_only_when_every_resource_is_free` | カウンタを廃止。`plan` と `place` のテストが担う. Case `too_many_gpus` |
-| `tests/test_scheduler.py::TestCanFit::test_does_not_fit_insufficient_memory` | `qjob-core::schedule::tests::resource_usage::starts_only_when_every_resource_is_free` | カウンタを廃止。`plan` と `place` のテストが担う. Case `too_much_memory` |
-| `tests/test_scheduler.py::TestCanFit::test_fits_exact_match` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestCanFit::test_does_not_fit_when_pool_exhausted` | `qjob-core::schedule::tests::resource_usage::same_plan_starts_use_up_cpus` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestAllocate::test_returns_correct_cpu_ids` | `qjob-core::schedule::tests::tick_allocation::same_tick_cpu_allocations_are_disjoint` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestAllocate::test_returns_correct_gpu_ids` | `qjob-core::schedule::tests::tick_allocation::same_tick_gpu_allocations_are_disjoint` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestAllocate::test_reduces_free_cpus` | `qjob-core::schedule::tests::resource_usage::same_plan_starts_use_up_cpus` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestAllocate::test_reduces_free_mem` | `qjob-core::schedule::tests::resource_usage::same_plan_starts_use_up_memory` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestAllocate::test_sequential_allocations_return_different_ids` | `qjob-core::schedule::tests::tick_allocation::same_tick_cpu_allocations_are_disjoint` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestAllocate::test_raises_when_insufficient_resources` | `qjob-core::schedule::tests::unsatisfiable_jobs::unsatisfiable_cpu_and_memory_jobs_are_skipped` | カウンタを廃止。`plan` と `place` のテストが担う. `plan` has no error path; a job larger than the node is reported in `unsatisfiable` |
-| `tests/test_scheduler.py::TestRelease::test_cpu_ids_restored_after_release` | `qjob-core::schedule::tests::resource_usage::finished_job_frees_its_resources` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestRelease::test_gpu_ids_restored_after_release` | `qjob-core::schedule::tests::resource_usage::finished_job_frees_its_resources` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestRelease::test_memory_restored_after_release` | `qjob-core::schedule::tests::resource_usage::finished_job_frees_its_resources` | カウンタを廃止。`plan` と `place` のテストが担う |
-| `tests/test_scheduler.py::TestRelease::test_release_noop_when_assigned_fields_none` | (not ported) | カウンタを廃止。`plan` と `place` のテストが担う. There is no release step that could run twice |
-| `tests/test_scheduler.py::TestRelease::test_free_ids_sorted_after_release` | `qjob-core::schedule::tests::resource_usage::running_job_ids_are_not_offered` | カウンタを廃止。`plan` と `place` のテストが担う. The running job lists its CPUs out of order; the start gets ascending IDs |
-| `tests/test_scheduler.py::TestSyncFromDb::test_total_cpus_updated` | `qjob-core::schedule::tests::unsatisfiable_jobs::skipped_job_runs_after_configuration_change` | カウンタを廃止。`plan` と `place` のテストが担う. `plan` reads `Limits` on every call |
-| `tests/test_scheduler.py::TestSyncFromDb::test_running_jobs_excluded_from_free_ids` | `qjob-core::schedule::tests::resource_usage::running_job_ids_are_not_offered` | カウンタを廃止。`plan` と `place` のテストが担う |
+| `tests/test_scheduler.py::TestResourcePoolProperties::test_free_cpus_initial` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestResourcePoolProperties::test_free_gpus_initial` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestResourcePoolProperties::test_free_mem_mb_initial` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestResourcePoolProperties::test_free_mem_mb_after_partial_use` | `qjob-core::schedule::tests::resource_usage::starts_only_when_every_resource_is_free` | The usage counters are gone; the `plan` and `place` tests cover the behaviour. Cases `fits_exactly` and `too_much_memory` |
+| `tests/test_scheduler.py::TestResourcePoolFromRow::test_total_cpus` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestResourcePoolFromRow::test_all_cpus_free_initially` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestResourcePoolFromRow::test_all_gpus_free_initially` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestResourcePoolFromRow::test_configured_gpu_ids_free_initially` | `qjob-core::schedule::tests::tick_allocation::gpu_allocations_use_configured_device_ids` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestCanFit::test_fits_when_resources_sufficient` | `qjob-core::schedule::tests::resource_usage::starts_only_when_every_resource_is_free` | The usage counters are gone; the `plan` and `place` tests cover the behaviour. Case `fits_exactly` |
+| `tests/test_scheduler.py::TestCanFit::test_does_not_fit_insufficient_cpus` | `qjob-core::schedule::tests::resource_usage::starts_only_when_every_resource_is_free` | The usage counters are gone; the `plan` and `place` tests cover the behaviour. Case `too_many_cpus` |
+| `tests/test_scheduler.py::TestCanFit::test_does_not_fit_insufficient_gpus` | `qjob-core::schedule::tests::resource_usage::starts_only_when_every_resource_is_free` | The usage counters are gone; the `plan` and `place` tests cover the behaviour. Case `too_many_gpus` |
+| `tests/test_scheduler.py::TestCanFit::test_does_not_fit_insufficient_memory` | `qjob-core::schedule::tests::resource_usage::starts_only_when_every_resource_is_free` | The usage counters are gone; the `plan` and `place` tests cover the behaviour. Case `too_much_memory` |
+| `tests/test_scheduler.py::TestCanFit::test_fits_exact_match` | `qjob-core::schedule::tests::resource_usage::idle_node_offers_all_resources` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestCanFit::test_does_not_fit_when_pool_exhausted` | `qjob-core::schedule::tests::resource_usage::same_plan_starts_use_up_cpus` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestAllocate::test_returns_correct_cpu_ids` | `qjob-core::schedule::tests::tick_allocation::same_tick_cpu_allocations_are_disjoint` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestAllocate::test_returns_correct_gpu_ids` | `qjob-core::schedule::tests::tick_allocation::same_tick_gpu_allocations_are_disjoint` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestAllocate::test_reduces_free_cpus` | `qjob-core::schedule::tests::resource_usage::same_plan_starts_use_up_cpus` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestAllocate::test_reduces_free_mem` | `qjob-core::schedule::tests::resource_usage::same_plan_starts_use_up_memory` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestAllocate::test_sequential_allocations_return_different_ids` | `qjob-core::schedule::tests::tick_allocation::same_tick_cpu_allocations_are_disjoint` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestAllocate::test_raises_when_insufficient_resources` | `qjob-core::schedule::tests::unsatisfiable_jobs::unsatisfiable_cpu_and_memory_jobs_are_skipped` | The usage counters are gone; the `plan` and `place` tests cover the behaviour. `plan` has no error path; a job larger than the node is reported in `unsatisfiable` |
+| `tests/test_scheduler.py::TestRelease::test_cpu_ids_restored_after_release` | `qjob-core::schedule::tests::resource_usage::finished_job_frees_its_resources` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestRelease::test_gpu_ids_restored_after_release` | `qjob-core::schedule::tests::resource_usage::finished_job_frees_its_resources` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestRelease::test_memory_restored_after_release` | `qjob-core::schedule::tests::resource_usage::finished_job_frees_its_resources` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
+| `tests/test_scheduler.py::TestRelease::test_release_noop_when_assigned_fields_none` | (not ported) | The usage counters are gone; the `plan` and `place` tests cover the behaviour. There is no release step that could run twice |
+| `tests/test_scheduler.py::TestRelease::test_free_ids_sorted_after_release` | `qjob-core::schedule::tests::resource_usage::running_job_ids_are_not_offered` | The usage counters are gone; the `plan` and `place` tests cover the behaviour. The running job lists its CPUs out of order; the start gets ascending IDs |
+| `tests/test_scheduler.py::TestSyncFromDb::test_total_cpus_updated` | `qjob-core::schedule::tests::unsatisfiable_jobs::skipped_job_runs_after_configuration_change` | The usage counters are gone; the `plan` and `place` tests cover the behaviour. `plan` reads `Limits` on every call |
+| `tests/test_scheduler.py::TestSyncFromDb::test_running_jobs_excluded_from_free_ids` | `qjob-core::schedule::tests::resource_usage::running_job_ids_are_not_offered` | The usage counters are gone; the `plan` and `place` tests cover the behaviour |
 | `tests/test_scheduler.py::TestFetchQueuedOrdering::test_higher_priority_first` | `qjob-core::schedule::tests::fetch_queued_ordering::higher_priority_first` | Through `plan` with one CPU |
 | `tests/test_scheduler.py::TestFetchQueuedOrdering::test_same_priority_earlier_submission_first` | `qjob-core::schedule::tests::fetch_queued_ordering::same_priority_earlier_submission_first` | Aging factor 0, so only the submission time differs; `equal_effective_priority_and_submission_falls_back_to_base_priority` covers the next tiebreak |
 | `tests/test_scheduler.py::TestFetchQueuedOrdering::test_only_queued_jobs_returned` | `qjob-db/tests/queries.rs::queued_jobs_returns_only_queued_oldest_first` | `plan` receives queued jobs as their own slice; the test asserts the `queued_jobs` query returns only queued jobs, oldest first |
@@ -312,7 +312,7 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_api.py::TestGetResources::test_free_gpu_ids_are_ascending` | `qjob-daemon/tests/api_resources.rs::free_gpu_ids_are_ascending` | Also asserts `gpu_ids` keeps the administrator's order |
 | `tests/test_api.py::TestGetResources::test_free_gpu_ids_ignore_jobs_that_do_not_hold_gpus` | `qjob-daemon/tests/api_resources.rs::free_gpu_ids_ignore_jobs_that_do_not_hold_gpus` |  |
 | `tests/test_api.py::TestGetResources::test_no_free_gpu_ids_when_every_gpu_is_held` | `qjob-daemon/tests/api_resources.rs::no_free_gpu_ids_when_every_gpu_is_held` |  |
-| `tests/test_api.py::TestGetResources::test_free_gpu_fields_default_when_resource_row_is_missing` | (not ported) | Not ported: the migration seeds the single `resources` row and nothing deletes it, so the case cannot occur |
+| `tests/test_api.py::TestGetResources::test_free_gpu_fields_default_when_resource_row_is_missing` | (not ported) | the migration seeds the single `resources` row and nothing deletes it, so the case cannot occur |
 | `tests/test_api.py::TestUpdateResources::test_returns_200` | `qjob-daemon/tests/api_resources.rs::put_returns_200` |  |
 | `tests/test_api.py::TestUpdateResources::test_non_admin_returns_403` | `qjob-daemon/tests/api_resources.rs::put_by_non_admin_returns_403` | Asserts the whole `detail` and that nothing changed |
 | `tests/test_api.py::TestUpdateResources::test_updates_cpus` | `qjob-daemon/tests/api_resources.rs::put_updates_cpus` |  |
@@ -384,7 +384,7 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 
 ## Python test counts
 
-| ファイル | 件数 |
+| File | Tests |
 | --- | --- |
 | test_api | 89 |
 | test_parser | 53 |
@@ -395,4 +395,4 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | test_dashboard | 36 |
 | test_gpu_blocks | 22 |
 | test_cli_resources | 8 |
-| 計 | 377 |
+| Total | 377 |

@@ -25,10 +25,12 @@ export SQLX_OFFLINE=true
 # Build outside the unit, so that the unit only runs the tests.
 cargo test -p qjob --test cgroup --no-run
 
+LOG="$(mktemp)"
 RUN="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 RUNNER="qjob-test-cgroup-$RUN.service"
 clean_up() {
     systemctl --user stop "$RUNNER" "qjob-test-jobs-$RUN-*.service" >/dev/null 2>&1 || true
+    rm -f "$LOG"
 }
 trap clean_up EXIT
 trap 'clean_up; exit 130' INT TERM
@@ -43,9 +45,23 @@ for name in CARGO_HOME RUSTUP_HOME RUSTUP_TOOLCHAIN CARGO_TARGET_DIR PKG_CONFIG_
     fi
 done
 
-# In the background, so that a signal to this script runs the trap at once.
-systemd-run --user --wait --collect --pipe --quiet --same-dir --unit "$RUNNER" \
-    -p Delegate=yes -p RuntimeMaxSec=600 "${forward[@]}" \
-    cargo test -p qjob --test cgroup -- --ignored --skip cpuset_is_applied \
-    --skip job_runs_as_its_owner --test-threads 1 &
-wait "$!"
+# In the background, so that a signal to this script runs the trap at once. The output is
+# kept to check the result line.
+EXPECTED=7
+(
+    systemd-run --user --wait --collect --pipe --quiet --same-dir --unit "$RUNNER" \
+        -p Delegate=yes -p RuntimeMaxSec=600 "${forward[@]}" \
+        cargo test -p qjob --test cgroup -- --ignored --skip cpuset_is_applied \
+        --skip job_runs_as_its_owner --test-threads 1 2>&1 | tee "$LOG"
+) &
+code=0
+wait "$!" || code=$?
+if [ "$code" -ne 0 ]; then
+    exit "$code"
+fi
+
+# A filter that matches no test exits 0 too, so check that the expected tests passed.
+if ! grep -qE "^test result: ok\. $EXPECTED passed; 0 failed; " "$LOG"; then
+    echo "scripts/test-cgroup.sh: expected $EXPECTED passed tests and none failed" >&2
+    exit 1
+fi
