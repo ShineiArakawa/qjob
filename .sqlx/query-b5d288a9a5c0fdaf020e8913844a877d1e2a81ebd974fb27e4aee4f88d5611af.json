@@ -1,0 +1,153 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id, r.name, r.owner,\n               COALESCE((SELECT array_agg(m.username ORDER BY m.username)\n                         FROM qjob.reservation_members m WHERE m.reservation_id = r.id),\n                        '{}') AS \"members!\",\n               r.gpu_ids, r.cpu_ids, r.mem_mb, r.status, r.duration_sec,\n               r.expires_at AS \"expires_at?: jiff_sqlx::Timestamp\",\n               r.created_at AS \"created_at: jiff_sqlx::Timestamp\",\n               r.activated_at AS \"activated_at?: jiff_sqlx::Timestamp\"\n           FROM qjob.reservations r ORDER BY r.created_at, r.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "owner"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "members!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "gpu_ids",
+        "type_info": "Int4Array",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "gpu_ids"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "cpu_ids",
+        "type_info": "Int4Array",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "cpu_ids"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "mem_mb",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "mem_mb"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "duration_sec",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "duration_sec"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "expires_at?: jiff_sqlx::Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "created_at: jiff_sqlx::Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "activated_at?: jiff_sqlx::Timestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "activated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "b5d288a9a5c0fdaf020e8913844a877d1e2a81ebd974fb27e4aee4f88d5611af"
+}

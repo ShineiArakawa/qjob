@@ -27,7 +27,7 @@ fn test_url(pool: &PgPool) -> String {
 #[sqlx::test(migrations = false)]
 async fn migrate_creates_schema_and_default_row(pool: PgPool) {
     assert!(
-        matches!(schema_status(&pool).await.unwrap(), SchemaStatus::Pending(p) if p.len() == 1)
+        matches!(schema_status(&pool).await.unwrap(), SchemaStatus::Pending(p) if p.len() == 2)
     );
     migrate(&pool).await.unwrap();
     assert_eq!(schema_status(&pool).await.unwrap(), SchemaStatus::Current);

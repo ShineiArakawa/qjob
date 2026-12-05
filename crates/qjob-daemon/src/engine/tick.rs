@@ -111,7 +111,7 @@ impl Engine {
 
         let mut started = Vec::with_capacity(plan.starts.len());
         for start in plan.starts {
-            let marked = mark_running(&mut tx, &start.id, &start.cpus, &start.gpus, now)
+            let marked = mark_running(&mut tx, &start.id, &start.cpus, &start.gpus, now, None)
                 .await
                 .with_context(|| format!("marking job {} running", start.id))?;
             let read = queued.iter().find(|job| job.id == start.id);

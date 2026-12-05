@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT total_cpus, gpu_ids, total_mem_mb, max_walltime_sec, enforce_mem,\n                  updated_at AS \"updated_at: jiff_sqlx::Timestamp\"\n           FROM qjob.resources",
+  "query": "SELECT total_cpus, gpu_ids, total_mem_mb, max_walltime_sec, enforce_mem,\n                  reservation_mode, reservation_max_gpus, reservation_max_sec,\n                  updated_at AS \"updated_at: jiff_sqlx::Timestamp\"\n           FROM qjob.resources FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -60,6 +60,39 @@
       },
       {
         "ordinal": 5,
+        "name": "reservation_mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "reservation_mode"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "reservation_max_gpus",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "reservation_max_gpus"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "reservation_max_sec",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "reservation_max_sec"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "updated_at: jiff_sqlx::Timestamp",
         "type_info": "Timestamptz",
         "origin": {
@@ -79,8 +112,11 @@
       false,
       true,
       false,
+      false,
+      true,
+      true,
       false
     ]
   },
-  "hash": "4d130906b5d9abda3180e96b33222a6e8e68a5dcc502afac40eb4e9e1fd00d9e"
+  "hash": "0c32c3e108773a9096ac5f5300cb4d54252c1acd6c13df7e5e08c7a8b1a4d527"
 }

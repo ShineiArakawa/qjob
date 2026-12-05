@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE qjob.reservations\n         SET gpu_ids = $2, cpu_ids = $3, mem_mb = $4, status = $5, duration_sec = $6,\n             expires_at = $7, activated_at = $8\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4Array",
+        "Int4Array",
+        "Int4",
+        "Text",
+        "Int4",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4d4621fcdd5f54bd95dc3c66f19b26149f9ae198db8c3eda4b431b92b305a305"
+}

@@ -126,7 +126,7 @@ async fn migrate_check_changes_nothing(pool: PgPool) {
     let output = Sandbox::new().run(&url, &["admin", "migrate", "--check"]);
     let out = stdout(&output);
     assert_eq!(output.status.code(), Some(0), "{out}{}", stderr(&output));
-    assert!(out.contains("Pending migrations (1)"), "{out}");
+    assert!(out.contains("Pending migrations (2)"), "{out}");
     assert!(out.contains("CREATE privilege: yes"), "{out}");
     assert!(!schema_exists(&pool).await);
 }

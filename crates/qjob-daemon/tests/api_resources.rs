@@ -66,7 +66,7 @@ async fn hold(pool: &PgPool, status: &str, cpus: &[u32], gpus: &[u32], mem_mb: u
     insert_job(pool, &job).await.unwrap();
     let mut tx = pool.begin().await.unwrap();
     assert!(
-        mark_running(&mut tx, &id, cpus, gpus, Timestamp::now())
+        mark_running(&mut tx, &id, cpus, gpus, Timestamp::now(), None)
             .await
             .unwrap()
     );

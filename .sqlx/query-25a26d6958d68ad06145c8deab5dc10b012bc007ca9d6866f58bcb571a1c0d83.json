@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM qjob.reservation_members WHERE reservation_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "25a26d6958d68ad06145c8deab5dc10b012bc007ca9d6866f58bcb571a1c0d83"
+}

@@ -52,6 +52,8 @@ pub struct JobRow {
     pub log_stdout: Option<String>,
     /// Path of the standard error log.
     pub log_stderr: Option<String>,
+    /// The reservation the job was started in; `None` for the shared pool.
+    pub reservation_id: Option<i64>,
 }
 
 /// The fields a client supplies when submitting a job.
@@ -152,6 +154,7 @@ struct RawJob {
     peak_mem_mb: Option<i32>,
     log_stdout: Option<String>,
     log_stderr: Option<String>,
+    reservation_id: Option<i64>,
 }
 
 fn invalid<E: std::fmt::Display>(what: &str, err: E) -> DbError {
@@ -187,6 +190,7 @@ impl TryFrom<RawJob> for JobRow {
             peak_mem_mb: from_db_opt(raw.peak_mem_mb, "peak_mem_mb")?,
             log_stdout: raw.log_stdout,
             log_stderr: raw.log_stderr,
+            reservation_id: raw.reservation_id,
         })
     }
 }
@@ -234,7 +238,8 @@ pub async fn insert_job<'e>(ex: impl PgExecutor<'e>, job: &NewJob) -> Result<Job
                submitted_at AS "submitted_at: jiff_sqlx::Timestamp",
                started_at AS "started_at?: jiff_sqlx::Timestamp",
                finished_at AS "finished_at?: jiff_sqlx::Timestamp",
-               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr"#,
+               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,
+               reservation_id"#,
         job.id.as_str(),
         job.username,
         job.name,
@@ -266,7 +271,8 @@ pub async fn get_job<'e>(ex: impl PgExecutor<'e>, id: &JobId) -> Result<Option<J
                submitted_at AS "submitted_at: jiff_sqlx::Timestamp",
                started_at AS "started_at?: jiff_sqlx::Timestamp",
                finished_at AS "finished_at?: jiff_sqlx::Timestamp",
-               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr
+               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,
+               reservation_id
                FROM qjob.jobs WHERE id = $1"#,
         id.as_str()
     )
@@ -292,7 +298,8 @@ pub async fn lock_job(
                submitted_at AS "submitted_at: jiff_sqlx::Timestamp",
                started_at AS "started_at?: jiff_sqlx::Timestamp",
                finished_at AS "finished_at?: jiff_sqlx::Timestamp",
-               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr
+               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,
+               reservation_id
                FROM qjob.jobs WHERE id = $1 FOR UPDATE"#,
         id.as_str()
     )
@@ -330,7 +337,8 @@ where
                submitted_at AS "submitted_at: jiff_sqlx::Timestamp",
                started_at AS "started_at?: jiff_sqlx::Timestamp",
                finished_at AS "finished_at?: jiff_sqlx::Timestamp",
-               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr
+               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,
+               reservation_id
                FROM qjob.jobs
                WHERE ($1::text IS NULL OR username = $1)
                  AND ($2::text[] IS NULL OR status = ANY($2))
@@ -349,7 +357,8 @@ where
                submitted_at AS "submitted_at: jiff_sqlx::Timestamp",
                started_at AS "started_at?: jiff_sqlx::Timestamp",
                finished_at AS "finished_at?: jiff_sqlx::Timestamp",
-               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr
+               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,
+               reservation_id
                FROM qjob.jobs
                WHERE ($1::text IS NULL OR username = $1)
                  AND ($2::text[] IS NULL OR status = ANY($2))
@@ -368,7 +377,8 @@ where
                submitted_at AS "submitted_at: jiff_sqlx::Timestamp",
                started_at AS "started_at?: jiff_sqlx::Timestamp",
                finished_at AS "finished_at?: jiff_sqlx::Timestamp",
-               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr
+               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,
+               reservation_id
                FROM qjob.jobs
                WHERE ($1::text IS NULL OR username = $1)
                  AND ($2::text[] IS NULL OR status = ANY($2))
@@ -387,7 +397,8 @@ where
                submitted_at AS "submitted_at: jiff_sqlx::Timestamp",
                started_at AS "started_at?: jiff_sqlx::Timestamp",
                finished_at AS "finished_at?: jiff_sqlx::Timestamp",
-               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr
+               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,
+               reservation_id
                FROM qjob.jobs
                WHERE ($1::text IS NULL OR username = $1)
                  AND ($2::text[] IS NULL OR status = ANY($2))
@@ -406,7 +417,8 @@ where
                submitted_at AS "submitted_at: jiff_sqlx::Timestamp",
                started_at AS "started_at?: jiff_sqlx::Timestamp",
                finished_at AS "finished_at?: jiff_sqlx::Timestamp",
-               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr
+               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,
+               reservation_id
                FROM qjob.jobs
                WHERE ($1::text IS NULL OR username = $1)
                  AND ($2::text[] IS NULL OR status = ANY($2))
@@ -477,7 +489,8 @@ pub async fn queued_jobs<'e>(ex: impl PgExecutor<'e>) -> Result<Vec<JobRow>, DbE
                submitted_at AS "submitted_at: jiff_sqlx::Timestamp",
                started_at AS "started_at?: jiff_sqlx::Timestamp",
                finished_at AS "finished_at?: jiff_sqlx::Timestamp",
-               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr
+               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,
+               reservation_id
                FROM qjob.jobs WHERE status = 'queued' ORDER BY submitted_at, id"#
         )
         .fetch_all(ex)
@@ -499,7 +512,8 @@ pub async fn active_jobs<'e>(ex: impl PgExecutor<'e>) -> Result<Vec<JobRow>, DbE
                submitted_at AS "submitted_at: jiff_sqlx::Timestamp",
                started_at AS "started_at?: jiff_sqlx::Timestamp",
                finished_at AS "finished_at?: jiff_sqlx::Timestamp",
-               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr
+               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,
+               reservation_id
                FROM qjob.jobs WHERE status IN ('running', 'cancelling') ORDER BY submitted_at, id"#
         )
         .fetch_all(ex)
@@ -507,7 +521,7 @@ pub async fn active_jobs<'e>(ex: impl PgExecutor<'e>) -> Result<Vec<JobRow>, DbE
     )
 }
 
-/// Moves a queued job to running with its assignment; returns whether it changed.
+/// Moves a queued job to running with its assignment and reservation; returns whether it changed.
 ///
 /// # Errors
 ///
@@ -518,17 +532,19 @@ pub async fn mark_running(
     cpus: &[u32],
     gpus: &[u32],
     started_at: Timestamp,
+    reservation_id: Option<i64>,
 ) -> Result<bool, DbError> {
     let cpus = to_db_vec(cpus, "assigned_cpus")?;
     let gpus = to_db_vec(gpus, "assigned_gpus")?;
     let result = sqlx::query!(
         "UPDATE qjob.jobs SET status = 'running', assigned_cpus = $2, assigned_gpus = $3,
-                              started_at = $4
+                              started_at = $4, reservation_id = $5
          WHERE id = $1 AND status = 'queued'",
         id.as_str(),
         &cpus,
         &gpus,
         wrap(started_at) as _,
+        reservation_id,
     )
     .execute(&mut **tx)
     .await?;

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, username, name, script_path, workdir, status, fail_reason,\n               req_cpus, req_gpus, req_mem_mb, walltime_sec, priority,\n               submitted_at AS \"submitted_at: jiff_sqlx::Timestamp\",\n               started_at AS \"started_at?: jiff_sqlx::Timestamp\",\n               finished_at AS \"finished_at?: jiff_sqlx::Timestamp\",\n               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr\n               FROM qjob.jobs WHERE status IN ('running', 'cancelling') ORDER BY submitted_at, id",
+  "query": "SELECT id, username, name, script_path, workdir, status, fail_reason,\n               req_cpus, req_gpus, req_mem_mb, walltime_sec, priority,\n               submitted_at AS \"submitted_at: jiff_sqlx::Timestamp\",\n               started_at AS \"started_at?: jiff_sqlx::Timestamp\",\n               finished_at AS \"finished_at?: jiff_sqlx::Timestamp\",\n               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,\n               reservation_id\n               FROM qjob.jobs\n               WHERE ($1::text IS NULL OR username = $1)\n                 AND ($2::text[] IS NULL OR status = ANY($2))\n                 AND ($3::timestamptz IS NULL OR submitted_at >= $3)\n               ORDER BY submitted_at DESC LIMIT $4 OFFSET $5",
   "describe": {
     "columns": [
       {
@@ -233,10 +233,27 @@
             "name": "log_stderr"
           }
         }
+      },
+      {
+        "ordinal": 21,
+        "name": "reservation_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "reservation_id"
+          }
+        }
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Text",
+        "TextArray",
+        "Timestamptz",
+        "Int8",
+        "Int8"
+      ]
     },
     "nullable": [
       false,
@@ -259,8 +276,9 @@
       false,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "b3c9b0f8b0777fe9f53e73ee0c45870760cd609c03000a8e3c2c8257e6f5af8b"
+  "hash": "4cfef540fe101b910244c11e4581295b186c5a89962aa850acca61b7cab0fe59"
 }

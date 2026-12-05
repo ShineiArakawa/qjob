@@ -5,6 +5,7 @@ mod jobs;
 mod lock;
 mod migrate;
 mod pool;
+mod reservations;
 mod resources;
 mod tokens;
 mod url;
@@ -17,6 +18,10 @@ pub use jobs::{
 pub use lock::SchedulerLock;
 pub use migrate::{SchemaStatus, can_create_schema, legacy_tables_present, migrate, schema_status};
 pub use pool::connect;
+pub use reservations::{
+    NewReservation, ReservationRow, delete_reservation, insert_reservation, list_reservations,
+    update_reservation,
+};
 pub use resources::{ResourceRow, get_resources, lock_resources, update_resources};
 pub use tokens::{insert_token, user_for_token_hash};
 pub use url::describe_target;

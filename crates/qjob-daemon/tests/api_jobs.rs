@@ -907,7 +907,7 @@ async fn response_has_new_fields(pool: PgPool) {
     let running = persist(&pool, |j| j.walltime_sec = Some(90)).await;
     let mut tx = pool.begin().await.unwrap();
     assert!(
-        mark_running(&mut tx, &running.id, &[2, 3], &[1], Timestamp::now())
+        mark_running(&mut tx, &running.id, &[2, 3], &[1], Timestamp::now(), None)
             .await
             .unwrap()
     );
@@ -961,7 +961,7 @@ async fn running(pool: &PgPool, user: &str) -> JobRow {
     let job = persist(pool, |j| j.username = user.into()).await;
     let mut tx = pool.begin().await.unwrap();
     assert!(
-        mark_running(&mut tx, &job.id, &[0], &[], Timestamp::now())
+        mark_running(&mut tx, &job.id, &[0], &[], Timestamp::now(), None)
             .await
             .unwrap()
     );

@@ -173,6 +173,7 @@ pub(super) async fn update_resources(
 mod tests {
     use jiff::Timestamp;
     use qjob_core::job::{JobId, JobStatus};
+    use qjob_core::reservation::ReservationMode;
     use qjob_core::topology::{NumaNode, Topology};
     use qjob_supervisor::cgroup::Controllers;
 
@@ -185,6 +186,9 @@ mod tests {
             total_mem_mb: 8192,
             max_walltime_sec: Some(60),
             enforce_mem: true,
+            reservation_mode: ReservationMode::Admin,
+            reservation_max_gpus: None,
+            reservation_max_sec: None,
             updated_at: Timestamp::UNIX_EPOCH,
         }
     }
@@ -212,6 +216,7 @@ mod tests {
             peak_mem_mb: None,
             log_stdout: None,
             log_stderr: None,
+            reservation_id: None,
         }
     }
 

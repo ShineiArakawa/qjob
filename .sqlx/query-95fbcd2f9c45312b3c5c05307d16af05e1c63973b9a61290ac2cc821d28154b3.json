@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, username, name, script_path, workdir, status, fail_reason,\n               req_cpus, req_gpus, req_mem_mb, walltime_sec, priority,\n               submitted_at AS \"submitted_at: jiff_sqlx::Timestamp\",\n               started_at AS \"started_at?: jiff_sqlx::Timestamp\",\n               finished_at AS \"finished_at?: jiff_sqlx::Timestamp\",\n               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr\n               FROM qjob.jobs\n               WHERE ($1::text IS NULL OR username = $1)\n                 AND ($2::text[] IS NULL OR status = ANY($2))\n                 AND ($3::timestamptz IS NULL OR submitted_at >= $3)\n               ORDER BY priority DESC, submitted_at DESC LIMIT $4 OFFSET $5",
+  "query": "SELECT id, username, name, script_path, workdir, status, fail_reason,\n               req_cpus, req_gpus, req_mem_mb, walltime_sec, priority,\n               submitted_at AS \"submitted_at: jiff_sqlx::Timestamp\",\n               started_at AS \"started_at?: jiff_sqlx::Timestamp\",\n               finished_at AS \"finished_at?: jiff_sqlx::Timestamp\",\n               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,\n               reservation_id\n               FROM qjob.jobs WHERE id = $1 FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -233,15 +233,22 @@
             "name": "log_stderr"
           }
         }
+      },
+      {
+        "ordinal": 21,
+        "name": "reservation_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "reservation_id"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "TextArray",
-        "Timestamptz",
-        "Int8",
-        "Int8"
+        "Text"
       ]
     },
     "nullable": [
@@ -265,8 +272,9 @@
       false,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "86a203b38ff9b25b29e8b9c41f8577b39a7a714b2a9e390c1100e9f94e362f17"
+  "hash": "95fbcd2f9c45312b3c5c05307d16af05e1c63973b9a61290ac2cc821d28154b3"
 }

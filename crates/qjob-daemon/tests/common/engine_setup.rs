@@ -97,7 +97,7 @@ pub async fn running_job(pool: &PgPool, tmp: &Path, edit: impl FnOnce(&mut NewJo
     let id = queued_job(pool, tmp, edit).await.id;
     let mut tx = pool.begin().await.unwrap();
     assert!(
-        mark_running(&mut tx, &id, &CPUS, &GPUS, Timestamp::now())
+        mark_running(&mut tx, &id, &CPUS, &GPUS, Timestamp::now(), None)
             .await
             .unwrap()
     );

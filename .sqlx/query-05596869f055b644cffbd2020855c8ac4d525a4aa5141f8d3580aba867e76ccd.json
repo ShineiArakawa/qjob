@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, username, name, script_path, workdir, status, fail_reason,\n               req_cpus, req_gpus, req_mem_mb, walltime_sec, priority,\n               submitted_at AS \"submitted_at: jiff_sqlx::Timestamp\",\n               started_at AS \"started_at?: jiff_sqlx::Timestamp\",\n               finished_at AS \"finished_at?: jiff_sqlx::Timestamp\",\n               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr\n               FROM qjob.jobs WHERE id = $1 FOR UPDATE",
+  "query": "SELECT id, username, name, script_path, workdir, status, fail_reason,\n               req_cpus, req_gpus, req_mem_mb, walltime_sec, priority,\n               submitted_at AS \"submitted_at: jiff_sqlx::Timestamp\",\n               started_at AS \"started_at?: jiff_sqlx::Timestamp\",\n               finished_at AS \"finished_at?: jiff_sqlx::Timestamp\",\n               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,\n               reservation_id\n               FROM qjob.jobs WHERE status IN ('running', 'cancelling') ORDER BY submitted_at, id",
   "describe": {
     "columns": [
       {
@@ -233,12 +233,21 @@
             "name": "log_stderr"
           }
         }
+      },
+      {
+        "ordinal": 21,
+        "name": "reservation_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "reservation_id"
+          }
+        }
       }
     ],
     "parameters": {
-      "Left": [
-        "Text"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -261,8 +270,9 @@
       false,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "087afce1acfc2143871c7ff86f3b40683d31b2c38e6f6661e6415322fea9d21b"
+  "hash": "05596869f055b644cffbd2020855c8ac4d525a4aa5141f8d3580aba867e76ccd"
 }

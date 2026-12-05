@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO qjob.reservation_members (username, reservation_id)\n         SELECT username, $1 FROM unnest($2::text[]) AS username",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6d427d1fe0e4e595c8dcd7d9956b382578226f31a0023984df6c6920d9ea0586"
+}

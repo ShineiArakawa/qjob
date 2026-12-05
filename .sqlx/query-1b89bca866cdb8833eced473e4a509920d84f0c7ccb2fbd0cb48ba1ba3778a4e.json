@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO qjob.jobs (id, username, name, script_path, workdir, req_cpus, req_gpus,\n                                  req_mem_mb, walltime_sec, priority, log_stdout, log_stderr)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)\n           RETURNING id, username, name, script_path, workdir, status, fail_reason,\n               req_cpus, req_gpus, req_mem_mb, walltime_sec, priority,\n               submitted_at AS \"submitted_at: jiff_sqlx::Timestamp\",\n               started_at AS \"started_at?: jiff_sqlx::Timestamp\",\n               finished_at AS \"finished_at?: jiff_sqlx::Timestamp\",\n               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr",
+  "query": "SELECT id, username, name, script_path, workdir, status, fail_reason,\n               req_cpus, req_gpus, req_mem_mb, walltime_sec, priority,\n               submitted_at AS \"submitted_at: jiff_sqlx::Timestamp\",\n               started_at AS \"started_at?: jiff_sqlx::Timestamp\",\n               finished_at AS \"finished_at?: jiff_sqlx::Timestamp\",\n               exit_code, assigned_cpus, assigned_gpus, peak_mem_mb, log_stdout, log_stderr,\n               reservation_id\n               FROM qjob.jobs WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -233,21 +233,21 @@
             "name": "log_stderr"
           }
         }
+      },
+      {
+        "ordinal": 21,
+        "name": "reservation_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "reservation_id"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Int4",
-        "Int4",
-        "Int4",
-        "Int4",
-        "Int4",
-        "Text",
         "Text"
       ]
     },
@@ -272,8 +272,9 @@
       false,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "f57f6ec41a5e9bd5225d4e0bd406748459507efc0c0f6a9fe558665c3ddba8fd"
+  "hash": "1b89bca866cdb8833eced473e4a509920d84f0c7ccb2fbd0cb48ba1ba3778a4e"
 }

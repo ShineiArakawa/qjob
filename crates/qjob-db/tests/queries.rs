@@ -2,11 +2,13 @@
 
 use jiff::Timestamp;
 use qjob_core::job::{FailReason, JobId, JobStatus};
+use qjob_core::reservation::ReservationMode;
 use qjob_db::{
-    Finalization, JobCounts, JobFilter, JobRow, JobSort, NewJob, ResourceRow, active_jobs,
-    count_jobs, finalize_job, get_job, get_resources, insert_job, insert_token, list_jobs,
-    lock_job, lock_resources, mark_cancelled_queued, mark_cancelling, mark_running, migrate,
-    queued_jobs, requeue_job, set_log_paths, update_resources, user_for_token_hash,
+    Finalization, JobCounts, JobFilter, JobRow, JobSort, NewJob, NewReservation, ResourceRow,
+    active_jobs, count_jobs, delete_reservation, finalize_job, get_job, get_resources, insert_job,
+    insert_reservation, insert_token, list_jobs, list_reservations, lock_job, lock_resources,
+    mark_cancelled_queued, mark_cancelling, mark_running, migrate, queued_jobs, requeue_job,
+    set_log_paths, update_reservation, update_resources, user_for_token_hash,
 };
 use sqlx::PgPool;
 
@@ -148,12 +150,12 @@ async fn mark_running_stores_assignment_in_order_once(pool: PgPool) {
     let started = ts("2026-01-02T03:04:05Z");
     let mut tx = pool.begin().await.unwrap();
     assert!(
-        mark_running(&mut tx, &id, &[3, 1], &[0], started)
+        mark_running(&mut tx, &id, &[3, 1], &[0], started, None)
             .await
             .unwrap()
     );
     assert!(
-        !mark_running(&mut tx, &id, &[5], &[], started)
+        !mark_running(&mut tx, &id, &[5], &[], started, None)
             .await
             .unwrap()
     );
@@ -230,7 +232,7 @@ async fn requeue_job_undoes_the_start_of_a_running_job_only(pool: PgPool) {
     let mut tx = pool.begin().await.unwrap();
     let started = ts("2026-01-02T03:04:05Z");
     assert!(
-        mark_running(&mut tx, &queued.id, &[3, 1], &[0], started)
+        mark_running(&mut tx, &queued.id, &[3, 1], &[0], started, None)
             .await
             .unwrap()
     );
@@ -315,7 +317,7 @@ async fn finalize_job_keeps_the_assignment_history(pool: PgPool) {
     let id = insert(&pool, new_job("a")).await.id;
     let started = ts("2026-01-01T01:00:00Z");
     let mut tx = pool.begin().await.unwrap();
-    mark_running(&mut tx, &id, &[3, 1], &[2, 0], started)
+    mark_running(&mut tx, &id, &[3, 1], &[2, 0], started, None)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -890,6 +892,9 @@ async fn update_resources_round_trips_and_keeps_gpu_order(pool: PgPool) {
         total_mem_mb: 65536,
         max_walltime_sec: Some(86400),
         enforce_mem: false,
+        reservation_mode: ReservationMode::SelfService,
+        reservation_max_gpus: Some(2),
+        reservation_max_sec: Some(3600),
         updated_at: before.updated_at,
     };
     let mut tx = pool.begin().await.unwrap();
@@ -902,6 +907,9 @@ async fn update_resources_round_trips_and_keeps_gpu_order(pool: PgPool) {
     assert_eq!(after.total_mem_mb, 65536);
     assert_eq!(after.max_walltime_sec, Some(86400));
     assert!(!after.enforce_mem);
+    assert_eq!(after.reservation_mode, ReservationMode::SelfService);
+    assert_eq!(after.reservation_max_gpus, Some(2));
+    assert_eq!(after.reservation_max_sec, Some(3600));
     assert!(after.updated_at > before.updated_at);
 }
 
@@ -952,4 +960,188 @@ async fn lock_resources_holds_the_row_lock_until_the_transaction_ends(pool: PgPo
     );
     tx.rollback().await.unwrap();
     assert_eq!(nowait_error(&pool, RESOURCES_NOWAIT, None).await, None);
+}
+
+fn new_reservation(name: &str, members: &[&str]) -> NewReservation {
+    NewReservation {
+        name: name.to_owned(),
+        owner: "alice".to_owned(),
+        members: members.iter().map(|m| (*m).to_owned()).collect(),
+        gpu_ids: vec![0, 1],
+        cpu_ids: vec![0, 1, 2, 3],
+        mem_mb: 4096,
+        active: true,
+        duration_sec: None,
+        expires_at: None,
+    }
+}
+
+async fn create(pool: &PgPool, new: &NewReservation, now: Timestamp) -> qjob_db::ReservationRow {
+    let mut tx = pool.begin().await.unwrap();
+    let row = insert_reservation(&mut tx, new, now).await.unwrap();
+    tx.commit().await.unwrap();
+    row
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_reservation_round_trips_with_its_members(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let now = ts("2026-01-02T03:04:05Z");
+    let mut new = new_reservation("lab", &["carol", "alice", "bob"]);
+    new.gpu_ids = vec![3, 1];
+    new.cpu_ids = vec![8, 2, 5];
+    new.expires_at = Some(ts("2026-01-02T05:04:05Z"));
+    let inserted = create(&pool, &new, now).await;
+    let expected = qjob_db::ReservationRow {
+        id: inserted.id,
+        name: "lab".to_owned(),
+        owner: "alice".to_owned(),
+        members: vec!["alice".to_owned(), "bob".to_owned(), "carol".to_owned()],
+        gpu_ids: vec![1, 3],
+        cpu_ids: vec![2, 5, 8],
+        mem_mb: 4096,
+        active: true,
+        duration_sec: None,
+        expires_at: Some(ts("2026-01-02T05:04:05Z")),
+        created_at: now,
+        activated_at: Some(now),
+    };
+    assert_eq!(inserted, expected);
+    assert_eq!(list_reservations(&pool).await.unwrap(), vec![expected]);
+
+    let mut waiting = new_reservation("later", &["dave"]);
+    waiting.active = false;
+    waiting.duration_sec = Some(600);
+    let waiting = create(&pool, &waiting, ts("2026-01-02T03:04:06Z")).await;
+    assert!(!waiting.active);
+    assert_eq!(waiting.duration_sec, Some(600));
+    assert_eq!(waiting.activated_at, None);
+    let names: Vec<String> = list_reservations(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(names, ["lab", "later"]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_user_cannot_be_in_two_reservations(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let now = ts("2026-01-02T03:04:05Z");
+    create(&pool, &new_reservation("one", &["alice", "bob"]), now).await;
+    let mut tx = pool.begin().await.unwrap();
+    let second = insert_reservation(&mut tx, &new_reservation("two", &["bob"]), now).await;
+    assert!(second.is_err());
+}
+
+#[sqlx::test(migrations = false)]
+async fn deleting_a_reservation_frees_its_members_and_jobs(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let now = ts("2026-01-02T03:04:05Z");
+    let reservation = create(&pool, &new_reservation("lab", &["alice", "bob"]), now).await;
+    let id = insert(&pool, new_job("alice")).await.id;
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        mark_running(&mut tx, &id, &[0], &[1], now, Some(reservation.id))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let job = get_job(&pool, &id).await.unwrap().unwrap();
+    assert_eq!(job.reservation_id, Some(reservation.id));
+
+    let mut tx = pool.begin().await.unwrap();
+    assert!(delete_reservation(&mut tx, reservation.id).await.unwrap());
+    assert!(!delete_reservation(&mut tx, reservation.id).await.unwrap());
+    tx.commit().await.unwrap();
+    let members: i64 = sqlx::query_scalar("SELECT count(*) FROM qjob.reservation_members")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(members, 0);
+    assert_eq!(list_reservations(&pool).await.unwrap(), Vec::new());
+    let job = get_job(&pool, &id).await.unwrap().unwrap();
+    assert_eq!(job.reservation_id, None);
+    assert_eq!(job.status, JobStatus::Running);
+}
+
+#[sqlx::test(migrations = false)]
+async fn update_replaces_members_and_resources(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let now = ts("2026-01-02T03:04:05Z");
+    let mut new = new_reservation("lab", &["alice", "bob"]);
+    new.active = false;
+    new.duration_sec = Some(600);
+    let mut row = create(&pool, &new, now).await;
+    assert_eq!(row.activated_at, None);
+
+    let later = ts("2026-01-02T04:00:00Z");
+    row.members = vec!["bob".to_owned(), "erin".to_owned()];
+    row.gpu_ids = vec![2];
+    row.cpu_ids = vec![6, 7];
+    row.mem_mb = 1024;
+    row.active = true;
+    row.duration_sec = None;
+    row.expires_at = Some(ts("2026-01-02T04:10:00Z"));
+    row.activated_at = Some(later);
+    let mut tx = pool.begin().await.unwrap();
+    update_reservation(&mut tx, &row).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(list_reservations(&pool).await.unwrap(), vec![row.clone()]);
+
+    // The name, the owner and the creation time are not written.
+    let mut changed = row.clone();
+    changed.name = "other".to_owned();
+    changed.owner = "mallory".to_owned();
+    changed.created_at = ts("2020-01-01T00:00:00Z");
+    changed.members = vec!["bob".to_owned()];
+    let mut tx = pool.begin().await.unwrap();
+    update_reservation(&mut tx, &changed).await.unwrap();
+    tx.commit().await.unwrap();
+    let stored = list_reservations(&pool).await.unwrap();
+    assert_eq!(stored[0].name, "lab");
+    assert_eq!(stored[0].owner, "alice");
+    assert_eq!(stored[0].created_at, now);
+    assert_eq!(stored[0].members, vec!["bob".to_owned()]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn mark_running_records_the_reservation(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let now = ts("2026-01-02T03:04:05Z");
+    let reservation = create(&pool, &new_reservation("lab", &["alice"]), now).await;
+    let inside = insert(&pool, new_job("alice")).await.id;
+    let shared = insert(&pool, new_job("bob")).await.id;
+    let mut tx = pool.begin().await.unwrap();
+    mark_running(&mut tx, &inside, &[0], &[0], now, Some(reservation.id))
+        .await
+        .unwrap();
+    mark_running(&mut tx, &shared, &[9], &[], now, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let inside = get_job(&pool, &inside).await.unwrap().unwrap();
+    let shared = get_job(&pool, &shared).await.unwrap().unwrap();
+    assert_eq!(inside.reservation_id, Some(reservation.id));
+    assert_eq!(shared.reservation_id, None);
+}
+
+#[sqlx::test(migrations = false)]
+async fn resources_default_to_admin_mode_without_limits(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let row = get_resources(&pool).await.unwrap();
+    assert_eq!(row.reservation_mode, ReservationMode::Admin);
+    assert_eq!(row.reservation_max_gpus, None);
+    assert_eq!(row.reservation_max_sec, None);
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_reservation_needs_a_gpu(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let mut new = new_reservation("lab", &["alice"]);
+    new.gpu_ids = vec![];
+    let mut tx = pool.begin().await.unwrap();
+    let result = insert_reservation(&mut tx, &new, ts("2026-01-02T03:04:05Z")).await;
+    assert!(matches!(result, Err(qjob_db::DbError::Sqlx(_))));
 }

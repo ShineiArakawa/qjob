@@ -512,7 +512,7 @@ mod tests {
         insert_job(pool, &job).await.unwrap();
         let mut tx = pool.begin().await.unwrap();
         assert!(
-            mark_running(&mut tx, &job.id, &[0], &[], Timestamp::now())
+            mark_running(&mut tx, &job.id, &[0], &[], Timestamp::now(), None)
                 .await
                 .unwrap()
         );
