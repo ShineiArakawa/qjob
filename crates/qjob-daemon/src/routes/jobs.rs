@@ -6,7 +6,6 @@ use std::path::{Path as FsPath, PathBuf};
 use axum::extract::State;
 use axum::http::StatusCode;
 use jiff::Timestamp;
-use nix::errno::Errno;
 use qjob_api::job::{
     JobListQuery, JobListResponse, JobLogQuery, JobLogResponse, JobResponse, JobSubmitRequest,
     MAX_JOB_LIST_LIMIT, MAX_LOG_MAX_BYTES,
@@ -21,8 +20,8 @@ use qjob_db::{
     mark_cancelled_queued, mark_cancelling,
 };
 use sqlx::PgPool;
-use tokio::task::spawn_blocking;
 
+use super::support::{account_uid, blocking};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
 use crate::extract::{Json, Path, Query};
@@ -38,17 +37,12 @@ fn not_found(id: &str) -> ApiError {
     ApiError::NotFound(format!("Job {} not found.", py_repr(id)))
 }
 
-/// Runs blocking `work` off the async threads.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, ApiError> {
-    spawn_blocking(work)
-        .await
-        .map_err(|e| ApiError::Internal(e.into()))
-}
-
 /// Most of a script that is read; `#QJOB` lines sit in its leading block.
 const SCRIPT_HEAD_BYTES: u64 = 1 << 20;
+
+fn not_regular(path: &FsPath) -> DirectiveError {
+    DirectiveError::NotFound(format!("Script is not a regular file: {}", path.display()))
+}
 
 /// Reads the head of the script at `path` as the daemon, which may be root.
 ///
@@ -65,6 +59,10 @@ fn read_script_head(path: &FsPath) -> Result<String, DirectiveError> {
         {
             return Err(script_not_found(path));
         }
+        // Opening a socket fails with ENXIO; it is a non-regular file like a FIFO.
+        Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => {
+            return Err(not_regular(path));
+        }
         Err(e) => return Err(script_read_error(path, &e)),
     };
     let meta = file.metadata().map_err(|e| script_read_error(path, &e))?;
@@ -73,10 +71,7 @@ fn read_script_head(path: &FsPath) -> Result<String, DirectiveError> {
         return Err(script_read_error(path, &is_dir));
     }
     if !meta.is_file() {
-        return Err(DirectiveError::NotFound(format!(
-            "Script is not a regular file: {}",
-            path.display()
-        )));
+        return Err(not_regular(path));
     }
     let mut head = Vec::new();
     file.by_ref()
@@ -528,19 +523,4 @@ async fn read_log(path: String, username: String, max_bytes: u64) -> Result<Stri
         }
     })
     .await?
-}
-
-/// The uid of `name`; `None` when there is no such account, an error when the lookup fails.
-fn account_uid(name: &str) -> Result<Option<u32>, ApiError> {
-    if name.is_empty() || name.contains(['/', '\0']) {
-        return Ok(None);
-    }
-    match nix::unistd::User::from_name(name) {
-        Ok(user) => Ok(user.map(|u| u.uid.as_raw())),
-        // POSIX lets getpwnam_r report an absent user with these instead of a null result.
-        Err(Errno::ENOENT | Errno::ESRCH | Errno::EBADF | Errno::EPERM) => Ok(None),
-        Err(e) => Err(ApiError::Internal(
-            anyhow::Error::new(e).context("looking up the job's user"),
-        )),
-    }
 }

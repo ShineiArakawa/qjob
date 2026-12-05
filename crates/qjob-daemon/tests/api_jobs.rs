@@ -1413,7 +1413,13 @@ async fn submit_refuses_scripts_that_are_not_regular_files(pool: PgPool) {
     let dir = TempDir::new().unwrap();
     let fifo = dir.path().join("fifo.sh");
     nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
-    for path in [fifo.to_str().unwrap(), "/dev/zero"] {
+    let socket = dir.path().join("socket.sh");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    for path in [
+        fifo.to_str().unwrap(),
+        socket.to_str().unwrap(),
+        "/dev/zero",
+    ] {
         let start = Instant::now();
         let (status, headers, body) = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1473,10 +1479,13 @@ async fn log_of_a_user_without_an_account_is_refused(pool: PgPool) {
     // Readable by everyone, so only the account rule can refuse it.
     let file = dir.path().join("stdout.log");
     fs::write(&file, "readable\n").unwrap();
-    let job = persist(&pool, |j| j.username = "alice".into()).await;
+    let job = persist(&pool, |j| {
+        j.username = "qjob-no-such-account-7f3a9c1e5b2d4086".into();
+    })
+    .await;
     set_log(&pool, &job.id, "stdout", &file).await;
     let mut app = TestApp::new(pool).await;
-    let token = app.alice.clone();
+    let token = app.admin.clone();
     let (status, headers, body) = get_as(
         &mut app,
         Method::GET,

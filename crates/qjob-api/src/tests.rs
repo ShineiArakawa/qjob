@@ -78,7 +78,7 @@ fn validate_messages() {
         update(json!({})).validate().unwrap_err(),
         "At least one of total_cpus, total_gpus, gpu_ids, total_mem_mb, max_walltime_sec must be set."
     );
-    assert!(update(json!({"enforce_mem": true})).validate().is_err());
+    assert!(update(json!({"enforce_mem": false})).validate().is_ok());
     assert!(
         update(json!({"enforce_mem": true, "total_cpus": 2}))
             .validate()

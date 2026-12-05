@@ -1,8 +1,13 @@
 //! HTTP routes and their `OpenAPI` document.
 
+mod auth;
 mod docs;
 mod health;
 mod jobs;
+mod resources;
+mod support;
+
+pub use resources::resource_response;
 
 use axum::Router;
 use axum::http::StatusCode;
@@ -54,6 +59,11 @@ fn api() -> OpenApiRouter<AppState> {
         .routes(routes!(jobs::submit_job, jobs::list))
         .routes(routes!(jobs::get, jobs::cancel_job))
         .routes(routes!(jobs::get_log))
+        .routes(routes!(
+            resources::get_resources,
+            resources::update_resources
+        ))
+        .routes(routes!(auth::create_token))
 }
 
 /// The API with `/openapi.json` and `/docs`; unknown paths and methods get problem responses.

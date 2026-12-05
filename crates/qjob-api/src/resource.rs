@@ -82,7 +82,7 @@ impl ResourceUpdateRequest {
     ///
     /// # Errors
     ///
-    /// Returns the message when no field is set, a positive-only field is
+    /// Returns the message when no field is set (`enforce_mem` counts), a positive-only field is
     /// zero, `gpu_ids` has duplicates, or `total_gpus` disagrees with `gpu_ids`.
     pub fn validate(&self) -> Result<(), String> {
         if self.total_cpus.is_none()
@@ -90,6 +90,7 @@ impl ResourceUpdateRequest {
             && self.gpu_ids.is_none()
             && self.total_mem_mb.is_none()
             && self.max_walltime_sec.is_none()
+            && self.enforce_mem.is_none()
         {
             return Err("At least one of total_cpus, total_gpus, gpu_ids, total_mem_mb, max_walltime_sec must be set.".into());
         }

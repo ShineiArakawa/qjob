@@ -304,6 +304,31 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_api.py::TestGetLog::test_log_response_is_limited_to_tail` | `qjob-daemon/tests/api_jobs.rs::log_is_limited_to_the_tail` | Asserts the exact truncation prefix |
 | `tests/test_api.py::TestGetLog::test_invalid_max_bytes_returns_422` | `qjob-daemon/tests/api_jobs.rs::log_out_of_range_max_bytes_returns_422` | Only the status is asserted; Pydantic worded the Python `detail` |
 | `tests/test_api.py::TestGetLog::test_response_contains_stream_field` | `qjob-daemon/tests/api_jobs.rs::log_without_a_path_says_not_yet_available` | Asserts `stream` and `job_id` in the same test |
+| `tests/test_api.py::TestGetResources::test_returns_200` | `qjob-daemon/tests/api_resources.rs::get_returns_200` |  |
+| `tests/test_api.py::TestGetResources::test_response_has_required_fields` | `qjob-daemon/tests/api_resources.rs::response_has_every_field` | Asserts the exact set of fields, including the new ones |
+| `tests/test_api.py::TestGetResources::test_used_counts_running_jobs` | `qjob-daemon/tests/api_resources.rs::used_counts_running_jobs` | Python set the stored counter `used_cpus`, which no longer exists; Rust inserts a running job that holds CPUs 0-3 and asserts `used_cpus == 4` derived from it. `usage_is_derived_from_active_jobs` covers the rest of the usage |
+| `tests/test_api.py::TestGetResources::test_free_gpu_ids_exclude_running_and_cancelling_jobs` | `qjob-daemon/tests/api_resources.rs::free_gpu_ids_exclude_running_and_cancelling_jobs` |  |
+| `tests/test_api.py::TestGetResources::test_free_gpu_ids_without_jobs` | `qjob-daemon/tests/api_resources.rs::free_gpu_ids_without_jobs` |  |
+| `tests/test_api.py::TestGetResources::test_free_gpu_ids_are_ascending` | `qjob-daemon/tests/api_resources.rs::free_gpu_ids_are_ascending` | Also asserts `gpu_ids` keeps the administrator's order |
+| `tests/test_api.py::TestGetResources::test_free_gpu_ids_ignore_jobs_that_do_not_hold_gpus` | `qjob-daemon/tests/api_resources.rs::free_gpu_ids_ignore_jobs_that_do_not_hold_gpus` |  |
+| `tests/test_api.py::TestGetResources::test_no_free_gpu_ids_when_every_gpu_is_held` | `qjob-daemon/tests/api_resources.rs::no_free_gpu_ids_when_every_gpu_is_held` |  |
+| `tests/test_api.py::TestGetResources::test_free_gpu_fields_default_when_resource_row_is_missing` | (not ported) | Not ported: the migration seeds the single `resources` row and nothing deletes it, so the case cannot occur |
+| `tests/test_api.py::TestUpdateResources::test_returns_200` | `qjob-daemon/tests/api_resources.rs::put_returns_200` |  |
+| `tests/test_api.py::TestUpdateResources::test_non_admin_returns_403` | `qjob-daemon/tests/api_resources.rs::put_by_non_admin_returns_403` | Asserts the whole `detail` and that nothing changed |
+| `tests/test_api.py::TestUpdateResources::test_updates_cpus` | `qjob-daemon/tests/api_resources.rs::put_updates_cpus` |  |
+| `tests/test_api.py::TestUpdateResources::test_updates_gpus` | `qjob-daemon/tests/api_resources.rs::put_total_gpus_alone_numbers_the_gpus_from_zero` |  |
+| `tests/test_api.py::TestUpdateResources::test_updates_gpu_ids` | `qjob-daemon/tests/api_resources.rs::put_updates_gpu_ids` |  |
+| `tests/test_api.py::TestUpdateResources::test_put_gpu_ids_reports_free_gpu_ids` | `qjob-daemon/tests/api_resources.rs::put_gpu_ids_reports_free_gpu_ids` |  |
+| `tests/test_api.py::TestUpdateResources::test_put_without_gpu_ids_still_reports_free_gpu_fields` | `qjob-daemon/tests/api_resources.rs::put_without_gpu_ids_reports_free_ids_of_stored_configuration` | Also covered by `put_returns_200` and `response_has_every_field`; the free fields are always present |
+| `tests/test_api.py::TestUpdateResources::test_put_without_gpu_ids_reports_free_ids_of_stored_configuration` | `qjob-daemon/tests/api_resources.rs::put_without_gpu_ids_reports_free_ids_of_stored_configuration` |  |
+| `tests/test_api.py::TestUpdateResources::test_duplicate_gpu_ids_returns_422` | `qjob-daemon/tests/api_resources.rs::put_rejects_invalid_bodies_with_422` | Asserts the whole `detail`, `gpu_ids` duplicates case |
+| `tests/test_api.py::TestUpdateResources::test_updates_mem` | `qjob-daemon/tests/api_resources.rs::put_updates_mem_and_walltime` | Same test also sets `max_walltime_sec` |
+| `tests/test_api.py::TestUpdateResources::test_empty_body_returns_422` | `qjob-daemon/tests/api_resources.rs::put_rejects_invalid_bodies_with_422` | Asserts the whole `detail`, empty body case |
+| `tests/test_api.py::TestUpdateResources::test_zero_cpus_returns_422` | `qjob-daemon/tests/api_resources.rs::put_rejects_invalid_bodies_with_422` | Asserts the whole `detail`, `total_cpus` case |
+| `tests/test_api.py::TestUpdateResources::test_negative_gpus_returns_422` | `qjob-daemon/tests/api_resources.rs::put_rejects_invalid_bodies_with_422` | Only the status is asserted; the extractor words the `detail` of a negative `total_gpus` |
+| `tests/test_api.py::TestUpdateResources::test_zero_mem_returns_422` | `qjob-daemon/tests/api_resources.rs::put_rejects_invalid_bodies_with_422` | Asserts the whole `detail`, `total_mem_mb` case |
+| `tests/test_api.py::TestUpdateResources::test_partial_update_preserves_other_fields` | `qjob-daemon/tests/api_resources.rs::put_partial_update_preserves_other_fields` |  |
+| `tests/test_api.py::TestUpdateResources::test_crud_rejects_invalid_resource_limits` | `qjob-daemon/tests/api_resources.rs::put_rejects_invalid_bodies_with_422` | The Python test called `crud.set_resources`; Rust has no such layer, so the same limits are checked through `PUT` (`ResourceUpdateRequest::validate`) |
 
 ## Python test counts
 
