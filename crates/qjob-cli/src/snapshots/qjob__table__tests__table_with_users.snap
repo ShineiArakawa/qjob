@@ -1,0 +1,9 @@
+---
+source: crates/qjob-cli/src/table.rs
+expression: "job_table(&three_jobs(), true)"
+---
+ID            USER               NAME                  STATUS      CPU  GPU  PRI
+--------------------------------------------------------------------------------
+a1b2c3d4e5f6  alice              prep                  queued        4    1   50
+b2c3d4e5f6a1  bob                train-a-very-long-jo  running       4    2   80
+c3d4e5f6a1b2  carol-longer-name                        failed       16    0    5

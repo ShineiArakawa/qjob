@@ -337,6 +337,14 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_api.py::TestServiceHttpClient::test_cancel_job_raises_permission_error` | `qjob-client/tests/client.rs::other_error_statuses_of_job_and_cancel_are_errors` | Python raised `PermissionError`; Rust returns `ClientError::Api { status: 403, .. }` |
 | `tests/test_api.py::TestServiceHttpClient::test_get_resources_returns_resource_info` | `qjob-client/tests/client.rs::resources_decode_the_fields` | Canned response; the decoded fields are asserted |
 | `tests/test_api.py::TestServiceHttpClient::test_get_resources_parses_free_gpu_fields` | `qjob-client/tests/client.rs::resources_parse_the_free_gpu_fields` | Canned response instead of a real database |
+| `tests/test_cli_resources.py::TestPrintResources::test_prints_free_gpu_ids_and_gpu_block` | `qjob-cli::table::tests::prints_free_gpu_ids_and_gpu_block` |  |
+| `tests/test_cli_resources.py::TestPrintResources::test_free_gpu_lines_follow_the_gpu_ids_line` | `qjob-cli::table::tests::free_gpu_lines_follow_the_gpu_ids_line` |  |
+| `tests/test_cli_resources.py::TestPrintResources::test_no_free_gpu_ids_prints_dash_and_zero_block` | `qjob-cli::table::tests::no_free_gpu_ids_prints_dash_and_zero_block` |  |
+| `tests/test_cli_resources.py::TestPrintResources::test_omits_free_gpu_lines_when_fields_are_none` | `qjob-cli::table::tests::older_server_payload_prints_the_defaults` | `ResourceResponse` always carries the free-GPU fields, so there is no `None` to omit; absent fields read as empty and 0 and the lines are printed. The test asserts that and the `GPU IDs` line |
+| `tests/test_cli_resources.py::TestPrintResources::test_older_server_payload_prints_without_free_gpu_lines` | `qjob-cli::table::tests::older_server_payload_prints_the_defaults` | As above: an older payload prints `Free GPU IDs` as a dash and `GPU block` as 0 instead of leaving the lines out; `Memory(MB)` is asserted |
+| `tests/test_cli_resources.py::TestParseResource::test_missing_keys_parse_as_none` | `qjob-cli::table::tests::missing_keys_parse_as_defaults` | Missing keys read as an empty list and 0 (the fields are not `Option`) |
+| `tests/test_cli_resources.py::TestParseResource::test_present_keys_are_parsed` | `qjob-cli::table::tests::present_keys_are_parsed` | Parses into `ResourceResponse` |
+| `tests/test_cli_resources.py::TestParseResource::test_empty_and_zero_are_not_confused_with_missing` | `qjob-cli::table::tests::empty_and_zero_are_read_as_given` | Empty and 0 are read as given; missing and empty are the same value in Rust |
 
 ## Python test counts
 

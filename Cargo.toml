@@ -9,6 +9,7 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 qjob-api = { path = "crates/qjob-api" }
+qjob-client = { path = "crates/qjob-client" }
 qjob-core = { path = "crates/qjob-core" }
 qjob-db = { path = "crates/qjob-db" }
 qjob-spawn = { path = "crates/qjob-spawn" }

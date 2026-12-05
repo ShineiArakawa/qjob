@@ -1,0 +1,603 @@
+//! Runs the `qjob` binary for the user commands.
+//!
+//! Every run starts from an empty environment and names its API address, token file, home
+//! directory and env file, so nothing can reach the default address or a `.env` of the checkout.
+
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::{Method, StatusCode, Uri};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// A test sandbox: home directory, token file and a path for an env file that does not exist.
+struct Sandbox {
+    dir: TempDir,
+}
+
+impl Sandbox {
+    /// A sandbox in a persistent location (under the build directory).
+    fn new() -> Self {
+        Self::in_dir(env!("CARGO_TARGET_TMPDIR"))
+    }
+
+    fn in_dir(parent: &str) -> Self {
+        let dir = tempfile::tempdir_in(parent).unwrap();
+        std::fs::write(dir.path().join("token"), "test-token\n").unwrap();
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// `qjob --env-file <missing> <args>` talking to `api_url`.
+    fn run(&self, api_url: &str, args: &[&str]) -> Output {
+        self.run_with_env_file(&self.path("no-such-env-file"), Some(api_url), args)
+    }
+
+    fn run_with_env_file(&self, env_file: &Path, api_url: Option<&str>, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_qjob"));
+        command
+            .env_clear()
+            .env("HOME", self.dir.path())
+            .env("USER", "alice")
+            .env("QJOB_TOKEN_PATH", self.path("token"))
+            .current_dir(self.dir.path())
+            .arg("--env-file")
+            .arg(env_file)
+            .args(args);
+        if let Some(url) = api_url {
+            command.env("QJOB_API_URL", url);
+        }
+        command.output().unwrap()
+    }
+}
+
+/// A URL on which nothing listens.
+fn closed_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+// ----------------------------------------------------------------------------
+// A canned API
+
+type Requests = Arc<Mutex<Vec<String>>>;
+
+/// A local server answering like the daemon; every request is recorded as
+/// `METHOD /path?query body`.
+struct Api {
+    url: String,
+    requests: Requests,
+}
+
+impl Api {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Requests::default();
+        let state = requests.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let app = Router::new().fallback(answer).with_state(state);
+                axum::serve(listener, app).await.unwrap();
+            });
+        });
+        Self { url, requests }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn job(id: &str, status: &str) -> Value {
+    json!({
+        "id": id, "user": "alice", "name": "train", "status": status,
+        "req_cpus": 4, "req_gpus": 1, "req_mem_mb": 16384, "priority": 50,
+        "submitted_at": "2026-05-01T12:00:00Z", "started_at": null, "finished_at": null,
+        "exit_code": null, "log_stdout": null, "log_stderr": null, "workdir": "/work",
+    })
+}
+
+async fn answer(
+    State(requests): State<Requests>,
+    method: Method,
+    uri: Uri,
+    body: String,
+) -> (StatusCode, axum::Json<Value>) {
+    requests
+        .lock()
+        .unwrap()
+        .push(format!("{method} {uri} {body}"));
+    let segments: Vec<&str> = uri.path().trim_matches('/').split('/').collect();
+    let (status, value) = match (method.as_str(), segments.as_slice()) {
+        ("POST", ["jobs"]) => (200, job("a1b2c3d4e5f6", "queued")),
+        ("GET", ["jobs"]) => {
+            let jobs = vec![
+                job("a1b2c3d4e5f6", "queued"),
+                job("b2c3d4e5f6a1", "running"),
+            ];
+            (
+                200,
+                json!({"jobs": jobs, "total": 2, "limit": 100, "offset": 0}),
+            )
+        }
+        ("GET" | "DELETE", ["jobs", "missing"]) => (404, json!({"detail": "Job not found."})),
+        ("DELETE", ["jobs", "foreign"]) => (403, json!({"detail": "You do not own this job."})),
+        ("DELETE", ["jobs", "finished"]) => (409, json!({"detail": "Job is already done."})),
+        ("GET" | "DELETE", ["jobs", id]) => (200, job(id, "running")),
+        ("GET", ["jobs", "broken", "log"]) => (400, json!({"detail": "Invalid stream."})),
+        ("GET", ["jobs", _, "log"]) => {
+            let stream = if uri.query().is_some_and(|q| q.contains("stderr")) {
+                "stderr"
+            } else {
+                "stdout"
+            };
+            (
+                200,
+                json!({"job_id": "x", "stream": stream, "content": format!("{stream} text\nno newline")}),
+            )
+        }
+        ("GET", ["resources"]) => (
+            200,
+            json!({
+                "total_cpus": 32, "total_gpus": 4, "total_mem_mb": 131_072, "max_walltime_sec": null,
+                "gpu_ids": [0, 1, 2, 3], "used_cpus": 8, "used_gpus": 2, "used_mem_mb": 32768,
+                "free_gpu_ids": [0, 2, 3], "max_contiguous_free_gpus": 2,
+                "enforce_mem": true, "mem_enforced": true,
+            }),
+        ),
+        _ => (500, json!({"detail": "unexpected request"})),
+    };
+    (StatusCode::from_u16(status).unwrap(), axum::Json(value))
+}
+
+// ----------------------------------------------------------------------------
+// Skeleton
+
+#[test]
+fn version() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&closed_url(), &["--version"]);
+    assert_eq!(stdout(&output), "qjob 2.0.0\n");
+    assert!(output.status.success());
+}
+
+#[test]
+fn help_lists_the_commands_and_hides_internal() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&closed_url(), &["--help"]);
+    assert!(output.status.success());
+    let help = stdout(&output);
+    let commands: Vec<&str> = help
+        .lines()
+        .skip_while(|l| !l.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|l| l.starts_with("  "))
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    for name in [
+        "submit",
+        "status",
+        "cancel",
+        "log",
+        "resources",
+        "dash",
+        "admin",
+        "completions",
+    ] {
+        assert!(commands.contains(&name), "{name} missing from {commands:?}");
+    }
+    assert!(!commands.contains(&"internal"), "{commands:?}");
+}
+
+#[test]
+fn unknown_command_is_a_usage_error() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&closed_url(), &["frobnicate"]);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn unfinished_commands_fail_loudly() {
+    let sandbox = Sandbox::new();
+    for args in [&["dash"][..], &["admin", "up"], &["completions", "bash"]] {
+        let output = sandbox.run(&closed_url(), args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&output).starts_with("Error: `qjob "),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(stderr(&output).contains("not implemented"), "{args:?}");
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Settings
+
+#[test]
+fn status_without_a_daemon_names_the_url() {
+    let sandbox = Sandbox::new();
+    let url = closed_url();
+    let output = sandbox.run(&url, &["status"]);
+    assert_eq!(output.status.code(), Some(1));
+    let message = stderr(&output);
+    assert!(
+        message.starts_with("Error: Cannot connect to the qjob API at "),
+        "{message}"
+    );
+    assert!(message.contains(&url), "{message}");
+}
+
+#[test]
+fn api_url_given_only_in_the_env_file_is_used() {
+    let sandbox = Sandbox::new();
+    let url = closed_url();
+    std::fs::write(sandbox.path("env"), format!("QJOB_API_URL={url}\n")).unwrap();
+    let output = sandbox.run_with_env_file(&sandbox.path("env"), None, &["status"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains(&url), "{}", stderr(&output));
+}
+
+#[test]
+fn the_process_environment_beats_the_env_file() {
+    let sandbox = Sandbox::new();
+    let (from_file, from_process) = (closed_url(), closed_url());
+    std::fs::write(sandbox.path("env"), format!("QJOB_API_URL={from_file}\n")).unwrap();
+    let output = sandbox.run_with_env_file(&sandbox.path("env"), Some(&from_process), &["status"]);
+    let message = stderr(&output);
+    assert!(message.contains(&from_process), "{message}");
+    assert!(!message.contains(&from_file), "{message}");
+}
+
+#[test]
+fn a_broken_env_file_is_an_error() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("env"), "not a setting\n").unwrap();
+    let output = sandbox.run_with_env_file(&sandbox.path("env"), Some(&closed_url()), &["status"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).starts_with("Error: Cannot parse "),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_missing_token_names_the_file() {
+    let sandbox = Sandbox::new();
+    std::fs::remove_file(sandbox.path("token")).unwrap();
+    let output = sandbox.run(&closed_url(), &["status"]);
+    let message = stderr(&output);
+    assert!(
+        message.starts_with("Error: No API token found at "),
+        "{message}"
+    );
+}
+
+// ----------------------------------------------------------------------------
+// Argument checks, made before any request
+
+#[test]
+fn status_and_cancel_reject_bad_combinations() {
+    let sandbox = Sandbox::new();
+    let cases: [(&[&str], &str); 6] = [
+        (
+            &["status", "--all-users", "--user", "bob"],
+            "--all-users and --user cannot be combined.",
+        ),
+        (
+            &["status", "--all", "--limit", "5"],
+            "--all and --limit cannot be combined.",
+        ),
+        (
+            &["status", "--limit", "0"],
+            "--limit must be greater than 0.",
+        ),
+        (&["status", "--limit", "1001"], "--limit must be <= 1000."),
+        (
+            &["cancel", "--all", "abc"],
+            "--all cannot be combined with explicit job IDs.",
+        ),
+        (&["cancel"], "specify at least one JOB_ID or use --all."),
+    ];
+    for (args, message) in cases {
+        let output = sandbox.run(&closed_url(), args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(stderr(&output), format!("Error: {message}\n"), "{args:?}");
+    }
+}
+
+#[test]
+fn status_rejects_bad_filters() {
+    let sandbox = Sandbox::new();
+    let cases: [(&[&str], &str); 3] = [
+        (&["status", "--state", "bogus"], "Invalid state 'bogus'."),
+        (
+            &["status", "--since", "yesterday"],
+            "since filter must be a duration",
+        ),
+        (&["status", "--sort", "size"], "Invalid sort 'size'."),
+    ];
+    for (args, message) in cases {
+        let output = sandbox.run(&closed_url(), args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&output).starts_with(&format!("Error: {message}")),
+            "{}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn submit_of_a_missing_script_makes_no_request() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["submit", "no-such-script.sh"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "Error: Script not found: no-such-script.sh\n"
+    );
+    assert_eq!(api.requests().len(), 0);
+}
+
+#[test]
+fn submit_of_a_bad_directive_makes_no_request() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    std::fs::write(sandbox.path("job.sh"), "#!/bin/sh\n#QJOB --cpus abc\n").unwrap();
+    let output = sandbox.run(&api.url, &["submit", "job.sh"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "Error: --cpus must be an integer, got 'abc'\n"
+    );
+    assert_eq!(api.requests().len(), 0);
+}
+
+// ----------------------------------------------------------------------------
+// Commands against a canned API
+
+#[test]
+fn submit_sends_the_absolute_path_workdir_and_overrides() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let persistent = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let script = persistent.path().join("job.sh");
+    std::fs::write(&script, "#!/bin/sh\n#QJOB --cpus 2\necho hi\n").unwrap();
+    let output = sandbox.run(
+        &api.url,
+        &[
+            "submit",
+            script.to_str().unwrap(),
+            "--name",
+            "demo",
+            "--priority",
+            "high",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let out = stdout(&output);
+    assert!(out.starts_with("Submitted job a1b2c3d4e5f6\nID"), "{out}");
+    assert!(out.contains("queued"), "{out}");
+
+    let requests = api.requests();
+    assert_eq!(requests.len(), 1);
+    let (head, body) = requests[0].split_once(' ').unwrap();
+    assert_eq!(head, "POST");
+    let body: Value = serde_json::from_str(body.split_once(' ').unwrap().1).unwrap();
+    assert_eq!(
+        body["script_path"],
+        script.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        body["workdir"],
+        sandbox.dir.path().canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        body["overrides"],
+        json!(["--name", "demo", "--priority", "high"])
+    );
+}
+
+#[test]
+fn submit_warns_about_a_script_in_a_temporary_directory_and_continues() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let volatile = tempfile::tempdir_in("/tmp").unwrap();
+    let script = volatile.path().join("job.sh");
+    std::fs::write(&script, "echo hi\n").unwrap();
+    let output = sandbox.run(&api.url, &["submit", script.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "Warning: {} is under /tmp, which may be cleaned up when your session ends.\n\
+             Job scripts, logs and working files should live in a persistent directory.\n",
+            script.canonicalize().unwrap().display()
+        )
+    );
+    assert_eq!(api.requests().len(), 1);
+}
+
+#[test]
+fn submit_warns_about_a_working_directory_in_a_temporary_directory() {
+    let sandbox = Sandbox::in_dir("/tmp");
+    let api = Api::start();
+    let persistent = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let script = persistent.path().join("job.sh");
+    std::fs::write(&script, "echo hi\n").unwrap();
+    let output = sandbox.run(&api.url, &["submit", script.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let workdir = sandbox.dir.path().canonicalize().unwrap();
+    assert!(
+        stderr(&output).starts_with(&format!("Warning: {} is under /tmp,", workdir.display())),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(api.requests().len(), 1);
+}
+
+#[test]
+fn status_lists_jobs_of_the_current_user() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["status"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.starts_with("ID "), "{out}");
+    assert!(
+        out.contains("a1b2c3d4e5f6") && out.contains("b2c3d4e5f6a1"),
+        "{out}"
+    );
+    assert!(!out.contains("..."), "{out}");
+    assert_eq!(
+        api.requests(),
+        ["GET /jobs?limit=21&offset=0&sort=submitted&user=alice "]
+    );
+}
+
+#[test]
+fn status_marks_a_truncated_list() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(
+        &api.url,
+        &["status", "-n", "1", "--all-users", "-s", "queued,running"],
+    );
+    let out = stdout(&output);
+    assert!(out.ends_with("...\n"), "{out}");
+    assert!(
+        out.contains("a1b2c3d4e5f6") && !out.contains("b2c3d4e5f6a1"),
+        "{out}"
+    );
+    let request = &api.requests()[0];
+    for part in ["limit=2", "all_users=true", "state=queued%2Crunning"] {
+        assert!(request.contains(part), "{request}");
+    }
+    assert!(!request.contains("user=alice"), "{request}");
+}
+
+#[test]
+fn status_of_one_job_and_of_a_missing_one() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["status", "abc"]);
+    assert!(
+        stdout(&output).starts_with("ID           : abc\n"),
+        "{}",
+        stdout(&output)
+    );
+    let output = sandbox.run(&api.url, &["status", "missing"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stderr(&output), "Error: Job 'missing' not found.\n");
+}
+
+#[test]
+fn cancel_reports_each_job() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["cancel", "one", "two"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "Cancelled job one\nCancelled job two\n");
+}
+
+#[test]
+fn cancel_shows_the_bare_detail_of_a_refusal_and_keeps_going() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["cancel", "foreign", "finished", "ok"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "Cancelled job ok\n");
+    assert_eq!(
+        stderr(&output),
+        "Error: You do not own this job.\nError: Job is already done.\n"
+    );
+}
+
+#[test]
+fn cancel_checks_every_id_before_cancelling() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["cancel", "one", "missing"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stderr(&output), "Error: Job 'missing' not found.\n");
+    assert!(
+        api.requests().iter().all(|r| !r.starts_with("DELETE")),
+        "{:?}",
+        api.requests()
+    );
+}
+
+#[test]
+fn cancel_all_takes_the_users_queued_and_running_jobs() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["cancel", "--all"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "Cancelled job a1b2c3d4e5f6\nCancelled job b2c3d4e5f6a1\n"
+    );
+    assert!(
+        api.requests()[0].contains("user=alice"),
+        "{:?}",
+        api.requests()
+    );
+}
+
+#[test]
+fn log_prints_the_content_as_it_is() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["log", "abc"]);
+    assert_eq!(stdout(&output), "stdout text\nno newline");
+    let output = sandbox.run(&api.url, &["log", "abc", "-e"]);
+    assert_eq!(stdout(&output), "stderr text\nno newline");
+    assert!(
+        api.requests()[1].contains("stream=stderr"),
+        "{:?}",
+        api.requests()
+    );
+}
+
+#[test]
+fn log_shows_the_bare_detail_of_a_bad_request() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["log", "broken"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stderr(&output), "Error: Invalid stream.\n");
+}
+
+#[test]
+fn resources_prints_the_view() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["resources"]);
+    let out = stdout(&output);
+    assert!(out.starts_with("RESOURCE "), "{out}");
+    assert!(out.contains("Free GPU IDs       0,2,3\n"), "{out}");
+    assert!(out.contains("Memory limit"), "{out}");
+}

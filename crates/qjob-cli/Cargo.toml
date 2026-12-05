@@ -7,10 +7,20 @@ publish = false
 
 [dependencies]
 clap.workspace = true
+clap_complete.workspace = true
+dotenvy.workspace = true
+jiff.workspace = true
+qjob-api.workspace = true
+qjob-client.workspace = true
+qjob-core.workspace = true
 qjob-supervisor.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+insta.workspace = true
 nix.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

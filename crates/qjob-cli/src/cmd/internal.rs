@@ -2,11 +2,11 @@
 
 use std::process::ExitCode;
 
-use crate::cli::Internal;
+use crate::cli::InternalCommand;
 
 /// Runs an internal command.
-pub fn run(command: Internal) -> ExitCode {
+pub fn run(command: InternalCommand) -> ExitCode {
     match command {
-        Internal::Supervise { job_dir } => qjob_supervisor::run(&job_dir),
+        InternalCommand::Supervise { job_dir } => qjob_supervisor::run(&job_dir),
     }
 }
