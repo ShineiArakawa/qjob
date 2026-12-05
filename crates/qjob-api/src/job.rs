@@ -64,12 +64,15 @@ pub struct JobResponse {
     /// Scheduling priority (0-100).
     pub priority: u8,
     /// Submission time.
+    #[serde(default, deserialize_with = "crate::timestamp::deserialize")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub submitted_at: Option<Timestamp>,
     /// Start time.
+    #[serde(default, deserialize_with = "crate::timestamp::deserialize")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub started_at: Option<Timestamp>,
     /// End time.
+    #[serde(default, deserialize_with = "crate::timestamp::deserialize")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub finished_at: Option<Timestamp>,
     /// Process exit code.
@@ -125,7 +128,7 @@ pub struct JobListQuery {
     #[serde(default)]
     pub state: Option<String>,
     /// Only jobs submitted at or after this time.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::timestamp::deserialize")]
     #[param(value_type = Option<String>, format = DateTime)]
     pub since: Option<Timestamp>,
     /// Sort key.

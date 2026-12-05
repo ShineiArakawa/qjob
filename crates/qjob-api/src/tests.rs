@@ -120,3 +120,39 @@ fn job_list_query_defaults() {
     assert_eq!(q.stream, "stdout");
     assert_eq!(q.max_bytes, DEFAULT_LOG_MAX_BYTES);
 }
+
+fn since(value: &serde_json::Value) -> Result<Option<jiff::Timestamp>, serde_json::Error> {
+    serde_json::from_value::<JobListQuery>(json!({ "since": value })).map(|q| q.since)
+}
+
+#[test]
+fn timestamps_accept_naive_python_values() {
+    let utc: jiff::Timestamp = "2026-01-02T03:04:05Z".parse().unwrap();
+    assert_eq!(since(&json!("2026-01-02T03:04:05")).unwrap(), Some(utc));
+    assert_eq!(since(&json!("2026-01-02 03:04:05")).unwrap(), Some(utc));
+    assert_eq!(
+        since(&json!("2026-01-02T03:04:05.123456")).unwrap(),
+        Some("2026-01-02T03:04:05.123456Z".parse().unwrap())
+    );
+    assert_eq!(
+        since(&json!("2026-01-02T12:04:05+09:00")).unwrap(),
+        Some(utc)
+    );
+    assert_eq!(since(&json!(null)).unwrap(), None);
+    assert_eq!(
+        serde_json::from_str::<JobListQuery>("{}").unwrap().since,
+        None
+    );
+    assert!(since(&json!("yesterday")).is_err());
+    assert!(since(&json!("")).is_err());
+
+    let mut value = python_job();
+    value["submitted_at"] = json!("2026-01-02T03:04:05.5");
+    value.as_object_mut().unwrap().remove("started_at");
+    let job: JobResponse = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        job.submitted_at,
+        Some("2026-01-02T03:04:05.5Z".parse().unwrap())
+    );
+    assert_eq!(job.started_at, None);
+}

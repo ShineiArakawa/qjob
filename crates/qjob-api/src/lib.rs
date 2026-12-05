@@ -4,6 +4,7 @@ pub mod auth;
 pub mod job;
 pub mod problem;
 pub mod resource;
+mod timestamp;
 
 #[cfg(test)]
 mod tests;
