@@ -249,7 +249,8 @@ fn unknown_command_is_a_usage_error() {
 #[test]
 fn unfinished_commands_fail_loudly() {
     let sandbox = Sandbox::new();
-    for args in [&["dash"][..], &["completions", "bash"]] {
+    let args = &["dash"][..];
+    {
         let output = sandbox.run(&closed_url(), args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(
@@ -258,6 +259,48 @@ fn unfinished_commands_fail_loudly() {
             stderr(&output)
         );
         assert!(stderr(&output).contains("not implemented"), "{args:?}");
+    }
+}
+
+#[test]
+fn completions_print_a_script_without_reading_the_env_file() {
+    let sandbox = Sandbox::new();
+    let broken = sandbox.path("broken.env");
+    std::fs::write(&broken, "this is not valid\n").unwrap();
+    for shell in ["bash", "zsh", "fish"] {
+        let output = sandbox.run_with_env_file(&broken, &closed_url(), &["completions", shell]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{shell}: {}",
+            stderr(&output)
+        );
+        let script = stdout(&output);
+        assert!(
+            script.contains("submit") && !script.contains("internal"),
+            "{shell}"
+        );
+    }
+    let output = sandbox.run(&closed_url(), &["completions", "powershell"]);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+/// Only `--help` is ever run for the commands that change the system.
+#[test]
+fn service_commands_document_themselves() {
+    let sandbox = Sandbox::new();
+    for (command, needle) in [
+        (&["admin", "install", "--help"][..], "--no-logind-config"),
+        (&["admin", "uninstall", "--help"][..], "--yes"),
+        (&["admin", "up", "--help"][..], "systemd"),
+        (
+            &["admin", "down", "--help"][..],
+            "terminates ALL running jobs",
+        ),
+    ] {
+        let output = sandbox.run(&closed_url(), command);
+        assert_eq!(output.status.code(), Some(0), "{command:?}");
+        assert!(stdout(&output).contains(needle), "{command:?}");
     }
 }
 

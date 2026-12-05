@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod cancel;
+pub mod completions;
 pub mod internal;
 pub mod log;
 pub mod resources;
@@ -46,7 +47,7 @@ pub fn run(command: Command, env: &Env) -> ExitCode {
         Command::Log(args) => log::run(&args, env),
         Command::Resources => resources::run(env),
         Command::Dash(_) => not_implemented("dash"),
-        Command::Completions { .. } => not_implemented("completions"),
+        Command::Completions { shell } => completions::run(shell),
         Command::Admin(command) => return admin::run(command, env),
         Command::Internal(_) => unreachable!("internal commands are dispatched first"),
     };

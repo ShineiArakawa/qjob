@@ -25,10 +25,9 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        default_value = ".env",
-        help = "Path to .env file (loaded if it exists)."
+        help = "Path to .env file (loaded if it exists) [default: .env]."
     )]
-    pub env_file: PathBuf,
+    pub env_file: Option<PathBuf>,
     /// The command to run.
     #[command(subcommand)]
     pub command: Command,
@@ -68,7 +67,7 @@ pub enum Command {
     Completions {
         /// Shell to generate the script for.
         #[arg(help = "Shell to generate the script for.")]
-        shell: clap_complete::Shell,
+        shell: CompletionShell,
     },
     /// Administrative commands.
     #[command(subcommand, about = "Administrative commands.")]
@@ -76,6 +75,27 @@ pub enum Command {
     /// Commands that qjob runs itself.
     #[command(subcommand, hide = true)]
     Internal(InternalCommand),
+}
+
+/// Shells that `qjob completions` supports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CompletionShell {
+    /// Bash.
+    Bash,
+    /// Zsh.
+    Zsh,
+    /// Fish.
+    Fish,
+}
+
+impl From<CompletionShell> for clap_complete::Shell {
+    fn from(shell: CompletionShell) -> Self {
+        match shell {
+            CompletionShell::Bash => Self::Bash,
+            CompletionShell::Zsh => Self::Zsh,
+            CompletionShell::Fish => Self::Fish,
+        }
+    }
 }
 
 /// Arguments of `qjob submit`.
@@ -292,6 +312,110 @@ pub enum AdminCommand {
                       running jobs are not touched."
     )]
     Daemon(DaemonArgs),
+    /// Install the systemd units.
+    #[command(
+        about = "Install the systemd units of the qjob daemon (root).",
+        long_about = "Install the systemd units of the qjob daemon (root).\n\n\
+                      Writes qjob.service and qjob-jobs.service, makes systemd-logind keep the \
+                      files of users who log out (RemoveIPC=no, unless --no-logind-config), \
+                      reloads systemd and enables qjob.service. A given --env-file is written into the unit. Run `qjob admin up` to start it. \
+                      Refuses to run while the units of the Python version exist."
+    )]
+    Install(InstallArgs),
+    /// Remove the systemd units.
+    #[command(about = "Stop and remove the systemd units, new and old (root).")]
+    Uninstall {
+        /// Skip the confirmation.
+        #[arg(short, long, help = "Do not ask for confirmation.")]
+        yes: bool,
+    },
+    /// Start the daemon.
+    #[command(about = "Start the qjob daemon via systemd (root).")]
+    Up,
+    /// Stop the daemon.
+    #[command(
+        about = "Stop the qjob daemon via systemd (root); running jobs keep running.",
+        long_about = "Stop the qjob daemon via systemd (root); running jobs keep running.\n\n\
+                      Waiting jobs stay queued until the next start."
+    )]
+    Down {
+        /// Also stop the jobs unit.
+        #[arg(
+            long,
+            help = "Also stop the jobs unit, which terminates ALL running jobs."
+        )]
+        kill_jobs: bool,
+    },
+}
+
+/// Arguments of `qjob admin install`; they become the options of `admin daemon` in the unit.
+///
+/// The `--env-file` of the unit is the global one, when given.
+#[derive(Debug, Args)]
+pub struct InstallArgs {
+    /// Listen address.
+    #[arg(
+        short = 'H',
+        long,
+        default_value = "127.0.0.1",
+        help = "Network interface the daemon binds."
+    )]
+    pub host: String,
+    /// Listen port.
+    #[arg(
+        short,
+        long,
+        default_value_t = 8000,
+        help = "TCP port the daemon listens on."
+    )]
+    pub port: u16,
+    /// Log level.
+    #[arg(
+        long,
+        default_value = "info",
+        value_parser = clap::builder::PossibleValuesParser::new(LOG_LEVELS),
+        help = "Log level of the daemon: debug/info/warning/error."
+    )]
+    pub log_level: String,
+    /// Seconds between scheduling passes.
+    #[arg(
+        long,
+        default_value_t = 30.0,
+        allow_negative_numbers = true,
+        value_parser = parse_poll_interval,
+        help = "Seconds between scheduling passes."
+    )]
+    pub poll_interval: f64,
+    /// Most jobs running at once.
+    #[arg(
+        long,
+        default_value_t = 64,
+        value_parser = parse_max_workers,
+        help = "Maximum number of concurrently running jobs."
+    )]
+    pub max_workers: usize,
+    /// TLS certificate.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "tls_key",
+        help = "PEM certificate chain; serves HTTPS together with --tls-key."
+    )]
+    pub tls_cert: Option<PathBuf>,
+    /// TLS private key.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "tls_cert",
+        help = "PEM private key for --tls-cert."
+    )]
+    pub tls_key: Option<PathBuf>,
+    /// Leave logind alone.
+    #[arg(
+        long,
+        help = "Do not write the systemd-logind drop-in (RemoveIPC=no) or reload logind."
+    )]
+    pub no_logind_config: bool,
 }
 
 /// Arguments of `qjob admin migrate`.

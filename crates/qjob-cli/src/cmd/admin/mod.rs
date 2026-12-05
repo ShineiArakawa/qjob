@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod list_jobs;
 pub mod migrate;
 pub mod resources;
+pub mod service;
 pub mod token;
 
 use std::ffi::OsString;
@@ -27,6 +28,10 @@ pub fn run(command: AdminCommand, env: &Env) -> ExitCode {
         AdminCommand::SetResources(args) => resources::run(&args, env),
         AdminCommand::ListJobs { status } => list_jobs::run(status, env),
         AdminCommand::Daemon(args) => return daemon::run(&args, env),
+        AdminCommand::Install(args) => service::install_command(args, env.explicit_file()),
+        AdminCommand::Uninstall { yes } => service::uninstall_command(yes),
+        AdminCommand::Up => service::up_command(),
+        AdminCommand::Down { kill_jobs } => service::down_command(kill_jobs),
     };
     report(outcome)
 }

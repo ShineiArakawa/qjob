@@ -56,7 +56,10 @@ impl Account {
         setgroups(&self.groups).map_err(io::Error::from)?;
         setegid(self.gid).map_err(io::Error::from)?;
         seteuid(self.uid).map_err(io::Error::from)?;
-        if geteuid() != self.uid || getegid() != self.gid {
+        if geteuid() != self.uid
+            || getegid() != self.gid
+            || sorted(getgroups().map_err(io::Error::from)?) != sorted(self.groups.clone())
+        {
             return Err(io::Error::other(
                 "the switch of identity did not take effect",
             ));

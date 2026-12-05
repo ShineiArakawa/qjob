@@ -389,6 +389,7 @@ mod tests {
         #[ignore = "requires root"]
         fn root_does_not_write_through_a_symlinked_token_file() {
             let (dir, home, _guard) = home();
+            let groups = getgroups().unwrap();
             let target = dir.path().join("root-file");
             std::fs::write(&target, "keep").unwrap();
             let path = home.join("token");
@@ -400,6 +401,11 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
             assert_eq!(std::fs::metadata(&target).unwrap().uid(), 0);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "t");
+            // The replacement was made as the account, not as root.
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert!(meta.is_file());
+            assert_eq!((meta.uid(), meta.gid()), (UID, GID));
+            assert_root_again(&groups);
         }
     }
 }

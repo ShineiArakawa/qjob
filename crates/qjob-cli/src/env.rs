@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub struct Env {
     file: HashMap<String, OsString>,
+    explicit_file: Option<PathBuf>,
 }
 
 impl Env {
@@ -36,7 +37,23 @@ impl Env {
                 entry.map_err(|e| format!("Cannot parse {}: {e}", path.display()))?;
             file.insert(key, OsString::from(value));
         }
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            explicit_file: None,
+        })
+    }
+
+    /// Records the env file the user named on the command line.
+    #[must_use]
+    pub fn with_explicit_file(mut self, path: Option<PathBuf>) -> Self {
+        self.explicit_file = path;
+        self
+    }
+
+    /// The env file named on the command line, if any.
+    #[must_use]
+    pub fn explicit_file(&self) -> Option<&Path> {
+        self.explicit_file.as_deref()
     }
 
     /// The value of `name`: the process environment first, then the env file.
