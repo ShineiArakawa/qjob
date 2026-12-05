@@ -111,6 +111,13 @@ fn wrap(ts: Timestamp) -> jiff_sqlx::Timestamp {
     jiff_sqlx::Timestamp::from(ts)
 }
 
+/// Converts IDs for storage, ascending.
+fn to_db_sorted(ids: &[u32], what: &'static str) -> Result<Vec<i32>, DbError> {
+    let mut ids = to_db_vec(ids, what)?;
+    ids.sort_unstable();
+    Ok(ids)
+}
+
 fn status(active: bool) -> &'static str {
     if active { "active" } else { "pending" }
 }
@@ -196,8 +203,8 @@ pub async fn insert_reservation(
     new: &NewReservation,
     now: Timestamp,
 ) -> Result<ReservationRow, DbError> {
-    let gpu_ids = to_db_vec(&new.gpu_ids, "gpu_ids")?;
-    let cpu_ids = to_db_vec(&new.cpu_ids, "cpu_ids")?;
+    let gpu_ids = to_db_sorted(&new.gpu_ids, "gpu_ids")?;
+    let cpu_ids = to_db_sorted(&new.cpu_ids, "cpu_ids")?;
     let mem_mb = to_db(new.mem_mb, "mem_mb")?;
     let duration_sec = new
         .duration_sec
@@ -235,8 +242,8 @@ pub async fn update_reservation(
     tx: &mut Transaction<'_, Postgres>,
     row: &ReservationRow,
 ) -> Result<(), DbError> {
-    let gpu_ids = to_db_vec(&row.gpu_ids, "gpu_ids")?;
-    let cpu_ids = to_db_vec(&row.cpu_ids, "cpu_ids")?;
+    let gpu_ids = to_db_sorted(&row.gpu_ids, "gpu_ids")?;
+    let cpu_ids = to_db_sorted(&row.cpu_ids, "cpu_ids")?;
     let mem_mb = to_db(row.mem_mb, "mem_mb")?;
     let duration_sec = row
         .duration_sec

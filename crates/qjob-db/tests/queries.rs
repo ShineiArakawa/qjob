@@ -1145,3 +1145,27 @@ async fn a_reservation_needs_a_gpu(pool: PgPool) {
     let result = insert_reservation(&mut tx, &new, ts("2026-01-02T03:04:05Z")).await;
     assert!(matches!(result, Err(qjob_db::DbError::Sqlx(_))));
 }
+
+#[sqlx::test(migrations = false)]
+async fn reservation_id_arrays_are_stored_ascending(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let now = ts("2026-01-02T03:04:05Z");
+    let mut new = new_reservation("lab", &["alice"]);
+    new.gpu_ids = vec![3, 1, 2];
+    new.cpu_ids = vec![8, 2, 5];
+    let mut row = create(&pool, &new, now).await;
+    let stored = |pool: PgPool| async move {
+        sqlx::query_as::<_, (Vec<i32>, Vec<i32>)>("SELECT gpu_ids, cpu_ids FROM qjob.reservations")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(stored(pool.clone()).await, (vec![1, 2, 3], vec![2, 5, 8]));
+
+    row.gpu_ids = vec![7, 4];
+    row.cpu_ids = vec![9, 6, 0];
+    let mut tx = pool.begin().await.unwrap();
+    update_reservation(&mut tx, &row).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(stored(pool).await, (vec![4, 7], vec![0, 6, 9]));
+}
