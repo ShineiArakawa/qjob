@@ -20,7 +20,7 @@ pub const JOB_CGROUP: &str = "/sys/fs/cgroup/system.slice/qjob-jobs.service";
 ///
 /// Words with anything beyond a small safe set are double-quoted; `%` and `$` are doubled
 /// against specifiers and variable expansion (`systemd.service(5)`, "Command lines").
-fn word(text: &str) -> String {
+fn word(text: &str, dollar: bool) -> String {
     let safe = |c: char| c.is_ascii_alphanumeric() || "_@+=:,./-".contains(c);
     if !text.is_empty() && text.chars().all(safe) {
         return text.to_owned();
@@ -31,7 +31,7 @@ fn word(text: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '%' => out.push_str("%%"),
-            '$' => out.push_str("$$"),
+            '$' if dollar => out.push_str("$$"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -45,8 +45,14 @@ fn word(text: &str) -> String {
     out
 }
 
+/// An argument path; `$` is doubled.
 fn path_word(path: &Path) -> String {
-    word(&path.to_string_lossy())
+    word(&path.to_string_lossy(), true)
+}
+
+/// The executable: systemd takes it literally, so `$` stays single (`%` is still doubled).
+fn exe_word(path: &Path) -> String {
+    word(&path.to_string_lossy(), false)
 }
 
 /// The content of [`JOBS_UNIT`]: a process that only keeps the unit and its cgroup alive.
@@ -64,20 +70,24 @@ pub fn jobs_unit(exe: &Path) -> String {
          OOMScoreAdjust=-1000\n\
          KillMode=control-group\n\
          TimeoutStopSec=30\n",
-        exe = path_word(exe)
+        exe = exe_word(exe)
     )
 }
 
 /// The content of [`DAEMON_UNIT`]; `daemon_args` follow `admin daemon --job-cgroup <cgroup>`.
 #[must_use]
 pub fn daemon_unit(exe: &Path, env_file: Option<&Path>, daemon_args: &[String]) -> String {
-    let mut exec = path_word(exe);
+    let mut exec = exe_word(exe);
     if let Some(env_file) = env_file {
         let _ = write!(exec, " --env-file {}", path_word(env_file));
     }
-    let _ = write!(exec, " admin daemon --job-cgroup {}", word(JOB_CGROUP));
+    let _ = write!(
+        exec,
+        " admin daemon --job-cgroup {}",
+        word(JOB_CGROUP, true)
+    );
     for arg in daemon_args {
-        let _ = write!(exec, " {}", word(arg));
+        let _ = write!(exec, " {}", word(arg, true));
     }
     format!(
         "[Unit]\n\
@@ -210,13 +220,13 @@ mod tests {
     #[test]
     fn spaces_and_special_characters_are_quoted() {
         let unit = daemon_unit(
-            Path::new("/opt/my qjob/100%/qjob"),
+            Path::new("/opt/my qjob/100%/a$b/qjob"),
             Some(Path::new("/etc/q\"j$ob\\.env")),
             &["--host".into(), "a b".into(), "--x".into(), String::new()],
         );
         assert_eq!(
             exec_start(&unit),
-            "\"/opt/my qjob/100%%/qjob\" --env-file \"/etc/q\\\"j$$ob\\\\.env\" admin daemon \
+            "\"/opt/my qjob/100%%/a$b/qjob\" --env-file \"/etc/q\\\"j$$ob\\\\.env\" admin daemon \
              --job-cgroup /sys/fs/cgroup/system.slice/qjob-jobs.service --host \"a b\" --x \"\""
         );
         let jobs = jobs_unit(Path::new("/opt/my qjob/qjob"));

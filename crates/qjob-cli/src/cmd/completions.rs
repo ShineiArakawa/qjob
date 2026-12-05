@@ -27,9 +27,16 @@ pub fn write(shell: CompletionShell, out: &mut dyn io::Write) {
 /// The command line without its hidden commands, which some generators would list.
 fn public() -> clap::Command {
     let full = Cli::command();
-    clap::Command::new("qjob")
+    let mut command = clap::Command::new("qjob")
         .args(full.get_arguments().cloned())
-        .subcommands(full.get_subcommands().filter(|c| !c.is_hide_set()).cloned())
+        .subcommands(full.get_subcommands().filter(|c| !c.is_hide_set()).cloned());
+    if full.get_version().is_some() {
+        command = command.version(env!("CARGO_PKG_VERSION"));
+    }
+    if let Some(about) = full.get_about() {
+        command = command.about(about.clone());
+    }
+    command
 }
 
 #[cfg(test)]
@@ -50,6 +57,7 @@ mod tests {
             assert!(script.contains("submit"), "{shell:?}");
             assert!(script.contains("env-file"), "{shell:?}");
             assert!(script.contains("uninstall"), "{shell:?}");
+            assert!(script.contains("version"), "{shell:?}");
             assert!(!script.contains("internal"), "{shell:?}");
         }
     }

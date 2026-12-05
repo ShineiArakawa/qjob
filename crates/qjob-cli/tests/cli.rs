@@ -249,17 +249,14 @@ fn unknown_command_is_a_usage_error() {
 #[test]
 fn unfinished_commands_fail_loudly() {
     let sandbox = Sandbox::new();
-    let args = &["dash"][..];
-    {
-        let output = sandbox.run(&closed_url(), args);
-        assert_eq!(output.status.code(), Some(1), "{args:?}");
-        assert!(
-            stderr(&output).starts_with("Error: `qjob "),
-            "{args:?}: {}",
-            stderr(&output)
-        );
-        assert!(stderr(&output).contains("not implemented"), "{args:?}");
-    }
+    let output = sandbox.run(&closed_url(), &["dash"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).starts_with("Error: `qjob "),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stderr(&output).contains("not implemented"));
 }
 
 #[test]

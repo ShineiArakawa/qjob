@@ -47,6 +47,7 @@ pub fn run(command: Command, env: &Env) -> ExitCode {
         Command::Log(args) => log::run(&args, env),
         Command::Resources => resources::run(env),
         Command::Dash(_) => not_implemented("dash"),
+        // `main` handles this before the env file is read; the arm only keeps the match total.
         Command::Completions { shell } => completions::run(shell),
         Command::Admin(command) => return admin::run(command, env),
         Command::Internal(_) => unreachable!("internal commands are dispatched first"),

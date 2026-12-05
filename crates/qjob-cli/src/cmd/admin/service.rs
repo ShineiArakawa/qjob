@@ -235,11 +235,12 @@ pub fn uninstall(sys: &mut dyn System, dirs: &Dirs, assume_yes: bool) -> Result<
     uninstall_with(sys, dirs, assume_yes, &mut ask_on_stdin)
 }
 
-fn ask_on_stdin() -> io::Result<bool> {
+fn ask_on_stdin(running: &[&str]) -> io::Result<bool> {
     let mut out = io::stdout().lock();
     write!(
         out,
-        "{JOBS_UNIT} is running; removing it stops every running job. Continue? [y/N] "
+        "Active: {}. Stopping them terminates every running job. Continue? [y/N] ",
+        running.join(" and ")
     )?;
     out.flush()?;
     let mut answer = String::new();
@@ -255,11 +256,17 @@ fn uninstall_with(
     sys: &mut dyn System,
     dirs: &Dirs,
     assume_yes: bool,
-    ask: &mut dyn FnMut() -> io::Result<bool>,
+    ask: &mut dyn FnMut(&[&str]) -> io::Result<bool>,
 ) -> Result<()> {
     require_root(sys, "uninstall")?;
-    let jobs_running = sys.systemctl(&["is-active", "--quiet", JOBS_UNIT]).ok() == Some(true);
-    if jobs_running && !assume_yes && !ask().context("cannot read the answer")? {
+    // The jobs of the Python scheduler live in its own unit, so it counts too.
+    let mut running = Vec::new();
+    for unit in [JOBS_UNIT, LEGACY_UNITS[1]] {
+        if sys.systemctl(&["is-active", "--quiet", unit]).ok() == Some(true) {
+            running.push(unit);
+        }
+    }
+    if !running.is_empty() && !assume_yes && !ask(&running).context("cannot read the answer")? {
         bail!("Aborted. Nothing was changed.");
     }
     for unit in all_units() {
@@ -599,7 +606,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = installed(tmp.path());
         let mut sys = Fake::root();
-        uninstall_with(&mut sys, &dirs, false, &mut || {
+        uninstall_with(&mut sys, &dirs, false, &mut |_| {
             panic!("no question expected")
         })
         .unwrap();
@@ -607,6 +614,7 @@ mod tests {
             sys.calls,
             [
                 "is-active --quiet qjob-jobs.service",
+                "is-active --quiet qjob-scheduler.service",
                 "disable --now qjob.service",
                 "disable --now qjob-jobs.service",
                 "disable --now qjob-server.service",
@@ -624,7 +632,7 @@ mod tests {
         let dirs = dirs(tmp.path());
         let mut sys = Fake::root();
         sys.failing.insert("disable --now qjob.service");
-        uninstall_with(&mut sys, &dirs, true, &mut || panic!()).unwrap();
+        uninstall_with(&mut sys, &dirs, true, &mut |_| panic!()).unwrap();
         assert_eq!(sys.calls.last().unwrap(), "daemon-reload");
     }
 
@@ -635,20 +643,50 @@ mod tests {
         let mut sys = Fake::root();
         sys.active.insert(JOBS_UNIT);
         let mut asked = 0;
-        let error = uninstall_with(&mut sys, &dirs, false, &mut || {
+        let error = uninstall_with(&mut sys, &dirs, false, &mut |units| {
             asked += 1;
+            assert_eq!(units, [JOBS_UNIT]);
             Ok(false)
         })
         .unwrap_err();
         assert!(error.to_string().contains("Nothing was changed"), "{error}");
         assert_eq!(asked, 1);
-        assert_eq!(sys.calls, ["is-active --quiet qjob-jobs.service"]);
+        assert_eq!(
+            sys.calls,
+            [
+                "is-active --quiet qjob-jobs.service",
+                "is-active --quiet qjob-scheduler.service"
+            ]
+        );
         assert!(dirs.units.join(DAEMON_UNIT).exists());
 
         let mut sys = Fake::root();
         sys.active.insert(JOBS_UNIT);
-        uninstall_with(&mut sys, &dirs, false, &mut || Ok(true)).unwrap();
+        uninstall_with(&mut sys, &dirs, false, &mut |_| Ok(true)).unwrap();
         assert!(!dirs.units.join(DAEMON_UNIT).exists());
+    }
+
+    #[test]
+    fn uninstall_asks_when_only_the_python_scheduler_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = installed(tmp.path());
+        let mut sys = Fake::root();
+        sys.active.insert("qjob-scheduler.service");
+        let mut named = Vec::new();
+        let error = uninstall_with(&mut sys, &dirs, false, &mut |units| {
+            named = units.iter().map(|u| (*u).to_owned()).collect();
+            Ok(false)
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("Nothing was changed"), "{error}");
+        assert_eq!(named, ["qjob-scheduler.service"]);
+        assert!(sys.calls.iter().all(|c| c.starts_with("is-active")));
+        assert!(dirs.units.join("qjob-scheduler.service").exists());
+
+        let mut sys = Fake::root();
+        sys.active.insert("qjob-scheduler.service");
+        uninstall_with(&mut sys, &dirs, false, &mut |_| Ok(true)).unwrap();
+        assert!(!dirs.units.join("qjob-scheduler.service").exists());
     }
 
     #[test]
@@ -657,7 +695,7 @@ mod tests {
         let dirs = installed(tmp.path());
         let mut sys = Fake::root();
         sys.active.insert(JOBS_UNIT);
-        uninstall_with(&mut sys, &dirs, true, &mut || panic!()).unwrap();
+        uninstall_with(&mut sys, &dirs, true, &mut |_| panic!()).unwrap();
         assert!(!dirs.units.join(DAEMON_UNIT).exists());
     }
 
