@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use qjob_db::{
     DbError, SchedulerLock, SchemaStatus, can_create_schema, connect, describe_target,
-    legacy_tables_present, migrate, normalize_url, schema_status,
+    legacy_tables_present, migrate, schema_status,
 };
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -219,12 +219,7 @@ async fn dropping_the_lock_frees_it(pool: PgPool) {
 }
 
 #[test]
-fn url_is_normalized_and_described_without_credentials() {
-    assert_eq!(
-        normalize_url("postgresql+psycopg://u:p@h:5432/d"),
-        "postgresql://u:p@h:5432/d"
-    );
-    assert_eq!(normalize_url("postgres://u@h/d"), "postgres://u@h/d");
+fn url_is_described_without_credentials() {
     let shown = describe_target("postgresql+psycopg://alice:s3cret@db.example:6543/qjob").unwrap();
     assert!(shown.contains("db.example") && shown.contains("6543") && shown.contains("qjob"));
     assert!(!shown.contains("s3cret") && !shown.contains("alice"));

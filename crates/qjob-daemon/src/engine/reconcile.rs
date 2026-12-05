@@ -19,7 +19,7 @@ use qjob_supervisor::procfs::{boot_id, process_start_time};
 use qjob_supervisor::protocol::{SUPERVISOR_FILE, SupervisorRecord, read_json};
 use tracing::{info, warn};
 
-use super::{CgroupRoot, Engine, has_exited};
+use super::{Engine, has_exited};
 
 /// Time from the start of a pass (or a collect) within which killed cgroups must empty.
 pub(super) const EMPTY_WAIT: Duration = Duration::from_secs(2);
@@ -158,36 +158,6 @@ impl Engine {
     }
 }
 
-/// Returns the supervisor's pidfd if the supervisor still runs.
-///
-/// Opens the pidfd first and only then compares the boot ID and the start time, so a PID
-/// reused in between cannot pass for the supervisor. Never sends a signal.
-#[must_use]
-pub fn attach(record: &SupervisorRecord) -> Option<OwnedFd> {
-    match check_supervisor(record) {
-        Liveness::Alive(pidfd) => Some(pidfd),
-        Liveness::Gone(_) | Liveness::Unknown(_) => None,
-    }
-}
-
-/// Stops the processes a lost job left; `true` once nothing of the job is left.
-///
-/// With a cgroup, kills the job's group, waits briefly for it to empty and removes it; `false`
-/// while it is still populated. Without one, sends SIGKILL to the job's process group if
-/// `record` names a job process that still runs in this boot with the recorded start time.
-#[must_use]
-pub fn stop_leftovers(
-    cgroup: Option<&CgroupRoot>,
-    job_id: &JobId,
-    record: Option<&SupervisorRecord>,
-) -> bool {
-    match (cgroup, record) {
-        (Some(root), _) => stop_group(&root.path, job_id, Instant::now() + EMPTY_WAIT),
-        (None, Some(record)) => kill_job_group(job_id, record),
-        (None, None) => true,
-    }
-}
-
 /// Whether a recorded process still runs.
 enum Liveness {
     /// It runs; its pidfd.
@@ -210,6 +180,7 @@ fn supervisor_liveness(dir: &Path) -> Liveness {
     }
 }
 
+/// Whether the supervisor `record` names still runs; never sends a signal.
 fn check_supervisor(record: &SupervisorRecord) -> Liveness {
     if target(record.pid).is_none() {
         return Liveness::Gone("the recorded PID cannot be a supervisor");
@@ -378,7 +349,6 @@ mod tests {
     use qjob_core::topology::Topology;
     use qjob_db::{NewJob, get_job, insert_job, mark_cancelling, mark_running};
     use qjob_spawn::pidfd_send_signal;
-    use qjob_supervisor::cgroup::Controllers;
     use sqlx::PgPool;
 
     use super::super::{EngineDeps, EngineHandle, Watch};
@@ -428,22 +398,26 @@ mod tests {
         "0123456789ab".parse().unwrap()
     }
 
-    #[test]
-    fn attach_finds_a_live_process_of_this_boot() {
-        let process = Sleeper::start();
-        assert!(attach(&process.record()).is_some());
-
-        let mut reused = process.record();
-        reused.start_time += 1;
-        assert!(attach(&reused).is_none());
-
-        let mut rebooted = process.record();
-        rebooted.boot_id = "00000000-0000-0000-0000-000000000000".into();
-        assert!(attach(&rebooted).is_none());
+    fn alive(record: &SupervisorRecord) -> bool {
+        matches!(check_supervisor(record), Liveness::Alive(_))
     }
 
     #[test]
-    fn attach_refuses_init_this_process_and_impossible_pids() {
+    fn a_live_supervisor_of_this_boot_is_found() {
+        let process = Sleeper::start();
+        assert!(alive(&process.record()));
+
+        let mut reused = process.record();
+        reused.start_time += 1;
+        assert!(!alive(&reused));
+
+        let mut rebooted = process.record();
+        rebooted.boot_id = "00000000-0000-0000-0000-000000000000".into();
+        assert!(!alive(&rebooted));
+    }
+
+    #[test]
+    fn init_this_process_and_impossible_pids_are_no_supervisors() {
         let me = std::process::id();
         let records = [
             record(0, 0),
@@ -453,12 +427,12 @@ mod tests {
             record(u32::MAX, 0),
         ];
         for record in &records {
-            assert!(attach(record).is_none(), "{record:?}");
+            assert!(!alive(record), "{record:?}");
         }
     }
 
     #[test]
-    fn attach_refuses_an_exited_process() {
+    fn an_exited_supervisor_is_gone() {
         let mut process = Sleeper::start();
         let record = process.record();
         let pidfd = pidfd_open(process.0.id()).unwrap();
@@ -470,7 +444,7 @@ mod tests {
             process_start_time(record.pid).unwrap(),
             Some(record.start_time)
         );
-        assert!(attach(&record).is_none());
+        assert!(!alive(&record));
     }
 
     #[test]
@@ -638,20 +612,12 @@ mod tests {
     #[test]
     fn nothing_to_stop_is_stopped() {
         let mut record = record(1, 0);
-        assert!(stop_leftovers(None, &id(), None));
-        assert!(stop_leftovers(None, &id(), Some(&record)));
+        assert!(kill_job_group(&id(), &record));
         record.job_pid = Some(1);
         record.job_start_time = Some(0);
-        assert!(stop_leftovers(None, &id(), Some(&record)));
+        assert!(kill_job_group(&id(), &record));
 
         let tmp = tempfile::tempdir().unwrap();
-        let root = CgroupRoot {
-            path: tmp.path().to_owned(),
-            controllers: Controllers {
-                cpuset: false,
-                memory: false,
-            },
-        };
-        assert!(stop_leftovers(Some(&root), &id(), None));
+        assert!(stop_group(tmp.path(), &id(), Instant::now()));
     }
 }

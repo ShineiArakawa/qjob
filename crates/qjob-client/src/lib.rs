@@ -55,17 +55,8 @@ impl fmt::Debug for ClientConfig {
 }
 
 impl ClientConfig {
-    /// Reads `QJOB_API_URL`, `QJOB_TOKEN_PATH` (default `~/.config/qjob/token`) and
-    /// `QJOB_CA_CERT` from the process environment.
-    ///
-    /// # Errors
-    ///
-    /// See [`ClientConfig::from_lookup`].
-    pub fn from_env() -> Result<Self, ClientError> {
-        Self::from_lookup(|name| std::env::var_os(name), std::env::home_dir())
-    }
-
-    /// [`ClientConfig::from_env`] with the environment given as a lookup and the home directory.
+    /// Reads `QJOB_API_URL`, `QJOB_TOKEN_PATH` (default `~/.config/qjob/token` under `home`)
+    /// and `QJOB_CA_CERT` through `lookup`.
     ///
     /// A missing token file is not an error here: requests then fail with
     /// [`ClientError::Token`].

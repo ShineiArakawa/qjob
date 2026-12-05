@@ -19,7 +19,7 @@ pub use migrate::{SchemaStatus, can_create_schema, legacy_tables_present, migrat
 pub use pool::connect;
 pub use resources::{ResourceRow, get_resources, lock_resources, update_resources};
 pub use tokens::{insert_token, user_for_token_hash};
-pub use url::{describe_target, normalize_url};
+pub use url::describe_target;
 
 /// Advisory lock key held by the running scheduler.
 pub const ADVISORY_LOCK_KEY: i64 = 0x716A_6F62;

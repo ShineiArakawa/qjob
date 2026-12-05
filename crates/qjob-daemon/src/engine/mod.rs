@@ -30,7 +30,6 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tracing::{debug, error, info, warn};
 
 pub use finalize::{Outcome, decide};
-pub use reconcile::{attach, stop_leftovers};
 
 use crate::jobenv::JobEnv;
 
