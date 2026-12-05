@@ -86,7 +86,7 @@ pub struct SupervisorRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EndReason {
-    /// The job could not be started.
+    /// The job could not be started, or was killed because it could not be tracked after starting.
     Spawn,
     /// The walltime limit was exceeded.
     Walltime,
@@ -112,7 +112,7 @@ pub struct JobResult {
     /// Peak memory in MB.
     #[serde(default)]
     pub peak_mem_mb: Option<u32>,
-    /// Explanation of a start failure.
+    /// The supervisor's error, if one ended the job: a start failure or a later internal error.
     #[serde(default)]
     pub message: Option<String>,
 }

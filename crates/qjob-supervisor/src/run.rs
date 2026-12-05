@@ -30,8 +30,12 @@ use crate::protocol::{
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a job killed by a signal waits for the SIGTERM that may have come with it.
 const LATE_SIGTERM_WAIT: Duration = Duration::from_millis(200);
-/// How long the job's leftover processes get to disappear after the kill.
+/// How long a cgroup gets to empty after each `cgroup.kill`.
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
+/// How long a process group without a cgroup gets to empty after the kill.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Minimum time between two log lines about a cgroup that does not empty.
+const STUCK_LOG_PERIOD: Duration = Duration::from_secs(60);
 
 /// Body of `qjob internal supervise <dir>`: 0 once `result.json` is written, 1 otherwise.
 pub fn run(job_dir: &Path) -> ExitCode {
@@ -204,7 +208,7 @@ impl Job {
             let _ = child.kill();
             let _ = child.wait();
             if let Some(cgroup) = &cgroup {
-                let _ = cgroup.kill();
+                kill_until_empty(cgroup, CLEANUP_INTERVAL);
             }
             remove_cgroup(cgroup);
             return Err(format!("refusing to signal process group {}", child.id()));
@@ -356,22 +360,23 @@ impl Job {
     }
 
     /// Waits for the killed processes to disappear, removes the cgroup and returns its OOM kills.
+    ///
+    /// A cgroup is killed again until it is empty, however long that takes. A bare process
+    /// group gets a bounded wait: its leader is reaped by now, so its ID may be reused and the
+    /// group can no longer be signalled safely.
     fn clean_up(&mut self) -> u64 {
-        let empty = match &self.cgroup {
-            Some(cgroup) => cgroup.wait_empty(CLEANUP_TIMEOUT).unwrap_or_else(|e| {
-                log(&format!("cgroup.events: {e}"));
-                false
-            }),
-            None => self.group.wait_empty(CLEANUP_TIMEOUT),
-        };
-        if !empty {
-            log(&format!(
-                "processes of the job remain after {CLEANUP_TIMEOUT:?}"
-            ));
-        }
         let Some(cgroup) = self.cgroup.take() else {
+            if !self.group.wait_empty(CLEANUP_TIMEOUT) {
+                log(&format!(
+                    "processes of the job remain after {CLEANUP_TIMEOUT:?}"
+                ));
+            }
             return 0;
         };
+        let rounds = kill_until_empty(&cgroup, CLEANUP_INTERVAL);
+        if rounds > 1 {
+            log(&format!("the job's cgroup is empty after {rounds} kills"));
+        }
         let oom_kills = cgroup.oom_kills().unwrap_or_else(|e| {
             log(&format!("memory.events: {e}"));
             0
@@ -408,6 +413,34 @@ impl Drop for Job {
         if !self.reaped {
             self.kill_all();
             let _ = self.child.wait();
+        }
+    }
+}
+
+/// Writes `cgroup.kill` and waits up to `interval` for the group to empty, until it does.
+///
+/// Returns the number of rounds. A vanished group counts as empty. Errors are retried at the
+/// same pace; the log gets the first problem and then one line per [`STUCK_LOG_PERIOD`] at most.
+fn kill_until_empty(cgroup: &JobCgroup, interval: Duration) -> u32 {
+    let mut rounds = 0;
+    let mut logged: Option<Instant> = None;
+    loop {
+        rounds += 1;
+        let killed = cgroup.kill();
+        let problem = match cgroup.wait_empty(interval) {
+            Ok(true) => return rounds,
+            Ok(false) => match killed {
+                Ok(()) => format!("the job's cgroup is not empty {interval:?} after cgroup.kill"),
+                Err(e) => e.to_string(),
+            },
+            Err(e) => {
+                sleep(interval);
+                e.to_string()
+            }
+        };
+        if logged.is_none_or(|at| at.elapsed() >= STUCK_LOG_PERIOD) {
+            log(&format!("{problem}; still waiting"));
+            logged = Some(Instant::now());
         }
     }
 }
@@ -517,4 +550,75 @@ fn poll_for(fds: &mut [PollFd<'_>], timeout: Option<Duration>) -> nix::Result<()
 
 fn is_ready(fd: &PollFd<'_>) -> bool {
     fd.revents().is_some_and(|events| !events.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::thread;
+
+    use super::*;
+
+    const INTERVAL: Duration = Duration::from_millis(20);
+
+    fn plain_group(root: &Path) -> JobCgroup {
+        let none = Controllers {
+            cpuset: false,
+            memory: false,
+        };
+        JobCgroup::create(root, "abc", &[0], None, none).unwrap()
+    }
+
+    /// Replaces `path` with `content` from another thread after `delay`.
+    fn later(path: &Path, delay: Duration, content: &'static str) -> thread::JoinHandle<()> {
+        let path = path.to_path_buf();
+        thread::spawn(move || {
+            thread::sleep(delay);
+            if path.is_dir() {
+                fs::remove_dir(&path).unwrap();
+            }
+            fs::write(&path, content).unwrap();
+        })
+    }
+
+    #[test]
+    fn kill_until_empty_returns_only_once_the_group_is_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let group = plain_group(tmp.path());
+        let events = tmp.path().join("job-abc/cgroup.events");
+        fs::write(&events, "populated 1\n").unwrap();
+        let flip = later(&events, Duration::from_millis(150), "populated 0\n");
+
+        let rounds = kill_until_empty(&group, INTERVAL);
+
+        assert_eq!(fs::read_to_string(&events).unwrap(), "populated 0\n");
+        assert!(rounds > 1, "{rounds}");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("job-abc/cgroup.kill")).unwrap(),
+            "1"
+        );
+        flip.join().unwrap();
+    }
+
+    #[test]
+    fn kill_until_empty_treats_a_vanished_group_as_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let group = plain_group(tmp.path());
+        fs::remove_dir(tmp.path().join("job-abc")).unwrap();
+        assert_eq!(kill_until_empty(&group, Duration::from_secs(60)), 1);
+    }
+
+    #[test]
+    fn kill_until_empty_retries_errors_at_the_interval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let group = plain_group(tmp.path());
+        let events = tmp.path().join("job-abc/cgroup.events");
+        fs::create_dir(&events).unwrap();
+        let fix = later(&events, Duration::from_millis(150), "populated 0\n");
+
+        let rounds = kill_until_empty(&group, Duration::from_millis(50));
+
+        assert!((2..=10).contains(&rounds), "{rounds}");
+        fix.join().unwrap();
+    }
 }

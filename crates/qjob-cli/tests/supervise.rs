@@ -6,11 +6,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{Finished, JobDir};
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
+use nix::sys::signal::Signal;
 use qjob_supervisor::procfs;
 use qjob_supervisor::protocol::{EndReason, JobResult, RESULT_FILE, SPEC_FILE, SUPERVISOR_FILE};
 
@@ -18,10 +17,6 @@ use qjob_supervisor::protocol::{EndReason, JobResult, RESULT_FILE, SPEC_FILE, SU
 fn finished_ok(job: &JobDir, finished: &Finished) -> JobResult {
     assert_eq!(finished.status.code(), Some(0), "{}", finished.stderr);
     job.result().expect("result.json")
-}
-
-fn send(pid: u32, signal: Signal) {
-    kill(Pid::from_raw(pid.try_into().unwrap()), signal).unwrap();
 }
 
 fn process_exists(pid: u32) -> bool {
@@ -95,11 +90,15 @@ fn walltime() {
 
 #[test]
 fn sigterm_is_escalated() {
-    let mut job = JobDir::new("trap '' TERM; sleep 30");
+    let mut job = JobDir::new("trap '' TERM; : > trapped; sleep 30");
     job.spec.walltime_sec = Some(1);
     job.spec.term_grace_sec = 1;
     job.write_spec();
     let finished = job.run();
+    assert!(
+        job.dir.path().join("trapped").exists(),
+        "the job did not set its trap within the walltime"
+    );
     let result = finished_ok(&job, &finished);
     assert_eq!(result.reason, Some(EndReason::Walltime));
     assert_eq!(result.exit_code, Some(-9));
@@ -113,12 +112,11 @@ fn sigterm_is_escalated() {
 #[test]
 fn terminated_from_outside() {
     let job = JobDir::new("sleep 30");
-    let started = Instant::now();
-    let supervisor = job.supervise();
-    let record = job.wait_for_job();
-    sleep(Duration::from_secs(1).saturating_sub(started.elapsed()));
-    send(supervisor.id(), Signal::SIGTERM);
-    let result = finished_ok(&job, &job.wait(supervisor, started));
+    let supervisor = job.start();
+    let record = supervisor.wait_for_job();
+    sleep(Duration::from_secs(1));
+    supervisor.signal(Signal::SIGTERM);
+    let result = finished_ok(&job, &supervisor.wait());
     assert_eq!(result.reason, Some(EndReason::Terminated));
     assert_eq!(result.exit_code, Some(-15));
     let job_pid = record.job_pid.unwrap();
@@ -170,10 +168,9 @@ fn spawn_failure_missing_workdir() {
 #[test]
 fn record_is_written() {
     let job = JobDir::new("sleep 2");
-    let started = Instant::now();
-    let supervisor = job.supervise();
-    let record = job.wait_for_job();
-    assert_eq!(record.pid, supervisor.id());
+    let supervisor = job.start();
+    let record = supervisor.wait_for_job();
+    assert_eq!(record.pid, supervisor.pid());
     assert_eq!(record.boot_id, procfs::boot_id().unwrap());
     assert_eq!(
         procfs::process_start_time(record.pid).unwrap(),
@@ -184,7 +181,7 @@ fn record_is_written() {
         procfs::process_start_time(job_pid).unwrap(),
         record.job_start_time
     );
-    let result = finished_ok(&job, &job.wait(supervisor, started));
+    let result = finished_ok(&job, &supervisor.wait());
     assert_eq!(result.exit_code, Some(0));
 }
 
@@ -204,16 +201,15 @@ fn corrupt_spec() {
 
 #[test]
 fn second_sigterm_escalates() {
-    let mut job = JobDir::new("trap '' TERM; sleep 30");
+    let mut job = JobDir::new("trap '' TERM; : > trapped; sleep 30");
     job.spec.term_grace_sec = 30;
     job.write_spec();
-    let started = Instant::now();
-    let supervisor = job.supervise();
-    job.wait_for_job();
-    send(supervisor.id(), Signal::SIGTERM);
+    let supervisor = job.start();
+    supervisor.wait_for_file("trapped");
+    supervisor.signal(Signal::SIGTERM);
     sleep(Duration::from_millis(500));
-    send(supervisor.id(), Signal::SIGTERM);
-    let finished = job.wait(supervisor, started);
+    supervisor.signal(Signal::SIGTERM);
+    let finished = supervisor.wait();
     let result = finished_ok(&job, &finished);
     assert_eq!(result.reason, Some(EndReason::Terminated));
     assert_eq!(result.exit_code, Some(-9));
@@ -234,4 +230,30 @@ fn refuses_existing_result() {
     assert_eq!(fs::read_to_string(&result).unwrap(), "previous");
     assert!(!job.dir.path().join(SUPERVISOR_FILE).exists());
     assert_eq!(job.stdout(), "");
+}
+
+#[test]
+fn sigint_terminates_like_sigterm() {
+    let job = JobDir::new("sleep 30");
+    let supervisor = job.start();
+    supervisor.wait_for_job();
+    supervisor.signal(Signal::SIGINT);
+    let result = finished_ok(&job, &supervisor.wait());
+    assert_eq!(result.reason, Some(EndReason::Terminated));
+    assert_eq!(result.exit_code, Some(-15));
+}
+
+#[test]
+fn sighup_and_sigpipe_are_ignored() {
+    let job = JobDir::new("until [ -e go ]; do sleep 0.05; done");
+    let mut supervisor = job.start();
+    supervisor.wait_for_job();
+    supervisor.signal(Signal::SIGHUP);
+    supervisor.signal(Signal::SIGPIPE);
+    sleep(Duration::from_millis(200));
+    assert!(supervisor.is_running());
+    fs::write(job.dir.path().join("go"), "").unwrap();
+    let result = finished_ok(&job, &supervisor.wait());
+    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(result.reason, None);
 }

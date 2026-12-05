@@ -9,7 +9,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use nix::sched::{CpuSet, sched_getaffinity};
-use nix::sys::signal::{Signal, killpg};
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use qjob_supervisor::procfs;
 use qjob_supervisor::protocol::{
@@ -20,8 +20,8 @@ use qjob_supervisor::protocol::{
 /// Job ID used by every test job.
 pub const JOB_ID: &str = "a1b2c3d4e5f6";
 
-/// How long a test waits for the supervisor before killing it.
-const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a test waits for anything before it fails and kills the supervisor.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The `qjob` binary with every `QJOB_` variable removed from its environment.
 pub fn qjob() -> Command {
@@ -99,51 +99,18 @@ impl JobDir {
             .unwrap()
     }
 
-    /// Waits for the supervisor; on timeout kills it and its job, then panics.
-    pub fn wait(&self, mut supervisor: Child, started: Instant) -> Finished {
-        let status = loop {
-            if let Some(status) = supervisor.try_wait().unwrap() {
-                break status;
-            }
-            if started.elapsed() > SUPERVISOR_TIMEOUT {
-                supervisor.kill().unwrap();
-                supervisor.wait().unwrap();
-                self.kill_job();
-                panic!("the supervisor did not finish within {SUPERVISOR_TIMEOUT:?}");
-            }
-            sleep(Duration::from_millis(10));
-        };
-        let elapsed = started.elapsed();
-        let mut stderr = String::new();
-        supervisor
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
-        Finished {
-            status,
-            stderr,
-            elapsed,
+    /// Starts the supervisor under a guard that kills it and its job if the test fails.
+    pub fn start(&self) -> Running<'_> {
+        Running {
+            job: self,
+            started: Instant::now(),
+            child: self.supervise(),
         }
     }
 
     /// Runs the supervisor to completion.
     pub fn run(&self) -> Finished {
-        let started = Instant::now();
-        self.wait(self.supervise(), started)
-    }
-
-    /// Polls `supervisor.json` until it names the job's process.
-    pub fn wait_for_job(&self) -> SupervisorRecord {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(record) = self.record().filter(|r| r.job_pid.is_some()) {
-                return record;
-            }
-            assert!(Instant::now() < deadline, "the job did not start");
-            sleep(Duration::from_millis(10));
-        }
+        self.start().wait()
     }
 
     /// Kills the job's process group, if `supervisor.json` still identifies a live leader.
@@ -174,6 +141,83 @@ impl JobDir {
     /// The job's stdout log; empty if it does not exist.
     pub fn stdout(&self) -> String {
         fs::read_to_string(&self.spec.log_stdout).unwrap_or_default()
+    }
+}
+
+/// A running supervisor; dropping it kills the supervisor by PID, then the job it started.
+pub struct Running<'a> {
+    job: &'a JobDir,
+    started: Instant,
+    child: Child,
+}
+
+impl Running<'_> {
+    /// The supervisor's PID.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Sends `signal` to the supervisor.
+    pub fn signal(&self, signal: Signal) {
+        kill(Pid::from_raw(self.pid().try_into().unwrap()), signal).unwrap();
+    }
+
+    /// Whether the supervisor has not exited yet.
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    /// Polls `supervisor.json` until it names the job's process.
+    pub fn wait_for_job(&self) -> SupervisorRecord {
+        poll_until("the job to start", || {
+            self.job.record().filter(|r| r.job_pid.is_some())
+        })
+    }
+
+    /// Polls until the job creates `name` in the job directory.
+    pub fn wait_for_file(&self, name: &str) {
+        let path = self.job.dir.path().join(name);
+        poll_until(name, || path.exists().then_some(()));
+    }
+
+    /// Waits for the supervisor to exit; panics on timeout, leaving the kill to `Drop`.
+    pub fn wait(mut self) -> Finished {
+        let status = poll_until("the supervisor to exit", || self.child.try_wait().unwrap());
+        let elapsed = self.started.elapsed();
+        let mut stderr = String::new();
+        self.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        Finished {
+            status,
+            stderr,
+            elapsed,
+        }
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        self.job.kill_job();
+    }
+}
+
+/// Calls `check` every 10 ms until it returns a value; panics after [`TIMEOUT`].
+fn poll_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(10));
     }
 }
 
