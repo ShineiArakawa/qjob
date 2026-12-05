@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
-use common::engine_setup::current_user;
+use common::engine_setup::{current_user, reservation, store_reservation};
 use common::{TestApp, assert_problem, issue_token};
 use jiff::Timestamp;
 use qjob_core::job::{FailReason, JobId, JobStatus};
@@ -16,8 +16,8 @@ use qjob_daemon::engine::Event;
 use qjob_daemon::inspect::Inspector;
 use qjob_daemon::logs::{LogError, read_tail};
 use qjob_db::{
-    Finalization, JobRow, NewJob, finalize_job, get_job, insert_job, lock_resources, mark_running,
-    update_resources,
+    Finalization, JobRow, NewJob, ReservationRow, finalize_job, get_job, insert_job,
+    lock_resources, mark_running, update_resources,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -1130,6 +1130,258 @@ async fn response_has_new_fields(pool: PgPool) {
     assert_eq!(body["walltime_sec"], Value::Null);
     assert_eq!(body["assigned_cpus"], json!([]));
     assert_eq!(body["peak_mem_mb"], Value::Null);
+}
+
+// Reservations
+
+/// A node of 8 CPUs, GPUs 0–3 and 8192 MB with `max_walltime_sec`, and reservation `lab` of
+/// `member` on GPUs 2–3, CPUs 4–7 and 4096 MB, `active` or pending.
+async fn reserved_node(
+    pool: &PgPool,
+    member: &str,
+    active: bool,
+    max_walltime_sec: Option<u32>,
+) -> ReservationRow {
+    set_resources(pool, 8, &[0, 1, 2, 3], 8192, max_walltime_sec).await;
+    reservation(pool, |r| {
+        r.owner = member.into();
+        r.members = vec![member.into()];
+        r.active = active;
+    })
+    .await
+}
+
+/// The ID, reservation and wait reason of each listed job, in list order.
+fn scopes_of(body: &Value) -> Vec<(&str, &Value, &Value)> {
+    body["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| {
+            (
+                job["id"].as_str().unwrap(),
+                &job["reservation"],
+                &job["wait_reason"],
+            )
+        })
+        .collect()
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_members_job_is_checked_against_the_reservation(pool: PgPool) {
+    let mut lab = reserved_node(&pool, "alice", true, Some(600)).await;
+    let mut app = TestApp::new(pool.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let cases = [
+        (
+            "#QJOB --gpus 3\n",
+            "Requested GPU count 3 is out of bounds (0\u{2013}2) in reservation 'lab'.",
+        ),
+        (
+            "#QJOB --cpus 5\n",
+            "Requested CPU count 5 is out of bounds (1\u{2013}4) in reservation 'lab'.",
+        ),
+        (
+            "#QJOB --mem 5G\n",
+            "Requested memory 5120 MB is out of bounds (1\u{2013}4096 MB) in reservation 'lab'.",
+        ),
+        // The walltime limit is the node's.
+        (
+            "#QJOB --walltime 00:20:00\n",
+            "Requested walltime 1200s exceeds the maximum allowed 600s.",
+        ),
+    ];
+    for (text, detail) in cases {
+        let (status, headers, body) =
+            submit(&mut app, json!({ "script_path": script(&dir, text) })).await;
+        assert_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            detail,
+        );
+    }
+    assert_no_event(&mut app);
+
+    let fits = "#QJOB --gpus 2 --cpus 4 --mem 4G\n";
+    let (status, _, body) = submit(&mut app, json!({ "script_path": script(&dir, fits) })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["req_gpus"], 2);
+    assert_eq!(body["walltime_sec"], 600);
+    assert_eq!(body["reservation"], "lab");
+    assert_eq!(body["wait_reason"], Value::Null);
+
+    // A pending reservation bounds its members' jobs all the same.
+    lab.active = false;
+    lab.gpu_ids = vec![1, 3];
+    store_reservation(&pool, &lab).await;
+    let (status, headers, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#QJOB --gpus 2\n") }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Requested GPU count 2 exceeds the largest block of consecutive GPU IDs (1) among the \
+         managed GPU IDs [1, 3] in reservation 'lab'. Multi-GPU jobs are placed on consecutive \
+         GPU IDs only.",
+    );
+    let (status, _, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#QJOB --gpus 1\n") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["reservation"], "lab");
+    assert_eq!(body["wait_reason"], "reservation_pending");
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_non_member_is_checked_against_the_node(pool: PgPool) {
+    // bob's reservation leaves GPUs 0–1 to the shared pool.
+    reserved_node(&pool, "bob", true, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, _, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#QJOB --gpus 4 --cpus 8 --mem 8G\n") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["req_gpus"], 4);
+    assert_eq!(body["reservation"], Value::Null);
+    assert_eq!(body["wait_reason"], "exceeds_shared");
+
+    let (status, _, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#QJOB --gpus 2\n") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["wait_reason"], Value::Null);
+
+    let (status, headers, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#QJOB --gpus 5\n") }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Requested GPU count 5 is out of bounds (0\u{2013}4).",
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn queued_jobs_report_their_reservation_and_reason(pool: PgPool) {
+    let mut lab = reserved_node(&pool, "alice", false, None).await;
+    let alices = persist(&pool, |j| j.req_gpus = 1).await;
+    let bobs = persist(&pool, |j| j.username = "bob".into()).await;
+    let mut app = TestApp::new(pool.clone()).await;
+
+    let (status, _, body) = alice_get(&mut app, &format!("/jobs/{}", alices.id)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reservation"], "lab");
+    assert_eq!(body["wait_reason"], "reservation_pending");
+    let (status, _, body) = alice_get(&mut app, "/jobs?all_users=true&sort=user").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pending = json!("reservation_pending");
+    assert_eq!(
+        scopes_of(&body),
+        [
+            (alices.id.as_str(), &json!("lab"), &pending),
+            (bobs.id.as_str(), &Value::Null, &Value::Null),
+        ]
+    );
+
+    // Once active, the job waits only for its turn.
+    lab.active = true;
+    store_reservation(&pool, &lab).await;
+    let (_, _, body) = alice_get(&mut app, &format!("/jobs/{}", alices.id)).await;
+    assert_eq!(body["reservation"], "lab");
+    assert_eq!(body["wait_reason"], Value::Null);
+}
+
+/// Review Focus 1: the submission was checked against the node, before alice joined `lab`.
+#[sqlx::test(migrations = false)]
+async fn a_job_queued_before_the_reservation_reports_exceeds_reservation(pool: PgPool) {
+    set_resources(&pool, 8, &[0, 1, 2, 3], 8192, None).await;
+    let mut app = TestApp::new(pool.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (status, _, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#QJOB --gpus 4\n") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["reservation"], Value::Null);
+    assert_eq!(body["wait_reason"], Value::Null);
+    let id = body["id"].as_str().unwrap().to_owned();
+
+    reservation(&pool, |r| {
+        r.owner = "alice".into();
+        r.members = vec!["alice".into()];
+    })
+    .await;
+    let (status, _, body) = alice_get(&mut app, &format!("/jobs/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "queued");
+    assert_eq!(body["reservation"], "lab");
+    assert_eq!(body["wait_reason"], "exceeds_reservation");
+    let (_, _, body) = alice_get(&mut app, "/jobs").await;
+    let reason = json!("exceeds_reservation");
+    assert_eq!(scopes_of(&body), [(id.as_str(), &json!("lab"), &reason)]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn running_jobs_report_the_reservation_that_started_them(pool: PgPool) {
+    let lab = reserved_node(&pool, "alice", true, None).await;
+    let inside = persist(&pool, |j| j.name = Some("inside".into())).await;
+    let outside = persist(&pool, |j| j.name = Some("outside".into())).await;
+    let mut tx = pool.begin().await.unwrap();
+    // `outside` started in the shared pool before alice joined `lab`.
+    for (job, cpus, gpus, started_by) in [
+        (&inside, [4], [2], Some(lab.id)),
+        (&outside, [0], [0], None),
+    ] {
+        assert!(
+            mark_running(&mut tx, &job.id, &cpus, &gpus, Timestamp::now(), started_by)
+                .await
+                .unwrap()
+        );
+    }
+    tx.commit().await.unwrap();
+    let mut app = TestApp::new(pool).await;
+
+    let (status, _, body) = alice_get(&mut app, &format!("/jobs/{}", inside.id)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "running");
+    assert_eq!(body["reservation"], "lab");
+    assert_eq!(body["wait_reason"], Value::Null);
+    let (_, _, body) = alice_get(&mut app, &format!("/jobs/{}", outside.id)).await;
+    assert_eq!(body["reservation"], Value::Null);
+    assert_eq!(body["wait_reason"], Value::Null);
+    let (_, _, body) = alice_get(&mut app, "/jobs?state=running").await;
+    let mut listed = scopes_of(&body);
+    listed.sort_unstable_by_key(|(id, ..)| *id);
+    let mut expected = [
+        (inside.id.as_str(), &json!("lab"), &Value::Null),
+        (outside.id.as_str(), &Value::Null, &Value::Null),
+    ];
+    expected.sort_unstable_by_key(|(id, ..)| *id);
+    assert_eq!(listed, expected);
+
+    let token = app.alice.clone();
+    let (status, _, body) = cancel(&mut app, inside.id.as_str(), &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "cancelling");
+    assert_eq!(body["reservation"], "lab");
 }
 
 // TestCancelJob

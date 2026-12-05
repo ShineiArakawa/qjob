@@ -1,0 +1,25 @@
+---
+source: crates/qjob-cli/src/table.rs
+expression: text
+---
+RESOURCE           TOTAL      USED      FREE
+--------------------------------------------
+CPUs                  96        26        70
+GPUs                   8         3         5
+GPU IDs       0,1,2,3,4,5,6,7
+Free GPU IDs   0,3,5,6,7
+GPU block              3  (largest run of consecutive free GPU IDs)
+Memory(MB)       1024000     65536    958464
+Memory limit          on
+Walltime               —
+
+SCOPE   GPUS  CPUS   MEM   USED
+------------------------------------------------------
+shared  4-7   48-95  500G  GPU 1/4, CPU 8/48, 48G/500G
+araka   2-3   24-47  250G  GPU 1/2, CPU 8/24, 16G/250G
+tanaka  0-1   0-23   250G  GPU 0/2, CPU 0/24, 0G/250G
+
+NUMA  CPUS   FREE CPUS  GPUS     FREE GPUS
+------------------------------------------
+0     0-47          30  0,1,2,3  0,3
+1     48-95         40  4,5,6,7  5,6,7

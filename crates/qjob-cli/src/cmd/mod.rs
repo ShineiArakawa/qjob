@@ -6,15 +6,17 @@ pub mod completions;
 pub mod dash;
 pub mod internal;
 pub mod log;
+pub mod reservation;
 pub mod resources;
 pub mod status;
 pub mod submit;
 
 use std::fmt::Display;
 use std::future::Future;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, BufRead, ErrorKind, Write};
 use std::process::ExitCode;
 
+use qjob_api::reservation::ReservationResponse;
 use qjob_client::{Client, ClientConfig, ClientError};
 
 use crate::cli::Command;
@@ -48,6 +50,7 @@ pub fn run(command: Command, env: &Env) -> ExitCode {
         Command::Cancel(args) => cancel::run(&args, env),
         Command::Log(args) => log::run(&args, env),
         Command::Resources => resources::run(env),
+        Command::Reservation(command) => reservation::run(&command, env),
         Command::Dash(args) => dash::run(&args, env),
         // `main` handles this before the env file is read; the arm only keeps the match total.
         Command::Completions { shell } => completions::run(shell),
@@ -85,6 +88,21 @@ pub fn block_on<F: Future>(future: F) -> Result<F::Output, Failure> {
     Ok(runtime.block_on(future))
 }
 
+/// Every reservation; none from a daemon older than reservations, which answers 404.
+///
+/// # Errors
+///
+/// Any [`ClientError`] other than a 404.
+pub async fn reservations_or_none(
+    client: &Client,
+) -> Result<Vec<ReservationResponse>, ClientError> {
+    match client.reservations().await {
+        Ok(list) => Ok(list.reservations),
+        Err(ClientError::Api { status: 404, .. }) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
 /// The text shown for an API error: the bare `detail` for the given statuses, else the
 /// client's message.
 pub fn api_message(error: &ClientError, bare_detail_for: &[u16]) -> String {
@@ -110,6 +128,21 @@ pub fn print_out(text: &str) -> Outcome {
 pub fn println_styled(line: impl Display) -> Outcome {
     let mut out = anstream::stdout().lock();
     quiet_pipe(writeln!(out, "{line}").and_then(|()| out.flush()))
+}
+
+/// Asks `question` with ` [y/N] ` on stdout and reads the answer from stdin; only `y` or
+/// `yes` is a yes.
+pub fn confirm(question: &str) -> Result<bool, Failure> {
+    print_out(&format!("{question} [y/N] "))?;
+    let mut answer = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut answer)
+        .map_err(Failure::msg)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 /// Turns a write result into an outcome: a closed pipe is no failure.

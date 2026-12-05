@@ -6,6 +6,7 @@ mod dashboard;
 mod env;
 mod style;
 mod table;
+mod timearg;
 mod units;
 mod volatile;
 

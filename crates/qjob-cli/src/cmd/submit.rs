@@ -4,14 +4,16 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use qjob_api::job::JobSubmitRequest;
+use qjob_api::job::{JobResponse, JobSubmitRequest};
+use qjob_api::reservation::{ReservationResponse, WaitReason};
+use qjob_client::{Client, ClientError};
 use qjob_core::directive::parse_script;
 
 use super::{Failure, Outcome, block_on, client, println_out, println_styled};
 use crate::cli::SubmitArgs;
 use crate::env::Env;
 use crate::style;
-use crate::table::job_table;
+use crate::table::{job_table, reservation_line};
 use crate::volatile::{VolatileEnv, volatile_root};
 
 /// Validates the script, warns about volatile locations, submits it and shows the new job.
@@ -36,13 +38,34 @@ pub fn run(args: &SubmitArgs, env: &Env) -> Outcome {
         overrides,
     };
     let client = client(env)?;
-    let job = block_on(client.submit(&request))?.map_err(Failure::msg)?;
+    let (job, reservation) = block_on(submit(&client, &request))?.map_err(Failure::msg)?;
     println_styled(format_args!(
         "{} job {}",
         style::success("Submitted"),
         job.id
     ))?;
+    if let Some(line) = reservation_line(&job, reservation.as_ref()) {
+        println_out(&line)?;
+    }
     println_out(&job_table(&[job], true))
+}
+
+/// Submits the job and, when it waits for its reservation to activate, reads that reservation.
+///
+/// The job is queued once the daemon answers, so a failure to read the reservation only leaves
+/// out when it should be ready.
+async fn submit(
+    client: &Client,
+    request: &JobSubmitRequest,
+) -> Result<(JobResponse, Option<ReservationResponse>), ClientError> {
+    let job = client.submit(request).await?;
+    let reservation = match (&job.reservation, job.wait_reason) {
+        (Some(name), Some(WaitReason::ReservationPending)) => {
+            client.reservation(name).await.ok().flatten()
+        }
+        _ => None,
+    };
+    Ok((job, reservation))
 }
 
 /// The options given on the command line, as directive arguments in argv form.

@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand, ValueEnum, ValueHint};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum, ValueHint};
 use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter};
 
 use crate::cmd::completions;
@@ -63,6 +63,17 @@ pub enum Command {
     /// Show current resource availability.
     #[command(about = "Show current resource availability.")]
     Resources,
+    /// Reservations of GPUs, CPUs and memory.
+    #[command(
+        subcommand,
+        about = "Reserve GPUs, CPUs and memory for some users until a deadline.",
+        long_about = "Reserve GPUs, CPUs and memory for some users until a deadline.\n\n\
+                      The jobs of the members run in the reservation and those of other users \
+                      stay out. A reservation is pending until the jobs of others that hold its \
+                      GPUs or CPUs end. Commands that take a NAME act, without it, on the \
+                      reservation you are a member of."
+    )]
+    Reservation(ReservationCommand),
     /// Open the live TUI dashboard.
     #[command(about = "Open the live TUI dashboard showing job status and resource usage.")]
     Dash(DashArgs),
@@ -239,6 +250,190 @@ pub struct LogArgs {
     /// Print stderr instead of stdout.
     #[arg(short = 'e', long, help = "Show stderr instead of stdout.")]
     pub stderr: bool,
+}
+
+/// `qjob reservation` commands.
+#[derive(Debug, Subcommand)]
+pub enum ReservationCommand {
+    /// Create a reservation.
+    #[command(
+        about = "Create a reservation.",
+        long_about = "Create a reservation.\n\n\
+                      Name the GPUs with --gpu-ids or let qjob pick them with --gpus, and give \
+                      exactly one of --until, --for and --forever. The CPUs and the memory \
+                      default to the GPUs' share of the node."
+    )]
+    Create(ReservationCreateArgs),
+    /// List every reservation.
+    #[command(about = "List all reservations and what the pending ones wait for.")]
+    List,
+    /// Show one reservation.
+    #[command(about = "Show one reservation in detail.")]
+    Show {
+        /// Reservation to show.
+        #[arg(
+            value_name = "NAME",
+            help = "Reservation to show [default: the one you are a member of]."
+        )]
+        name: Option<String>,
+    },
+    /// Change a reservation.
+    #[command(about = "Change the GPUs, CPUs, memory, end or members of a reservation.")]
+    Update(ReservationUpdateArgs),
+    /// Leave one's reservation.
+    #[command(about = "Leave the reservation you are a member of.")]
+    Leave {
+        /// Skip the confirmation.
+        #[arg(short, long, help = "Do not ask for confirmation.")]
+        yes: bool,
+    },
+    /// Release a reservation.
+    #[command(about = "Release a reservation; its running jobs keep running.")]
+    Release {
+        /// Reservation to release.
+        #[arg(
+            value_name = "NAME",
+            help = "Reservation to release [default: the one you are a member of]."
+        )]
+        name: Option<String>,
+        /// Skip the confirmation.
+        #[arg(short, long, help = "Do not ask for confirmation.")]
+        yes: bool,
+    },
+}
+
+/// When a reservation ends; at most one of the three.
+#[derive(Debug, Args)]
+pub struct DeadlineArgs {
+    /// Fixed end.
+    #[arg(
+        long,
+        value_name = "TIME",
+        allow_hyphen_values = true,
+        help = "End at this date or date-time, e.g. 2026-12-12T18:00; local time unless it has an offset."
+    )]
+    pub until: Option<String>,
+    /// Length.
+    #[arg(
+        long = "for",
+        value_name = "DURATION",
+        allow_hyphen_values = true,
+        help = "Last this long from activation, or from now when already active, e.g. 3d or 1d12h."
+    )]
+    pub for_duration: Option<String>,
+    /// No end.
+    #[arg(long, help = "Never end (admins only).")]
+    pub forever: bool,
+}
+
+/// Arguments of `qjob reservation create`.
+#[derive(Debug, Args)]
+#[command(
+    group(ArgGroup::new("gpu_choice").required(true).args(["gpu_ids", "gpus"])),
+    group(ArgGroup::new("deadline").required(true).args(["until", "for_duration", "forever"]))
+)]
+pub struct ReservationCreateArgs {
+    /// Exact GPU IDs.
+    #[arg(
+        long,
+        value_name = "IDS",
+        allow_hyphen_values = true,
+        help = "Comma-separated GPU IDs to reserve, e.g. 2,3."
+    )]
+    pub gpu_ids: Option<String>,
+    /// Number of GPUs to pick.
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Number of GPUs; qjob picks consecutive IDs that are free soonest."
+    )]
+    pub gpus: Option<u32>,
+    /// CPU cores.
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Number of CPU cores [default: the GPUs' share]."
+    )]
+    pub cpus: Option<u32>,
+    /// Memory.
+    #[arg(
+        long,
+        value_name = "SIZE",
+        allow_hyphen_values = true,
+        help = "Memory, e.g. 250G; a bare number is megabytes [default: the GPUs' share]."
+    )]
+    pub mem: Option<String>,
+    /// The end.
+    #[command(flatten)]
+    pub deadline: DeadlineArgs,
+    /// Name.
+    #[arg(
+        long,
+        help = "Name of the reservation [default: the owner's username]."
+    )]
+    pub name: Option<String>,
+    /// Owner.
+    #[arg(
+        long,
+        value_name = "USER",
+        help = "Owner of the reservation (admins only) [default: you]."
+    )]
+    pub owner: Option<String>,
+    /// Members besides the owner.
+    #[arg(
+        long = "member",
+        value_name = "USER",
+        help = "A user who may run jobs in it besides the owner; repeat for more."
+    )]
+    pub members: Vec<String>,
+}
+
+/// Arguments of `qjob reservation update`.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("deadline").args(["until", "for_duration", "forever"])))]
+pub struct ReservationUpdateArgs {
+    /// Reservation to change.
+    #[arg(
+        value_name = "NAME",
+        help = "Reservation to change [default: the one you are a member of]."
+    )]
+    pub name: Option<String>,
+    /// New GPU IDs.
+    #[arg(
+        long,
+        value_name = "IDS",
+        allow_hyphen_values = true,
+        help = "New comma-separated GPU IDs; --cpus and --mem left out are reset to the new GPUs' share."
+    )]
+    pub gpu_ids: Option<String>,
+    /// New CPU core count.
+    #[arg(long, value_name = "N", help = "New number of CPU cores.")]
+    pub cpus: Option<u32>,
+    /// New memory.
+    #[arg(
+        long,
+        value_name = "SIZE",
+        allow_hyphen_values = true,
+        help = "New memory, e.g. 250G; a bare number is megabytes."
+    )]
+    pub mem: Option<String>,
+    /// New end.
+    #[command(flatten)]
+    pub deadline: DeadlineArgs,
+    /// Users to add.
+    #[arg(
+        long = "add-member",
+        value_name = "USER",
+        help = "Add a member; repeat for more."
+    )]
+    pub add_members: Vec<String>,
+    /// Users to remove.
+    #[arg(
+        long = "remove-member",
+        value_name = "USER",
+        help = "Remove a member; repeat for more."
+    )]
+    pub remove_members: Vec<String>,
 }
 
 /// Arguments of `qjob dash`.
@@ -498,6 +693,40 @@ pub struct SetResourcesArgs {
         help = "Enforce the memory limit of jobs (on) or not (off)."
     )]
     pub enforce_mem: Option<OnOff>,
+    /// Who may create reservations.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "admin|self",
+        help = "Who may create reservations: admins only (admin) or every user for themselves (self)."
+    )]
+    pub reservation_mode: Option<ReservationModeArg>,
+    /// GPU limit of a reservation.
+    #[arg(
+        long,
+        value_name = "N|none",
+        allow_hyphen_values = true,
+        help = "Most GPUs the reservation of a non-admin may hold; none removes the limit."
+    )]
+    pub reservation_max_gpus: Option<String>,
+    /// Length limit of a reservation.
+    #[arg(
+        long,
+        value_name = "DURATION|none",
+        allow_hyphen_values = true,
+        help = "Longest reservation a non-admin may make, e.g. 7d; none removes the limit."
+    )]
+    pub reservation_max_time: Option<String>,
+}
+
+/// Who may create reservations, as `--reservation-mode` takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ReservationModeArg {
+    /// Administrators only.
+    Admin,
+    /// Every user, for a reservation they own.
+    #[value(name = "self")]
+    SelfService,
 }
 
 /// Log levels of the daemon, as Python's server accepted them.

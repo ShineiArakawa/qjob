@@ -1,6 +1,5 @@
 //! `qjob status`.
 
-use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use qjob_api::job::JobListQuery;
@@ -10,6 +9,7 @@ use super::{Failure, Outcome, api_message, block_on, client, println_out};
 use crate::cli::{DEFAULT_STATUS_LIMIT, MAX_STATUS_LIMIT, StatusArgs};
 use crate::env::Env;
 use crate::table::{job_detail, job_table};
+use crate::timearg::parse_time;
 
 /// Job states that `--state` accepts.
 pub const JOB_STATES: [&str; 6] = [
@@ -170,21 +170,13 @@ fn parse_since(value: &str, now: Timestamp) -> Result<Timestamp, String> {
         return now.checked_sub(delta).map_err(|_| bad());
     }
 
-    let local = TimeZone::system();
-    let civil = if raw.len() == 10 {
-        raw.parse::<Date>()
-            .map(|d| d.at(0, 0, 0, 0))
-            .map_err(|_| bad())?
-    } else if let Ok(timestamp) = raw.parse::<Timestamp>() {
-        return Ok(timestamp);
-    } else {
-        raw.parse::<DateTime>().map_err(|_| bad())?
-    };
-    local.to_timestamp(civil).map_err(|_| bad())
+    parse_time(raw, now, &TimeZone::system()).map_err(|_| bad())
 }
 
 #[cfg(test)]
 mod tests {
+    use jiff::civil::DateTime;
+
     use super::*;
 
     fn args() -> StatusArgs {

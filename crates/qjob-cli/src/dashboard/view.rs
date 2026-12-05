@@ -6,13 +6,18 @@ use std::time::Duration;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use qjob_api::job::JobResponse;
+use qjob_api::reservation::{ReservationResponse, ReservationStatus};
 use qjob_api::resource::ResourceResponse;
 use qjob_core::job::JobStatus;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, Widget};
+
+use crate::table::{
+    format_minute, id_ranges, members, shown, status_name, until, upper_bound_minute,
+};
 
 /// Number of jobs per status group, as the server counts them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,6 +43,8 @@ pub struct DashData {
     pub jobs: Vec<JobResponse>,
     /// Job counts for the statistics panel and the panel titles.
     pub counts: Counts,
+    /// Every reservation; without any, their panel is left out.
+    pub reservations: Vec<ReservationResponse>,
     /// Why the last refresh failed; the data above is then from an earlier refresh.
     pub error: Option<String>,
     /// The time the frame is drawn at.
@@ -48,6 +55,8 @@ pub struct DashData {
 pub const MAX_QUEUE_ROWS: usize = 20;
 /// Most recent finished jobs shown.
 pub const MAX_DONE_ROWS: usize = 10;
+/// Most reservations listed; each holds a GPU at least, so there are rarely more.
+const MAX_RESERVATION_ROWS: usize = 6;
 
 const DASH: &str = "\u{2014}";
 const BAR_WIDTH: usize = 20;
@@ -61,17 +70,19 @@ const MIDDLE_HEIGHT: u16 = 10;
 /// Draws the whole dashboard.
 pub fn draw(frame: &mut Frame<'_>, data: &DashData, refresh: Duration) {
     let area = frame.area();
-    let free = area.height.saturating_sub(3 + MIDDLE_HEIGHT + 1);
+    let reserved = reservations_height(data.reservations.len());
+    let free = area.height.saturating_sub(3 + MIDDLE_HEIGHT + reserved + 1);
     let [running_h, queued_h, recent_h] = split_rows(free);
-    let [header, middle, running, queued, recent, footer] = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Length(MIDDLE_HEIGHT),
-        Constraint::Length(running_h),
-        Constraint::Length(queued_h),
-        Constraint::Length(recent_h),
-        Constraint::Length(1),
-    ])
-    .areas(area);
+    let heights = [3, MIDDLE_HEIGHT, reserved, running_h, queued_h, recent_h, 1];
+    let [
+        header,
+        middle,
+        reservations,
+        running,
+        queued,
+        recent,
+        footer,
+    ] = stack(area, heights);
     let [resources, stats] =
         Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).areas(middle);
 
@@ -93,6 +104,9 @@ pub fn draw(frame: &mut Frame<'_>, data: &DashData, refresh: Duration) {
         resources,
     );
     frame.render_widget(stats_panel(&data.counts), stats);
+    if !data.reservations.is_empty() {
+        frame.render_widget(reservations_panel(&data.reservations), reservations);
+    }
     frame.render_widget(running_panel(&running_jobs, data), running);
     frame.render_widget(queued_panel(&queued_jobs, data), queued);
     frame.render_widget(recent_panel(&recent_jobs), recent);
@@ -108,6 +122,25 @@ pub fn draw(frame: &mut Frame<'_>, data: &DashData, refresh: Duration) {
     );
 }
 
+/// Splits `area` into rows of the given heights, top to bottom.
+///
+/// A height of 0 takes no part in the split: its area is empty, and the others are what they
+/// would be without it.
+fn stack<const N: usize>(area: Rect, heights: [u16; N]) -> [Rect; N] {
+    let kept = heights
+        .iter()
+        .filter(|&&h| h > 0)
+        .map(|&h| Constraint::Length(h));
+    let mut parts = Layout::vertical(kept).split(area).to_vec().into_iter();
+    heights.map(|h| {
+        if h == 0 {
+            Rect::default()
+        } else {
+            parts.next().unwrap_or_default()
+        }
+    })
+}
+
 /// Splits `free` rows among running, queued and recent: equal shares, at least 6, 6 and 4.
 fn split_rows(free: u16) -> [u16; 3] {
     let share = free / 3;
@@ -117,6 +150,14 @@ fn split_rows(free: u16) -> [u16; 3] {
         *slot += 1;
     }
     [rows[0].max(6), rows[1].max(6), rows[2].max(4)]
+}
+
+/// Rows of the reservations panel: borders, header and one per reservation; none without any.
+fn reservations_height(count: usize) -> u16 {
+    if count == 0 {
+        return 0;
+    }
+    u16::try_from(count.min(MAX_RESERVATION_ROWS)).map_or(0, |rows| rows + 3)
 }
 
 /// `HH:MM:SS` from `start` to `end` (default `now`), never negative; a dash without `start`.
@@ -403,6 +444,67 @@ fn queued_panel(jobs: &[&JobResponse], data: &DashData) -> impl Widget {
     table.block(panel(Line::styled(title, Style::new().bold().yellow())))
 }
 
+/// Each reservation with its members, state, GPUs, end and, while pending, when it should be
+/// ready.
+fn reservations_panel(reservations: &[ReservationResponse]) -> impl Widget {
+    const HEADER: [&str; 6] = ["Name", "Members", "State", "GPUs", "Until", "Ready by"];
+    let listed = &reservations[..reservations.len().min(MAX_RESERVATION_ROWS)];
+    let cells: Vec<[String; 6]> = listed
+        .iter()
+        .map(|r| {
+            let ready = match r.status {
+                ReservationStatus::Pending => r
+                    .ready_by
+                    .map_or_else(|| "no estimate".to_owned(), upper_bound_minute),
+                ReservationStatus::Active => String::new(),
+            };
+            [
+                shown(&r.name).into_owned(),
+                members(r),
+                status_name(r.status).to_owned(),
+                id_ranges(&r.gpu_ids),
+                until(r, format_minute),
+                ready,
+            ]
+        })
+        .collect();
+    // One cell more than the widest, as the job tables leave two blanks between columns.
+    let widths: [u16; 6] = std::array::from_fn(|i| {
+        let widest = cells
+            .iter()
+            .map(|row| row[i].chars().count())
+            .chain([HEADER[i].len()])
+            .max()
+            .unwrap_or(0);
+        u16::try_from(widest + 1).unwrap_or(u16::MAX)
+    });
+    let rows = cells
+        .into_iter()
+        .zip(listed)
+        .map(|(row, r)| {
+            let color = match r.status {
+                ReservationStatus::Pending => Color::Yellow,
+                ReservationStatus::Active => Color::Green,
+            };
+            Row::new(row.into_iter().enumerate().map(|(i, cell)| {
+                if i == 2 {
+                    Cell::from(Span::styled(cell, color))
+                } else {
+                    Cell::from(cell)
+                }
+            }))
+        })
+        .collect();
+    let table = job_table(&HEADER, &widths, Color::Magenta, rows, "");
+    let more = if reservations.len() > MAX_RESERVATION_ROWS {
+        format!("  (+{} more)", reservations.len() - MAX_RESERVATION_ROWS)
+    } else {
+        String::new()
+    };
+    let title = format!("Reservations  ({}){more}", reservations.len());
+    table.block(panel(Line::styled(title, Style::new().bold().magenta())))
+}
+
 fn recent_panel(jobs: &[&JobResponse]) -> impl Widget {
     let rows = jobs
         .iter()
@@ -511,6 +613,7 @@ mod tests {
             resources,
             counts: counts_of(&jobs),
             jobs,
+            reservations: vec![],
             error: None,
             now: now(),
         }
@@ -948,6 +1051,157 @@ mod tests {
         }
     }
 
+    mod reservations {
+        use qjob_api::reservation::ReservationResponse;
+
+        use super::*;
+
+        /// A reservation; `patch` overrides fields of the JSON.
+        fn reservation(patch: &Value) -> ReservationResponse {
+            let mut base = json!({
+                "name": "araka", "owner": "araka", "members": ["sato"], "gpu_ids": [2, 3],
+                "cpu_ids": (16..24).collect::<Vec<u32>>(), "mem_mb": 65536, "status": "active",
+                "created_at": "2025-06-01T09:00:00Z", "activated_at": "2025-06-01T09:00:00Z",
+                "expires_at": "2025-06-08T09:00:00Z", "duration_sec": null, "used_gpus": 1,
+                "used_cpus": 4, "used_mem_mb": 16384, "free_gpu_ids": [3],
+            });
+            base.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            serde_json::from_value(base).unwrap()
+        }
+
+        /// araka's reservation of GPUs 2-3, shared with sato, until 2025-06-08 09:00.
+        pub fn active() -> ReservationResponse {
+            reservation(&json!({}))
+        }
+
+        /// tanaka's reservation of GPUs 0-1 for three days, ready by 15:00 at the latest.
+        pub fn pending() -> ReservationResponse {
+            reservation(&json!({
+                "name": "tanaka", "owner": "tanaka", "members": [], "gpu_ids": [0, 1],
+                "cpu_ids": (0..8).collect::<Vec<u32>>(), "status": "pending",
+                "activated_at": null, "expires_at": null, "duration_sec": 259_200,
+                "used_gpus": 0, "used_cpus": 0, "used_mem_mb": 0, "free_gpu_ids": [0],
+                "blockers": [{
+                    "job_id": "3f2a91c0d4e7", "user": "suzuki", "gpus": [1], "cpus": [0, 1],
+                    "ends_by": "2025-06-01T14:59:30Z",
+                }],
+                "ready_by": "2025-06-01T14:59:30Z",
+            }))
+        }
+
+        fn with_reservations(reservations: Vec<ReservationResponse>) -> DashData {
+            let mut d = data(Some(resources(&json!({}))), vec![]);
+            d.reservations = reservations;
+            d
+        }
+
+        fn line_of<'a>(text: &'a str, name: &str) -> &'a str {
+            text.lines()
+                .find(|l| l.contains(&format!("\u{2502}{name} ")))
+                .unwrap_or_else(|| panic!("no row of {name} in\n{text}"))
+        }
+
+        #[test]
+        fn an_active_and_a_pending_one() {
+            let text = render(&with_reservations(vec![active(), pending()]));
+            insta::assert_snapshot!(text);
+            assert!(text.contains("Reservations  (2)"), "{text}");
+            for column in ["Name", "Members", "State", "GPUs", "Until", "Ready by"] {
+                assert!(text.contains(column), "{column}");
+            }
+            let row = line_of(&text, "araka");
+            for cell in ["araka, sato", "active", "2-3", "2025-06-08 09:00+00:00"] {
+                assert!(row.contains(cell), "{cell} in {row}");
+            }
+            let row = line_of(&text, "tanaka");
+            for cell in ["pending", "0-1", "3d after ready", "2025-06-01 15:00+00:00"] {
+                assert!(row.contains(cell), "{cell} in {row}");
+            }
+            for title in ["Resources", "Statistics", "Running", "Queued", "Recently"] {
+                assert!(text.contains(title), "{title}");
+            }
+        }
+
+        #[test]
+        fn a_pending_one_without_an_estimate() {
+            let mut r = pending();
+            r.ready_by = None;
+            r.blockers[0].ends_by = None;
+            let text = render(&with_reservations(vec![r]));
+            assert!(line_of(&text, "tanaka").contains("no estimate"), "{text}");
+            assert!(text.contains("Reservations  (1)"), "{text}");
+        }
+
+        /// An active reservation has nothing to wait for, so its last cell stays empty.
+        #[test]
+        fn an_active_one_has_no_estimate() {
+            let text = render(&with_reservations(vec![active()]));
+            let row = line_of(&text, "araka");
+            assert!(
+                row.trim_end_matches('\u{2502}')
+                    .trim_end()
+                    .ends_with("+00:00"),
+                "{row}"
+            );
+            assert!(!row.contains("estimate"), "{row}");
+        }
+
+        #[test]
+        fn no_panel_without_reservations() {
+            let text = render(&with_reservations(vec![]));
+            assert!(!text.contains("Reservations"), "{text}");
+        }
+
+        #[test]
+        fn names_are_escaped() {
+            let mut r = active();
+            r.name = "lab\u{1b}[2J".into();
+            r.members = vec!["x\ny".into()];
+            let text = render(&with_reservations(vec![r]));
+            assert!(text.contains(r"lab\x1b[2J"), "{text}");
+            assert!(text.contains(r"araka, x\x0ay"), "{text}");
+        }
+
+        /// Reservations are few, one GPU each at least; past the panel's rows they are counted.
+        #[test]
+        fn a_long_list_is_cut_off_and_counted() {
+            let many: Vec<ReservationResponse> = (0..12)
+                .map(|i| {
+                    let mut r = active();
+                    r.name = format!("rsv-{i:02}");
+                    r
+                })
+                .collect();
+            let text = render(&with_reservations(many));
+            assert!(text.contains("Reservations  (12)  (+6 more)"), "{text}");
+            assert!(text.contains("rsv-05"), "{text}");
+            assert!(!text.contains("rsv-06"), "{text}");
+            for title in ["Running  (0)", "Queued  (0)", "Recently Completed"] {
+                assert!(text.contains(title), "{title} in\n{text}");
+            }
+            assert!(text.contains("Refreshing every 3s"), "{text}");
+        }
+
+        #[test]
+        fn small_terminals_do_not_panic() {
+            let d = with_reservations(vec![active(), pending()]);
+            for (w, h) in [
+                (60, 15),
+                (20, 5),
+                (1, 1),
+                (0, 0),
+                (200, 3),
+                (3, 60),
+                (40, 20),
+            ] {
+                render_sized(&d, w, h);
+            }
+            insta::assert_snapshot!(render_sized(&d, 60, 15));
+        }
+    }
+
     mod layout {
         use super::*;
 
@@ -1023,6 +1277,24 @@ mod tests {
                 render_sized(&busy(), w, h);
             }
             insta::assert_snapshot!(render_sized(&busy(), 60, 15));
+        }
+
+        /// A reservation adds its panel and takes its rows from the job panels below.
+        #[test]
+        fn reservations_take_rows_from_the_job_panels() {
+            let mut d = busy();
+            let without = render(&d);
+            d.reservations = vec![reservations::active(), reservations::pending()];
+            let with = render(&d);
+            let row_of = |text: &str, title: &str| text.lines().position(|l| l.contains(title));
+            assert_eq!(row_of(&without, "Reservations"), None);
+            assert_eq!(row_of(&with, "Reservations"), Some(13));
+            assert_eq!(row_of(&without, "Running  (2)"), Some(13));
+            assert_eq!(row_of(&with, "Running  (2)"), Some(18));
+            for text in [&without, &with] {
+                assert_eq!(text.lines().count(), 40);
+                assert!(text.contains("Refreshing every 3s"), "{text}");
+            }
         }
 
         #[test]
