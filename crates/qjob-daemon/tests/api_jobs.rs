@@ -254,6 +254,51 @@ async fn submit_invalid_override_returns_422(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn submit_name_with_a_control_character_returns_422(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let cases = [
+        (
+            "#QJOB --name 'red\u{1b}[31m'\npython x.py\n",
+            json!([]),
+            r"Job name 'red\x1b[31m' contains a control character.",
+        ),
+        (
+            "python x.py\n",
+            json!(["--name", "nul\u{0}here"]),
+            r"Job name 'nul\x00here' contains a control character.",
+        ),
+        (
+            "python x.py\n",
+            json!(["--name", "two\nlines"]),
+            r"Job name 'two\nlines' contains a control character.",
+        ),
+    ];
+    for (text, overrides, detail) in cases {
+        let body = json!({ "script_path": script(&dir, text), "overrides": overrides });
+        let (status, headers, body) = submit(&mut app, body).await;
+        assert_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            detail,
+        );
+    }
+    assert_no_event(&mut app);
+    let (_, _, body) = alice_get(&mut app, "/jobs").await;
+    assert_eq!(body["total"], 0, "{body}");
+
+    // Only the name that is used counts.
+    let text = "#QJOB --name 'red\u{1b}[31m'\npython x.py\n";
+    let overrides = json!(["--name", "plain"]);
+    let body = json!({ "script_path": script(&dir, text), "overrides": overrides });
+    let (status, _, body) = submit(&mut app, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["name"], "plain");
+}
+
+#[sqlx::test(migrations = false)]
 async fn submit_gpus_exceeding_the_contiguous_block_returns_422(pool: PgPool) {
     set_resources(&pool, 4, &[0, 2, 5], 1024, None).await;
     let mut app = TestApp::new(pool).await;

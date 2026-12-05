@@ -118,6 +118,17 @@ pub(super) async fn submit_job(
         DirectiveError::Invalid(detail) => ApiError::Unprocessable(detail),
     })?;
 
+    // Names are printed in other users' terminals.
+    if let Some(name) = directives
+        .name
+        .as_deref()
+        .filter(|n| n.contains(char::is_control))
+    {
+        return Err(ApiError::Unprocessable(format!(
+            "Job name {} contains a control character.",
+            py_repr(name)
+        )));
+    }
     let resources = get_resources(&state.pool).await?;
     let too_big = |detail: String| Err(ApiError::Unprocessable(detail));
     if directives.cpus < 1 || directives.cpus > resources.total_cpus {
