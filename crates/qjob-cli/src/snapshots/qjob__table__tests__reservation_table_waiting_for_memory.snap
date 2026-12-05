@@ -1,0 +1,9 @@
+---
+source: crates/qjob-cli/src/table.rs
+expression: "reservation_table(&reservations(vec![r]))"
+---
+NAME    OWNER   MEMBERS  STATE    GPUS  CPUS  MEM   UNTIL
+--------------------------------------------------------------------------
+tanaka  tanaka  tanaka   pending  0-1   0-23  250G  2026-12-12 09:00+00:00
+                         waiting for 32G of shared memory
+                         ready by 2026-12-06 00:00+00:00 at the latest

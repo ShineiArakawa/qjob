@@ -1,4 +1,4 @@
-//! Plain-text views of jobs and resources.
+//! Plain-text views of jobs, resources and reservations.
 //!
 //! Every function returns the text without a trailing newline. The text depends neither on the
 //! terminal nor on the host's time zone: timestamps are written in UTC, as the server sends them.
@@ -6,9 +6,12 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
 use qjob_api::job::JobResponse;
+use qjob_api::reservation::{
+    BlockerResponse, ReservationListResponse, ReservationResponse, ReservationStatus,
+};
 use qjob_api::resource::{NumaNodeResponse, ResourceResponse};
 use qjob_core::units::format_walltime;
 
@@ -21,7 +24,7 @@ const NAME_WIDTH: usize = 20;
 ///
 /// Names and paths come from other users. Printed as they are, an escape sequence or a line
 /// break in one could repaint the terminal or forge a row.
-fn shown(text: &str) -> Cow<'_, str> {
+pub fn shown(text: &str) -> Cow<'_, str> {
     if !text.contains(char::is_control) {
         return Cow::Borrowed(text);
     }
@@ -191,6 +194,248 @@ pub fn resources_view(res: &ResourceResponse) -> String {
     lines.join("\n")
 }
 
+/// Lists reservations one per line under a header, or says there are none.
+///
+/// Below a pending reservation come the jobs that hold it up, the memory it waits for and when
+/// it should be ready, indented to the `STATE` column.
+#[must_use]
+pub fn reservation_table(list: &ReservationListResponse) -> String {
+    if list.reservations.is_empty() {
+        return "No reservations.".to_owned();
+    }
+    let header = [
+        "NAME", "OWNER", "MEMBERS", "STATE", "GPUS", "CPUS", "MEM", "UNTIL",
+    ]
+    .map(str::to_owned);
+    let rows: Vec<[String; 8]> = list
+        .reservations
+        .iter()
+        .map(|r| {
+            [
+                shown(&r.name).into_owned(),
+                shown(&r.owner).into_owned(),
+                members(r),
+                status_name(r.status).to_owned(),
+                id_ranges(&r.gpu_ids),
+                id_ranges(&r.cpu_ids),
+                mem_size(r.mem_mb),
+                until(r, format_minute),
+            ]
+        })
+        .collect();
+    let widths: [usize; 8] = std::array::from_fn(|i| {
+        rows.iter()
+            .chain([&header])
+            .map(|r| r[i].chars().count())
+            .max()
+            .unwrap_or(0)
+    });
+    let render = |row: &[String; 8]| {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect();
+        cells.join("  ").trim_end().to_owned()
+    };
+    let head = render(&header);
+    let lines: Vec<String> = rows.iter().map(render).collect();
+    let width = lines
+        .iter()
+        .chain([&head])
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0);
+    let indent = " ".repeat(widths[..3].iter().map(|w| w + 2).sum());
+    let mut body = Vec::new();
+    for (r, line) in list.reservations.iter().zip(lines) {
+        body.push(line);
+        if r.status == ReservationStatus::Pending {
+            let mut notes: Vec<String> = r
+                .blockers
+                .iter()
+                .map(|b| format!("waiting for {}", blocker(b)))
+                .collect();
+            if r.mem_shortfall_mb > 0 {
+                notes.push(format!(
+                    "waiting for {} of shared memory",
+                    mem_size(r.mem_shortfall_mb)
+                ));
+            }
+            notes.push(estimate(r, |at| format_minute(minute_up(at))));
+            body.extend(notes.into_iter().map(|note| format!("{indent}{note}")));
+        }
+    }
+    [head, "-".repeat(width)]
+        .into_iter()
+        .chain(body)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Shows one reservation as `Label : value` lines; a pending one adds what it waits for.
+#[must_use]
+pub fn reservation_detail(r: &ReservationResponse) -> String {
+    let full = |time| format_time(Some(time));
+    let mut rows: Vec<(&str, String)> = vec![
+        ("Name", shown(&r.name).into_owned()),
+        ("Owner", shown(&r.owner).into_owned()),
+        ("Members", members(r)),
+        ("Status", status_name(r.status).to_owned()),
+        (
+            "GPUs",
+            format!(
+                "{} ({} in use, free: {})",
+                id_ranges(&r.gpu_ids),
+                r.used_gpus,
+                id_ranges(&r.free_gpu_ids)
+            ),
+        ),
+        (
+            "CPUs",
+            format!("{} ({} in use)", id_ranges(&r.cpu_ids), r.used_cpus),
+        ),
+        (
+            "Memory",
+            format!("{} MB ({} MB in use)", r.mem_mb, r.used_mem_mb),
+        ),
+        ("Created", full(r.created_at)),
+        ("Activated", format_time(r.activated_at)),
+        ("Until", until(r, full)),
+    ];
+    if r.status == ReservationStatus::Pending {
+        let mut waits: Vec<String> = r
+            .blockers
+            .iter()
+            .map(|b| {
+                let end = b.ends_by.map_or_else(
+                    || "no walltime".to_owned(),
+                    |t| format!("ends by {}", full(t)),
+                );
+                format!("{} ({end})", blocker(b))
+            })
+            .collect();
+        if r.mem_shortfall_mb > 0 {
+            waits.push(format!("{} of shared memory", mem_size(r.mem_shortfall_mb)));
+        }
+        rows.extend(
+            waits
+                .into_iter()
+                .enumerate()
+                .map(|(i, wait)| (if i == 0 { "Waiting for" } else { "" }, wait)),
+        );
+        rows.push(("Estimate", estimate(r, full)));
+    }
+    rows.iter()
+        .map(|(label, value)| format!("{label:<12} : {value}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The owner, then the other members.
+fn members(r: &ReservationResponse) -> String {
+    std::iter::once(&r.owner)
+        .chain(r.members.iter().filter(|m| **m != r.owner))
+        .map(|m| shown(m))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn status_name(status: ReservationStatus) -> &'static str {
+    match status {
+        ReservationStatus::Pending => "pending",
+        ReservationStatus::Active => "active",
+    }
+}
+
+/// `job <id> (<user>): GPU 1, CPU 0-7`.
+fn blocker(b: &BlockerResponse) -> String {
+    let held: Vec<String> = [("GPU", &b.gpus), ("CPU", &b.cpus)]
+        .into_iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(kind, ids)| format!("{kind} {}", id_ranges(ids)))
+        .collect();
+    let mut text = format!("job {} ({})", shown(&b.job_id), shown(&b.user));
+    if !held.is_empty() {
+        let _ = write!(text, ": {}", held.join(", "));
+    }
+    text
+}
+
+/// When a pending reservation should be ready, or why nobody can tell.
+fn estimate(r: &ReservationResponse, time: impl Fn(Timestamp) -> String) -> String {
+    if let Some(at) = r.ready_by {
+        return format!("ready by {} at the latest", time(at));
+    }
+    match r.blockers.iter().find(|b| b.ends_by.is_none()) {
+        Some(b) => format!("no estimate: job {} has no walltime", shown(&b.job_id)),
+        None if r.mem_shortfall_mb > 0 => {
+            "no estimate: a job using shared memory has no walltime".to_owned()
+        }
+        None => "no estimate".to_owned(),
+    }
+}
+
+/// The end: a time, a length counted from activation, or `forever`.
+fn until(r: &ReservationResponse, time: impl Fn(Timestamp) -> String) -> String {
+    match (r.expires_at, r.duration_sec) {
+        (Some(at), _) => time(at),
+        (None, Some(sec)) => format!("{} after ready", duration(sec)),
+        (None, None) => "forever".to_owned(),
+    }
+}
+
+/// Memory in the units of the dashboard: `250G`, `1.5G`, or `512M` below a gigabyte.
+fn mem_size(mb: u32) -> String {
+    if mb.is_multiple_of(1024) {
+        format!("{}G", mb / 1024)
+    } else if mb >= 1024 {
+        format!("{:.1}G", f64::from(mb) / 1024.0)
+    } else {
+        format!("{mb}M")
+    }
+}
+
+/// Seconds as `3d`, `1d12h` or `1h30m`, the form `--for` takes, with `s` for spare seconds.
+fn duration(sec: u32) -> String {
+    let parts = [
+        (sec / 86_400, 'd'),
+        (sec % 86_400 / 3_600, 'h'),
+        (sec % 3_600 / 60, 'm'),
+        (sec % 60, 's'),
+    ];
+    let mut text = String::new();
+    for (amount, unit) in parts.into_iter().filter(|(amount, _)| *amount > 0) {
+        let _ = write!(text, "{amount}{unit}");
+    }
+    if text.is_empty() {
+        "0s".to_owned()
+    } else {
+        text
+    }
+}
+
+/// `time` rounded up to the minute, so that an upper bound stays one when the seconds are cut.
+fn minute_up(time: Timestamp) -> Timestamp {
+    let up = TimestampRound::new()
+        .smallest(Unit::Minute)
+        .mode(RoundMode::Ceil);
+    time.round(up).unwrap_or(time)
+}
+
+/// `2026-12-12 09:00+00:00`: [`format_time`] with the seconds cut off.
+fn format_minute(time: Timestamp) -> String {
+    let dt = TimeZone::UTC.to_datetime(time);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}+00:00",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute()
+    )
+}
+
 /// `value`, or a dash when it is missing or empty.
 fn or_dash(value: Option<&str>) -> &str {
     value.filter(|v| !v.is_empty()).unwrap_or(DASH)
@@ -313,7 +558,7 @@ fn format_time(time: Option<Timestamp>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use qjob_api::reservation::ReservationMode;
+    use qjob_api::reservation::{BlockerResponse, ReservationMode};
     use qjob_core::job::{FailReason, JobStatus};
 
     use super::*;
@@ -700,5 +945,184 @@ mod tests {
         let res: ResourceResponse = serde_json::from_value(payload).unwrap();
         assert_eq!(res.free_gpu_ids, Vec::<u32>::new());
         assert_eq!(res.max_contiguous_free_gpus, 0);
+    }
+
+    // Reservations
+
+    fn reservations(list: Vec<ReservationResponse>) -> ReservationListResponse {
+        ReservationListResponse {
+            reservations: list,
+            mode: ReservationMode::SelfService,
+            max_gpus: None,
+            max_sec: None,
+        }
+    }
+
+    fn blocker(job_id: &str, user: &str, gpus: Vec<u32>, cpus: Vec<u32>) -> BlockerResponse {
+        BlockerResponse {
+            job_id: job_id.to_owned(),
+            user: user.to_owned(),
+            gpus,
+            cpus,
+            ends_by: None,
+        }
+    }
+
+    /// araka's reservation of GPUs 2-3 until 12-12 18:00 in Tokyo, with one job running in it.
+    fn active() -> ReservationResponse {
+        ReservationResponse {
+            name: "araka".into(),
+            owner: "araka".into(),
+            members: vec!["sato".into()],
+            gpu_ids: vec![2, 3],
+            cpu_ids: (24..48).collect(),
+            mem_mb: 256_000,
+            status: ReservationStatus::Active,
+            created_at: ts("2026-12-05T01:00:00Z"),
+            activated_at: Some(ts("2026-12-05T01:00:00.5Z")),
+            expires_at: Some(ts("2026-12-12T09:00:00Z")),
+            duration_sec: None,
+            used_gpus: 1,
+            used_cpus: 8,
+            used_mem_mb: 16384,
+            free_gpu_ids: vec![3],
+            blockers: vec![],
+            mem_shortfall_mb: 0,
+            ready_by: None,
+        }
+    }
+
+    /// tanaka's reservation of GPUs 0-1 for three days, held up by two jobs of other users.
+    fn pending() -> ReservationResponse {
+        let mut suzuki = blocker("3f2a91c0d4e7", "suzuki", vec![1], (0..8).collect());
+        suzuki.ends_by = Some(ts("2026-12-06T05:00:00Z"));
+        let mut kato = blocker("9b8c7d6e5f4a", "kato", vec![], vec![8, 9]);
+        kato.ends_by = Some(ts("2026-12-06T02:30:00Z"));
+        ReservationResponse {
+            name: "tanaka".into(),
+            owner: "tanaka".into(),
+            members: vec![],
+            gpu_ids: vec![0, 1],
+            cpu_ids: (0..24).collect(),
+            mem_mb: 256_000,
+            status: ReservationStatus::Pending,
+            activated_at: None,
+            expires_at: None,
+            duration_sec: Some(259_200),
+            used_gpus: 0,
+            used_cpus: 0,
+            used_mem_mb: 0,
+            free_gpu_ids: vec![0, 1],
+            blockers: vec![suzuki, kato],
+            ready_by: Some(ts("2026-12-06T05:00:00Z")),
+            ..active()
+        }
+    }
+
+    #[test]
+    fn reservation_table_of_an_active_and_a_pending_one() {
+        insta::assert_snapshot!(reservation_table(&reservations(vec![active(), pending()])));
+    }
+
+    /// A job without walltime holds a reserved GPU, so nothing tells when it ends.
+    #[test]
+    fn reservation_table_without_an_estimate() {
+        let mut r = pending();
+        r.name = "forever".into();
+        r.duration_sec = None;
+        r.blockers = vec![blocker("5e6f7a8b9c0d", "suzuki", vec![0], vec![])];
+        r.ready_by = None;
+        insta::assert_snapshot!(reservation_table(&reservations(vec![r])));
+    }
+
+    #[test]
+    fn reservation_table_waiting_for_memory() {
+        let mut r = pending();
+        r.duration_sec = None;
+        r.expires_at = Some(ts("2026-12-12T09:00:00Z"));
+        r.blockers = vec![];
+        r.mem_shortfall_mb = 32768;
+        r.ready_by = Some(ts("2026-12-05T23:59:59Z"));
+        insta::assert_snapshot!(reservation_table(&reservations(vec![r])));
+    }
+
+    #[test]
+    fn reservation_table_of_nothing() {
+        insta::assert_snapshot!(reservation_table(&reservations(vec![])));
+    }
+
+    /// A reservation whose every text field carries an escape sequence and a line break.
+    fn hostile_reservation() -> ReservationResponse {
+        let odd = |text: &str| format!("{text}\u{1b}[31m\nforged");
+        let mut r = pending();
+        r.name = odd("name");
+        r.owner = odd("owner");
+        r.members = vec![odd("member")];
+        r.blockers = vec![blocker(&odd("job"), &odd("user"), vec![1], vec![])];
+        r.ready_by = None;
+        r
+    }
+
+    #[test]
+    fn reservation_table_escapes_control_characters() {
+        let text = reservation_table(&reservations(vec![hostile_reservation()]));
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        insta::assert_snapshot!(text);
+    }
+
+    #[test]
+    fn reservation_detail_of_an_active_one() {
+        insta::assert_snapshot!(reservation_detail(&active()));
+    }
+
+    #[test]
+    fn reservation_detail_of_a_pending_one() {
+        let mut r = pending();
+        r.blockers[1].ends_by = None;
+        r.mem_shortfall_mb = 1536;
+        insta::assert_snapshot!(reservation_detail(&r));
+    }
+
+    #[test]
+    fn reservation_detail_escapes_control_characters() {
+        let text = reservation_detail(&hostile_reservation());
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        for line in [
+            r"Name         : name\x1b[31m\x0aforged",
+            r"Owner        : owner\x1b[31m\x0aforged",
+            r"Members      : owner\x1b[31m\x0aforged, member\x1b[31m\x0aforged",
+            r"Waiting for  : job job\x1b[31m\x0aforged (user\x1b[31m\x0aforged): GPU 1 (no walltime)",
+            r"Estimate     : no estimate: job job\x1b[31m\x0aforged has no walltime",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line} in\n{text}");
+        }
+    }
+
+    #[test]
+    fn an_owner_listed_among_the_members_is_shown_once() {
+        let mut r = active();
+        r.members = vec!["araka".into(), "sato".into()];
+        assert!(
+            reservation_detail(&r).contains("Members      : araka, sato\n"),
+            "{}",
+            reservation_detail(&r)
+        );
+    }
+
+    #[test]
+    fn memory_sizes() {
+        assert_eq!(mem_size(256_000), "250G");
+        assert_eq!(mem_size(1536), "1.5G");
+        assert_eq!(mem_size(128_750), "125.7G");
+        assert_eq!(mem_size(512), "512M");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration(259_200), "3d");
+        assert_eq!(duration(129_600), "1d12h");
+        assert_eq!(duration(5_400), "1h30m");
+        assert_eq!(duration(90_061), "1d1h1m1s");
+        assert_eq!(duration(45), "45s");
     }
 }

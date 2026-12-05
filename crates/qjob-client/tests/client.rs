@@ -17,7 +17,10 @@ use qjob_api::job::{
     DEFAULT_LOG_MAX_BYTES, JobListQuery, JobListResponse, JobLogQuery, JobLogResponse, JobResponse,
     JobSubmitRequest,
 };
-use qjob_api::reservation::ReservationMode;
+use qjob_api::reservation::{
+    ReservationCreateRequest, ReservationListResponse, ReservationMode, ReservationResponse,
+    ReservationStatus, ReservationUpdateRequest,
+};
 use qjob_api::resource::{ResourceResponse, ResourceUpdateRequest};
 use qjob_client::{Client, ClientConfig, ClientError, DEFAULT_API_URL, PAGE_SIZE, TIMEOUT};
 use qjob_core::job::JobStatus;
@@ -679,6 +682,219 @@ async fn whoami_decodes_the_caller_and_takes_a_404_for_an_old_daemon() {
     let broken =
         Server::start(|_| problem(StatusCode::UNAUTHORIZED, "Invalid or missing token.")).await;
     assert!(broken.client().whoami().await.is_err());
+}
+
+// Reservations
+
+fn reservation(name: &str) -> ReservationResponse {
+    ReservationResponse {
+        name: name.to_owned(),
+        owner: "alice".into(),
+        members: vec!["bob".into()],
+        gpu_ids: vec![2, 3],
+        cpu_ids: (16..32).collect(),
+        mem_mb: 32768,
+        status: ReservationStatus::Active,
+        created_at: "2026-12-05T00:00:00Z".parse().unwrap(),
+        activated_at: Some("2026-12-05T00:00:00Z".parse().unwrap()),
+        expires_at: Some("2026-12-12T09:00:00Z".parse().unwrap()),
+        duration_sec: None,
+        used_gpus: 0,
+        used_cpus: 0,
+        used_mem_mb: 0,
+        free_gpu_ids: vec![2, 3],
+        blockers: vec![],
+        mem_shortfall_mb: 0,
+        ready_by: None,
+    }
+}
+
+#[tokio::test]
+async fn reservations_get_the_list() {
+    let list = ReservationListResponse {
+        reservations: vec![reservation("lab")],
+        mode: ReservationMode::SelfService,
+        max_gpus: Some(2),
+        max_sec: None,
+    };
+    let body = list.clone();
+    let server = Server::start(move |_| json_response(StatusCode::OK, &body)).await;
+
+    assert_eq!(server.client().reservations().await.unwrap(), list);
+    let seen = &server.seen()[0];
+    assert_eq!(
+        (seen.method.as_str(), seen.path.as_str(), seen.body.len()),
+        ("GET", "/reservations", 0)
+    );
+}
+
+#[tokio::test]
+async fn reservation_gets_one_and_takes_a_404_for_none() {
+    let server = Server::start(|seen| {
+        if seen.path == "/reservations/lab" {
+            json_response(StatusCode::OK, &reservation("lab"))
+        } else {
+            problem(StatusCode::NOT_FOUND, "Reservation not found.")
+        }
+    })
+    .await;
+    let client = server.client();
+
+    assert_eq!(
+        client.reservation("lab").await.unwrap(),
+        Some(reservation("lab"))
+    );
+    assert_eq!(client.reservation("a/b c").await.unwrap(), None);
+    let seen = server.seen();
+    assert_eq!(
+        (seen[0].method.as_str(), seen[0].path.as_str()),
+        ("GET", "/reservations/lab")
+    );
+    assert_eq!(seen[1].path, "/reservations/a%2Fb%20c");
+}
+
+#[tokio::test]
+async fn create_reservation_posts_the_request() {
+    let server = Server::start(|_| json_response(StatusCode::CREATED, &reservation("lab"))).await;
+    let request = ReservationCreateRequest {
+        name: Some("lab".into()),
+        members: vec!["bob".into()],
+        gpus: Some(2),
+        until: Some("2026-12-12T09:00:00Z".parse().unwrap()),
+        ..ReservationCreateRequest::default()
+    };
+
+    let created = server.client().create_reservation(&request).await.unwrap();
+
+    assert_eq!(created, reservation("lab"));
+    let seen = &server.seen()[0];
+    assert_eq!(
+        (seen.method.as_str(), seen.path.as_str()),
+        ("POST", "/reservations")
+    );
+    assert_eq!(
+        seen.json(),
+        json!({
+            "name": "lab", "members": ["bob"], "gpus": 2,
+            "until": "2026-12-12T09:00:00Z", "forever": false,
+        })
+    );
+}
+
+#[tokio::test]
+async fn update_reservation_patches_the_named_one() {
+    let server = Server::start(|_| json_response(StatusCode::OK, &reservation("lab"))).await;
+    let request = ReservationUpdateRequest {
+        remove_members: vec!["bob".into()],
+        ..ReservationUpdateRequest::default()
+    };
+
+    let updated = server
+        .client()
+        .update_reservation("lab", &request)
+        .await
+        .unwrap();
+
+    assert_eq!(updated, reservation("lab"));
+    let seen = &server.seen()[0];
+    assert_eq!(
+        (seen.method.as_str(), seen.path.as_str()),
+        ("PATCH", "/reservations/lab")
+    );
+    assert_eq!(
+        seen.json(),
+        json!({"forever": false, "add_members": [], "remove_members": ["bob"]})
+    );
+}
+
+/// The update has nothing to return for a missing reservation, so the 404 stays an error.
+#[tokio::test]
+async fn update_of_a_missing_reservation_is_an_error() {
+    let server = Server::start(|_| problem(StatusCode::NOT_FOUND, "No reservation 'x'.")).await;
+    let request = ReservationUpdateRequest {
+        cpus: Some(4),
+        ..ReservationUpdateRequest::default()
+    };
+
+    let error = server
+        .client()
+        .update_reservation("x", &request)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, ClientError::Api { status: 404, detail } if detail == "No reservation 'x'."),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn release_reservation_deletes_and_takes_a_404_for_false() {
+    let server = Server::start(|seen| {
+        if seen.path == "/reservations/lab" {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            problem(StatusCode::NOT_FOUND, "Reservation not found.")
+        }
+    })
+    .await;
+    let client = server.client();
+
+    assert!(client.release_reservation("lab").await.unwrap());
+    assert!(!client.release_reservation("gone").await.unwrap());
+    let seen = server.seen();
+    assert_eq!(
+        (seen[0].method.as_str(), seen[0].path.as_str()),
+        ("DELETE", "/reservations/lab")
+    );
+    assert_eq!(
+        (seen[1].method.as_str(), seen[1].path.as_str()),
+        ("DELETE", "/reservations/gone")
+    );
+}
+
+#[tokio::test]
+async fn other_error_statuses_of_reservations_are_errors() {
+    let server = Server::start(|_| problem(StatusCode::FORBIDDEN, "Admins only.")).await;
+    let client = server.client();
+
+    for error in [
+        client.reservations().await.unwrap_err(),
+        client.reservation("lab").await.unwrap_err(),
+        client
+            .create_reservation(&ReservationCreateRequest::default())
+            .await
+            .unwrap_err(),
+        client.release_reservation("lab").await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, ClientError::Api { status: 403, detail } if detail == "Admins only."),
+            "{error:?}"
+        );
+    }
+}
+
+/// An empty name would reach the list, a dot segment would be resolved away.
+#[tokio::test]
+async fn empty_and_dot_reservation_names_never_reach_the_server() {
+    let server = Server::start(|_| json_response(StatusCode::OK, &reservation("x"))).await;
+    let client = server.client();
+
+    assert_eq!(client.reservation("..").await.unwrap(), None);
+    assert_eq!(client.reservation("").await.unwrap(), None);
+    assert!(!client.release_reservation(".").await.unwrap());
+    assert!(!client.release_reservation("").await.unwrap());
+    let request = ReservationUpdateRequest {
+        cpus: Some(4),
+        ..ReservationUpdateRequest::default()
+    };
+    let error = client.update_reservation("..", &request).await.unwrap_err();
+    assert!(
+        matches!(error, ClientError::Api { status: 404, .. }),
+        "{error:?}"
+    );
+
+    assert!(server.seen().is_empty());
 }
 
 // Paging

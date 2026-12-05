@@ -1,0 +1,9 @@
+---
+source: crates/qjob-cli/src/table.rs
+expression: "reservation_table(&reservations(vec![r]))"
+---
+NAME     OWNER   MEMBERS  STATE    GPUS  CPUS  MEM   UNTIL
+------------------------------------------------------------
+forever  tanaka  tanaka   pending  0-1   0-23  250G  forever
+                          waiting for job 5e6f7a8b9c0d (suzuki): GPU 0
+                          no estimate: job 5e6f7a8b9c0d has no walltime

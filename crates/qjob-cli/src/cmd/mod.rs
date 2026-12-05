@@ -6,6 +6,7 @@ pub mod completions;
 pub mod dash;
 pub mod internal;
 pub mod log;
+pub mod reservation;
 pub mod resources;
 pub mod status;
 pub mod submit;
@@ -48,6 +49,7 @@ pub fn run(command: Command, env: &Env) -> ExitCode {
         Command::Cancel(args) => cancel::run(&args, env),
         Command::Log(args) => log::run(&args, env),
         Command::Resources => resources::run(env),
+        Command::Reservation(command) => reservation::run(&command, env),
         Command::Dash(args) => dash::run(&args, env),
         // `main` handles this before the env file is read; the arm only keeps the match total.
         Command::Completions { shell } => completions::run(shell),

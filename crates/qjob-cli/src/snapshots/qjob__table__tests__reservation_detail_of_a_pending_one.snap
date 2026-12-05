@@ -1,0 +1,18 @@
+---
+source: crates/qjob-cli/src/table.rs
+expression: reservation_detail(&r)
+---
+Name         : tanaka
+Owner        : tanaka
+Members      : tanaka
+Status       : pending
+GPUs         : 0-1 (0 in use, free: 0-1)
+CPUs         : 0-23 (0 in use)
+Memory       : 256000 MB (0 MB in use)
+Created      : 2026-12-05 01:00:00+00:00
+Activated    : —
+Until        : 3d after ready
+Waiting for  : job 3f2a91c0d4e7 (suzuki): GPU 1, CPU 0-7 (ends by 2026-12-06 05:00:00+00:00)
+             : job 9b8c7d6e5f4a (kato): CPU 8-9 (no walltime)
+             : 1.5G of shared memory
+Estimate     : ready by 2026-12-06 05:00:00+00:00 at the latest

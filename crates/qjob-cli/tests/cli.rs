@@ -146,6 +146,16 @@ fn job(id: &str, status: &str) -> Value {
     })
 }
 
+fn reservation(name: &str, owner: &str, members: &[&str]) -> Value {
+    json!({
+        "name": name, "owner": owner, "members": members, "gpu_ids": [2, 3],
+        "cpu_ids": [16, 17, 18, 19], "mem_mb": 65536, "status": "active",
+        "created_at": "2026-12-05T00:00:00Z", "activated_at": "2026-12-05T00:00:00Z",
+        "expires_at": "2026-12-12T09:00:00Z", "duration_sec": null,
+        "used_gpus": 0, "used_cpus": 0, "used_mem_mb": 0, "free_gpu_ids": [2, 3],
+    })
+}
+
 async fn answer(
     State(seen): State<Seen>,
     headers: axum::http::HeaderMap,
@@ -214,7 +224,7 @@ async fn answer(
                 json!({"job_id": "x", "stream": stream, "content": format!("{stream} text\nno newline")}),
             )
         }
-        ("GET", ["resources"]) => (
+        ("GET" | "PUT", ["resources"]) => (
             200,
             json!({
                 "total_cpus": 32, "total_gpus": 4, "total_mem_mb": 131_072, "max_walltime_sec": null,
@@ -223,6 +233,24 @@ async fn answer(
                 "enforce_mem": true, "mem_enforced": true,
             }),
         ),
+        // alice is a member of bob's `lab`; carol is in no reservation.
+        ("GET", ["reservations"]) => (
+            200,
+            json!({
+                "reservations": [reservation("lab", "bob", &["alice"]), reservation("solo", "dave", &[])],
+                "mode": "self", "max_gpus": null, "max_sec": null,
+            }),
+        ),
+        (_, ["reservations", "missing"]) => {
+            (404, json!({"detail": "Reservation 'missing' not found."}))
+        }
+        ("POST", ["reservations"]) if body.contains(r#""name":"taken""#) => (
+            409,
+            json!({"detail": "GPU 2 is held by reservation 'lab' (bob) until 2026-12-12 09:00."}),
+        ),
+        ("POST", ["reservations"]) => (201, reservation("lab", "alice", &[])),
+        ("GET" | "PATCH", ["reservations", name]) => (200, reservation(name, "bob", &["alice"])),
+        ("DELETE", ["reservations", _]) => (204, Value::Null),
         _ => (500, json!({"detail": "unexpected request"})),
     };
     (StatusCode::from_u16(status).unwrap(), axum::Json(value))
@@ -1049,4 +1077,539 @@ fn log_passes_the_ansi_sequences_of_the_job_through() {
     let api = Api::start();
     let output = sandbox.run(&api.url, &["log", "ansi"]);
     assert_eq!(stdout(&output), ANSI_LOG);
+}
+
+// ----------------------------------------------------------------------------
+// Reservations
+
+/// The first word of each line of the `Commands:` section of a help text.
+fn listed_commands(help: &str) -> Vec<String> {
+    help.lines()
+        .skip_while(|l| !l.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|l| l.starts_with("  "))
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The JSON body of a recorded `METHOD /path body` request.
+fn body_of(request: &str) -> Value {
+    serde_json::from_str(request.splitn(3, ' ').nth(2).unwrap()).unwrap()
+}
+
+#[test]
+fn help_lists_the_reservation_commands() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&closed_url(), &["--help"]);
+    assert!(output.status.success());
+    let top = listed_commands(&stdout(&output));
+    assert!(top.contains(&"reservation".to_owned()), "{top:?}");
+
+    let output = sandbox.run(&closed_url(), &["reservation", "--help"]);
+    assert!(output.status.success());
+    assert_eq!(
+        listed_commands(&stdout(&output)),
+        [
+            "create", "list", "show", "update", "leave", "release", "help"
+        ]
+    );
+}
+
+/// The shape of the commands is the parser's: a usage error and no request.
+#[test]
+fn reservation_arguments_are_checked_by_the_parser() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let cases: [(&[&str], &str); 7] = [
+        (
+            &[
+                "reservation",
+                "create",
+                "--gpu-ids",
+                "0",
+                "--gpus",
+                "1",
+                "--forever",
+            ],
+            "cannot be used with",
+        ),
+        (
+            &["reservation", "create", "--for", "3d"],
+            "required arguments were not provided",
+        ),
+        (
+            &["reservation", "create", "--gpus", "1"],
+            "required arguments were not provided",
+        ),
+        (
+            &[
+                "reservation",
+                "create",
+                "--gpus",
+                "1",
+                "--for",
+                "3d",
+                "--forever",
+            ],
+            "cannot be used with",
+        ),
+        (
+            &["reservation", "update", "lab", "--gpus", "2"],
+            "unexpected argument '--gpus'",
+        ),
+        (
+            &[
+                "reservation",
+                "update",
+                "lab",
+                "--until",
+                "2026-12-12",
+                "--for",
+                "3d",
+            ],
+            "cannot be used with",
+        ),
+        (
+            &["reservation", "leave", "lab"],
+            "unexpected argument 'lab'",
+        ),
+    ];
+    for (args, message) in cases {
+        let output = sandbox.run(&api.url, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            stderr(&output).contains(message),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    assert_eq!(api.requests(), Vec::<String>::new());
+}
+
+#[test]
+fn reservation_values_are_checked_before_any_request() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let cases: [(&[&str], &str); 6] = [
+        (
+            &["reservation", "create", "--gpus", "2", "--for", "1.5h"],
+            "Invalid duration '1.5h': use whole numbers of days, hours and minutes such as 3d, \
+             12h, 90m or 1d12h.",
+        ),
+        (
+            &["reservation", "create", "--gpus", "2", "--until", "soon"],
+            "Invalid time 'soon': use a date or a date-time such as 2026-12-12, \
+             2026-12-12T18:00 or 2026-12-12T18:00Z.",
+        ),
+        (
+            &["reservation", "create", "--gpu-ids", "1,1", "--forever"],
+            "GPU IDs must not contain duplicates.",
+        ),
+        (
+            &["reservation", "create", "--gpus", "0", "--forever"],
+            "gpus must be greater than 0.",
+        ),
+        (
+            &["reservation", "update", "lab"],
+            "specify at least one of --gpu-ids, --cpus, --mem, --until, --for, --forever, \
+             --add-member, --remove-member.",
+        ),
+        (
+            &["reservation", "update", "lab", "--mem", "lots"],
+            "Invalid --mem value: 'lots'  (e.g. 8G, 512M, 2048)",
+        ),
+    ];
+    for (args, message) in cases {
+        let output = sandbox.run(&api.url, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(stderr(&output), format!("error: {message}\n"), "{args:?}");
+    }
+    assert_eq!(api.requests(), Vec::<String>::new());
+}
+
+#[test]
+fn reservation_list_prints_the_table() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["reservation", "list"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lines: Vec<String> = stdout(&output).lines().map(str::to_owned).collect();
+    assert!(lines[0].starts_with("NAME  OWNER  MEMBERS"), "{lines:#?}");
+    assert!(
+        lines[2].starts_with("lab   bob    bob, alice  active  2-3   16-19  64G"),
+        "{lines:#?}"
+    );
+    assert_eq!(api.requests(), ["GET /reservations "]);
+}
+
+/// Without a name, the reservation is the one the daemon's idea of the caller belongs to.
+#[test]
+fn reservation_show_without_a_name_shows_ones_own() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["reservation", "show"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.starts_with("Name         : lab\n"), "{out}");
+    assert!(out.contains("Members      : bob, alice\n"), "{out}");
+    assert_eq!(api.requests(), ["GET /auth/whoami ", "GET /reservations "]);
+}
+
+#[test]
+fn reservation_show_of_a_named_one_and_of_a_missing_one() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["reservation", "show", "solo"]);
+    assert!(
+        stdout(&output).starts_with("Name         : solo\n"),
+        "{}",
+        stdout(&output)
+    );
+    let output = sandbox.run(&api.url, &["reservation", "show", "missing"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stderr(&output), "error: Reservation 'missing' not found.\n");
+    assert_eq!(
+        api.requests(),
+        ["GET /reservations/solo ", "GET /reservations/missing "]
+    );
+}
+
+#[test]
+fn a_user_in_no_reservation_is_told_so() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("token"), "carol-token\n").unwrap();
+    let api = Api::start();
+    for args in [
+        &["reservation", "show"][..],
+        &["reservation", "update", "--cpus", "4"],
+        &["reservation", "leave", "--yes"],
+        &["reservation", "release", "--yes"],
+    ] {
+        let output = sandbox.run(&api.url, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            stderr(&output),
+            "error: You are not a member of any reservation.\n",
+            "{args:?}"
+        );
+    }
+    assert!(
+        api.requests()
+            .iter()
+            .all(|r| r.starts_with("GET /auth/whoami ") || r.starts_with("GET /reservations ")),
+        "{:?}",
+        api.requests()
+    );
+}
+
+#[test]
+fn a_daemon_that_cannot_tell_who_asks_is_refused_without_a_name() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("token"), "old-daemon-token\n").unwrap();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["reservation", "leave", "--yes"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "error: The daemon cannot tell who you are: it is older than this qjob. Restart it.\n"
+    );
+    assert_eq!(api.requests(), ["GET /auth/whoami "]);
+}
+
+#[test]
+fn reservation_create_sends_the_request_and_shows_the_result() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(
+        &api.url,
+        &[
+            "reservation",
+            "create",
+            "--gpu-ids",
+            "2,3",
+            "--mem",
+            "64G",
+            "--for",
+            "1d12h",
+            "--name",
+            "lab",
+            "--member",
+            "bob",
+            "--member",
+            "carol",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).starts_with("Created reservation lab\nName         : lab\n"),
+        "{}",
+        stdout(&output)
+    );
+    let requests = api.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].starts_with("POST /reservations "),
+        "{requests:?}"
+    );
+    assert_eq!(
+        body_of(&requests[0]),
+        json!({
+            "name": "lab", "members": ["bob", "carol"], "gpu_ids": [2, 3], "mem_mb": 65536,
+            "for_sec": 129_600, "forever": false,
+        })
+    );
+}
+
+/// `--until` without an offset is local time and goes out in UTC.
+#[test]
+fn reservation_until_is_read_in_the_local_time_zone() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox
+        .command(
+            &sandbox.path("no-such-env-file"),
+            &api.url,
+            true,
+            &[
+                "reservation",
+                "create",
+                "--gpus",
+                "2",
+                "--until",
+                "2026-12-12T18:00",
+            ],
+        )
+        .env("TZ", "Asia/Tokyo")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        body_of(&api.requests()[0]),
+        json!({"gpus": 2, "until": "2026-12-12T09:00:00Z", "members": [], "forever": false})
+    );
+}
+
+#[test]
+fn reservation_create_shows_the_bare_detail_of_a_conflict() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(
+        &api.url,
+        &[
+            "reservation",
+            "create",
+            "--gpus",
+            "2",
+            "--forever",
+            "--name",
+            "taken",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "error: GPU 2 is held by reservation 'lab' (bob) until 2026-12-12 09:00.\n"
+    );
+}
+
+#[test]
+fn reservation_update_patches_the_named_one() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(
+        &api.url,
+        &[
+            "reservation",
+            "update",
+            "lab",
+            "--add-member",
+            "dave",
+            "--remove-member",
+            "bob",
+            "--forever",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).starts_with("Updated reservation lab\nName         : lab\n"),
+        "{}",
+        stdout(&output)
+    );
+    let requests = api.requests();
+    assert!(
+        requests[0].starts_with("PATCH /reservations/lab "),
+        "{requests:?}"
+    );
+    assert_eq!(
+        body_of(&requests[0]),
+        json!({"forever": true, "add_members": ["dave"], "remove_members": ["bob"]})
+    );
+}
+
+#[test]
+fn reservation_update_without_a_name_changes_ones_own() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["reservation", "update", "--cpus", "4"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        api.requests(),
+        [
+            "GET /auth/whoami ",
+            "GET /reservations ",
+            r#"PATCH /reservations/lab {"cpus":4,"forever":false,"add_members":[],"remove_members":[]}"#,
+        ]
+    );
+}
+
+/// Leaving removes the caller, as the daemon names them, and nobody else.
+#[test]
+fn reservation_leave_removes_only_oneself() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["reservation", "leave", "--yes"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "Left reservation lab\n");
+    assert_eq!(
+        api.requests(),
+        [
+            "GET /auth/whoami ",
+            "GET /reservations ",
+            r#"PATCH /reservations/lab {"forever":false,"add_members":[],"remove_members":["alice"]}"#,
+        ]
+    );
+}
+
+#[test]
+fn reservation_release_deletes_and_reports_a_missing_one() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["reservation", "release", "solo", "--yes"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "Released reservation solo\n");
+    let output = sandbox.run(&api.url, &["reservation", "release", "missing", "-y"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stderr(&output), "error: Reservation 'missing' not found.\n");
+    assert_eq!(
+        api.requests(),
+        [
+            "DELETE /reservations/solo ",
+            "DELETE /reservations/missing "
+        ]
+    );
+}
+
+/// `qjob reservation <args>` with `answer` on stdin.
+fn answering(sandbox: &Sandbox, api: &Api, args: &[&str], answer: &str) -> Output {
+    use std::io::Write as _;
+    let mut child = sandbox
+        .command(&sandbox.path("no-such-env-file"), &api.url, true, args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(answer.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn leave_and_release_ask_first() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    for (args, question) in [
+        (
+            &["reservation", "leave"][..],
+            "Leave reservation 'lab'? [y/N] ",
+        ),
+        (
+            &["reservation", "release", "solo"],
+            "Release reservation 'solo'? [y/N] ",
+        ),
+    ] {
+        let output = answering(&sandbox, &api, args, "n\n");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(stdout(&output), question, "{args:?}");
+        assert_eq!(
+            stderr(&output),
+            "error: Aborted. Nothing was changed.\n",
+            "{args:?}"
+        );
+    }
+    assert!(
+        api.requests()
+            .iter()
+            .all(|r| !r.starts_with("PATCH") && !r.starts_with("DELETE")),
+        "{:?}",
+        api.requests()
+    );
+
+    let output = answering(&sandbox, &api, &["reservation", "release", "solo"], "y\n");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "Release reservation 'solo'? [y/N] Released reservation solo\n"
+    );
+    assert_eq!(api.requests().last().unwrap(), "DELETE /reservations/solo ");
+}
+
+#[test]
+fn set_resources_sends_the_reservation_settings() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(
+        &api.url,
+        &[
+            "admin",
+            "set-resources",
+            "--reservation-mode",
+            "self",
+            "--reservation-max-gpus",
+            "none",
+            "--reservation-max-time",
+            "3d",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).starts_with("Resources updated.\n"),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(
+        api.requests(),
+        [
+            r#"PUT /resources {"reservation_mode":"self","reservation_max_gpus":0,"reservation_max_sec":259200}"#
+        ]
+    );
+
+    let output = sandbox.run(
+        &api.url,
+        &[
+            "admin",
+            "set-resources",
+            "--reservation-max-gpus",
+            "2",
+            "--reservation-max-time",
+            "none",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        api.requests()[1],
+        r#"PUT /resources {"reservation_max_gpus":2,"reservation_max_sec":0}"#
+    );
+
+    let output = sandbox.run(
+        &api.url,
+        &["admin", "set-resources", "--reservation-mode", "anyone"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(api.requests().len(), 2);
 }

@@ -17,6 +17,10 @@ use qjob_api::job::{
     DEFAULT_LOG_MAX_BYTES, JobListQuery, JobListResponse, JobLogQuery, JobLogResponse, JobResponse,
     JobSubmitRequest,
 };
+use qjob_api::reservation::{
+    ReservationCreateRequest, ReservationListResponse, ReservationResponse,
+    ReservationUpdateRequest,
+};
 use qjob_api::resource::{ResourceResponse, ResourceUpdateRequest};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde::de::DeserializeOwned;
@@ -366,6 +370,100 @@ impl Client {
             Err(ClientError::Api { status: 404, .. }) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Returns every reservation with the settings that govern them.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ClientError`].
+    pub async fn reservations(&self) -> Result<ReservationListResponse, ClientError> {
+        let request = self.request(Method::GET, "/reservations", &[], true)?;
+        decode(self.send(request).await?).await
+    }
+
+    /// Returns a reservation, or `None` when it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ClientError`] other than a 404.
+    pub async fn reservation(
+        &self,
+        name: &str,
+    ) -> Result<Option<ReservationResponse>, ClientError> {
+        let Some(request) = self.reservation_request(Method::GET, name)? else {
+            return Ok(None);
+        };
+        match self.send(request).await {
+            Ok(response) => decode(response).await.map(Some),
+            Err(ClientError::Api { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Creates a reservation.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ClientError`].
+    pub async fn create_reservation(
+        &self,
+        req: &ReservationCreateRequest,
+    ) -> Result<ReservationResponse, ClientError> {
+        let request = self
+            .request(Method::POST, "/reservations", &[], true)?
+            .json(req);
+        decode(self.send(request).await?).await
+    }
+
+    /// Changes the fields of a reservation that `req` sets.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ClientError`], a 404 included.
+    pub async fn update_reservation(
+        &self,
+        name: &str,
+        req: &ReservationUpdateRequest,
+    ) -> Result<ReservationResponse, ClientError> {
+        let request = self
+            .reservation_request(Method::PATCH, name)?
+            .ok_or_else(|| ClientError::Api {
+                status: 404,
+                detail: error_detail(StatusCode::NOT_FOUND, &[]),
+            })?
+            .json(req);
+        decode(self.send(request).await?).await
+    }
+
+    /// Releases a reservation; `false` when it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ClientError`] other than a 404.
+    pub async fn release_reservation(&self, name: &str) -> Result<bool, ClientError> {
+        let Some(request) = self.reservation_request(Method::DELETE, name)? else {
+            return Ok(false);
+        };
+        match self.send(request).await {
+            Ok(_) => Ok(true),
+            Err(ClientError::Api { status: 404, .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A request on `/reservations/{name}`; `None` for a name no reservation can have.
+    fn reservation_request(
+        &self,
+        method: Method,
+        name: &str,
+    ) -> Result<Option<RequestBuilder>, ClientError> {
+        // An empty name would name the list; URL parsing would resolve a dot segment away.
+        if matches!(name, "" | "." | "..") {
+            return Ok(None);
+        }
+        let path = format!("/reservations/{}", encode_segment(name));
+        self.request(method, &path, &[], true).map(Some)
     }
 
     /// `GET` or `DELETE` of one job; a 404 is `None`.
