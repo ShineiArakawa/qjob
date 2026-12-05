@@ -139,7 +139,7 @@ qjob のサーバー側とクライアント側をすべて Rust で実装し直
 | `qjob-client` | reqwest による API クライアント | HTTP |
 | `qjob`(`crates/qjob-cli`) | 実行ファイル `qjob`。clap のコマンド、表出力、ダッシュボード、systemd ユニットの生成 | すべて |
 
-実行ファイルは現行と同じく `qjob` 1 つにする。デーモンは `qjob admin daemon`、監視プロセスは隠しコマンド `qjob internal supervise` で起動する。監視プロセスの RSS が目標を超える場合は、小さな別バイナリに分ける。
+実行ファイルは現行と同じく `qjob` 1 つにする。デーモンは `qjob admin daemon`、監視プロセスは隠しコマンド `qjob internal supervise` で起動する。監視プロセスの RSS が目標を超える場合は、小さな別バイナリに分ける。完成時の実測は RSS 6.7 MB(そのプロセスだけが使う分は 0.8 MB)で目標の 5 MB を超えたが、分けない【決定】。分けても減るのは全監視プロセスが共有するページだけで、導入と更新が複雑になるためである。
 
 ### 6.2 `unsafe` の扱い【決定】
 

@@ -1,5 +1,7 @@
 # Smoke test on the real host
 
+日本語: [smoke-test.ja.md](smoke-test.ja.md)
+
 This is the procedure for the checks that need root on the real host: privilege dropping, `cpuset`, system units, restarts, the recovery after the holder process dies, logind and SSH logout. The automated tests cannot do these, because the development environment has no root. Each step gives the commands to copy and the result to expect.
 
 > **WARNING: most of this procedure changes the system.**
@@ -7,9 +9,9 @@ This is the procedure for the checks that need root on the real host: privilege 
 > - **Part A** (steps 1 to 3) does not install or change anything, and does not touch the installed services, their units or the production database. It does start things: a container that runs tests as root (step 1), the test suite run as root on the host (step 2), a transient system unit `qjob-smoke-cgroup.service` with delegated cgroups and units named `qjob-test-jobs-root-*` that the tests create and remove (step 3), and a throw-away PostgreSQL role that creates and drops test databases. The tests start processes as root and as the user `nobody`. Run it when the host is quiet.
 > - **Part B** (steps 4 to 14) installs systemd units, writes a systemd-logind drop-in, starts and stops services, and sets limits. **`qjob admin install` refuses to run while the units of the Python version (`qjob-server.service`, `qjob-scheduler.service`) exist, and `qjob admin uninstall` removes them. Running Part B on a host that runs the Python version therefore takes the production qjob out of service, and stopping its scheduler terminates the jobs that are running.** Do Part B only in the planned maintenance window, with no running or queued job, and read "Going back" at the end first.
 > - Part B uses a test database and a test port (8100) wherever a step allows it, so that it does not touch production data. The units, the logind drop-in and the cgroups are system-wide and cannot be separated from production.
-> - Steps 12 and 13 need a second terminal and an SSH login. Step 14 removes what Part B installed.
+> - Steps 5 to 13 need a second terminal: from step 5 on, your own shell and a shell of the test account are open side by side (step 11 uses both). Step 13 needs an SSH login to the host as the test account. Step 14 removes what Part B installed.
 
-Prerequisites: `jq`, `curl`, `docker` (step 1 only), `systemd-run`, `busctl`, `loginctl`, `pgrep`, `ssh` (step 13; add your public key to `~qjobsmoke/.ssh/authorized_keys` for the test account), `sudo`, the Rust toolchain, and PostgreSQL with `psql` run through `sudo -u postgres`.
+Prerequisites: `jq`, `curl`, `docker` (step 1 only), `systemd-run`, `busctl`, `loginctl`, `pgrep`, `ssh` (step 13; your public key for the test account is installed in step 4, after the account is created), `sudo`, the Rust toolchain, and PostgreSQL with `psql` run through `sudo -u postgres`.
 
 Conventions used below: `qjobsmoke` is a **dedicated test account created in step 4** (not a real user: step 5 overwrites her token file), who submits jobs, `/srv/qjob` is a persistent directory (not `/tmp`), `qjob_smoke` is the test database, and `QJOB` is the executable under test.
 
@@ -111,7 +113,7 @@ Expected: `DROP OWNED` and `DROP ROLE`; `sudo -u postgres psql -tAc "SELECT coun
 
 ## Part B. The installed system (changes the system)
 
-Before you begin: no job is running or queued, you have a backup of the production database (`pg_dump`), and you have read "Going back".
+Before you begin: no job is running or queued, you have a backup of the production database (`pg_dump`), and you have read "Going back". Your shell needs the settings of the first block of this document (the checkout as the current directory, and `QJOB`); if you start Part B in a new shell, run that block again first.
 
 ### 4. A test database and the migration
 
@@ -126,6 +128,17 @@ fi
 ```
 
 If it printed `STOP`, do not run anything below. Otherwise it printed `created qjobsmoke`; the account's comment field marks it as created here, and step 14 removes only an account that has this mark.
+
+Install your SSH public key for this account now, for the SSH login of step 13 (`/path/to/your_key.pub` stands for your public key file on this host). As in step 14, it is installed only for an account that has this mark:
+
+```bash
+if getent passwd qjobsmoke | grep -q ':qjob-smoke-test-account:'; then
+  sudo install -d -m 0700 -o qjobsmoke -g "$(id -gn qjobsmoke)" ~qjobsmoke/.ssh
+  sudo install -m 0600 -o qjobsmoke -g "$(id -gn qjobsmoke)" /path/to/your_key.pub ~qjobsmoke/.ssh/authorized_keys
+else
+  echo "qjobsmoke was not created by step 4 of this procedure: no key installed" >&2
+fi
+```
 
 Then the test role and database, and the test directory, with the same kind of check:
 
@@ -177,7 +190,7 @@ sudo "$QJOB" admin up
 sudo "$QJOB" --env-file /srv/qjob/smoke.env admin create-token qjobsmoke
 ```
 
-From here on, keep two shells: yours, for the commands that start with `sudo`, and a second one for qjobsmoke, who is the admin of this test (`QJOB_ADMIN_USERS`), for all the other commands (qjobsmoke does not need `sudo` rights). Open the shell for qjobsmoke and keep it for the following steps:
+From here on, keep two shells: yours, for the commands that start with `sudo`, and a second one for qjobsmoke, who is the admin of this test (`QJOB_ADMIN_USERS`), for the `qjob` commands of the test (qjobsmoke does not need `sudo` rights). Each code block below says in which of the two it runs; a variable set in one shell does not exist in the other. Open the shell for qjobsmoke in a second terminal and keep it for the following steps:
 
 ```bash
 sudo -u qjobsmoke -H bash --login
@@ -197,14 +210,23 @@ Expected:
 - `create-token` prints `Token for qjobsmoke: ...` and `Token saved to` qjobsmoke's `~/.config/qjob/token`; the file belongs to qjobsmoke.
 - `set-resources` prints `Resources updated.` and a table whose `Memory limit` row says `on` (not `on (not enforced: ...)`).
 
+In the test account's shell:
+
 ```bash
 $QJOB resources
+```
+
+In your shell:
+
+```bash
 sudo journalctl -u qjob --since "5 min ago" --no-pager | tail -n 20
 ```
 
-Expected: no `ERROR` line. There may be a warning if the job cgroup lacks `cpuset`; then step 6 does not apply, and `cpuset.cpus` checks in later steps are skipped.
+Expected: no `ERROR` line. There may be a warning if the job cgroup lacks `cpuset`; then the `cpuset:` check of step 6 does not apply (the rest of step 6 is still done), and `cpuset.cpus` checks in later steps are skipped.
 
 ### 6. A job gets the CPUs, GPUs and identity it was assigned
+
+In the test account's shell:
 
 ```bash
 cat > assign.sh <<'EOF'
@@ -220,7 +242,7 @@ EOF
 $QJOB submit assign.sh
 ```
 
-Note the job ID from `Submitted job <id>`, wait for the job to finish, then:
+Note the job ID from `Submitted job <id>`, wait for the job to finish, then, in the same shell:
 
 ```bash
 JOB=<id>
@@ -236,7 +258,7 @@ Expected:
 
 ### 7. A job over its memory limit is killed alone
 
-Submit a job that stays running as the neighbour, then one that exceeds its limit (`tail /dev/zero` reads an endless line into memory):
+In the test account's shell, submit a job that stays running as the neighbour, then one that exceeds its limit (`tail /dev/zero` reads an endless line into memory):
 
 ```bash
 printf '#!/usr/bin/env bash\n#QJOB --name neighbour --mem 256M\nsleep 300\n' > neighbour.sh
@@ -252,7 +274,7 @@ Expected (the table columns are `ID`, `NAME`, `STATUS`, ...): `hog` is `failed`;
 
 ### 8. Limits survive a restart of the daemon and `daemon-reexec`
 
-Start a job that stays running and note its cgroup:
+In the test account's shell, start a job that stays running and note its cgroup:
 
 ```bash
 printf '#!/usr/bin/env bash\n#QJOB --name stay --cpus 2 --mem 300M\nsleep 600\n' > stay.sh
@@ -264,25 +286,32 @@ cat $CG/memory.max $CG/cpuset.cpus | tee /tmp/before.txt
 
 Expected: `memory.max` is `314572800` (300 MiB) and `cpuset.cpus` lists two CPUs (the same as `status $STAY`).
 
-Then, as root:
+Then, in your shell, where `STAY` and `CG` do not exist yet: assign the job ID you noted to `STAY` and set `CG` as above, then restart:
 
 ```bash
+STAY=<id>
+CG=/sys/fs/cgroup/system.slice/qjob-jobs.service/job-$STAY
 sudo systemctl restart qjob
 sleep 10
 cat $CG/memory.max $CG/cpuset.cpus | diff - /tmp/before.txt && echo same
 sudo systemctl daemon-reexec
 sleep 5
 cat $CG/memory.max $CG/cpuset.cpus | diff - /tmp/before.txt && echo same
+```
+
+Then, in the test account's shell:
+
+```bash
 $QJOB status $STAY
 ```
 
-Expected: `same` twice; the job is still `running` with the same process (`pgrep -u qjobsmoke -f 'sleep 600'` prints the same PID before and after); `systemctl is-active qjob-jobs.service` stays `active`. Remove `/tmp/before.txt`. Leave `stay` running for the next step.
+Expected: `same` twice; the job is still `running` with the same process (`pgrep -u qjobsmoke -f 'sleep 600'` prints the same PID before and after); `systemctl is-active qjob-jobs.service` stays `active`. Remove `/tmp/before.txt` in the test account's shell, which owns it. Leave `stay` running for the next step.
 
 ### 9. The holder process dies
 
 The process of `qjob-jobs.service` keeps the unit alive. If it dies, systemd stops the unit and terminates its jobs; the daemon notices, exits and is restarted, and the unit is created again. Queued jobs must stay queued through this, and must not be failed by a daemon that tries to start them in a unit that is going away.
 
-First queue two jobs that cannot start yet: each asks for all the memory, of which `stay` holds 300 MB.
+First queue, in the test account's shell, two jobs that cannot start yet: each asks for all the memory, of which `stay` holds 300 MB.
 
 ```bash
 MEM=$(curl -s -H "Authorization: Bearer $(cat ~/.config/qjob/token)" "$QJOB_API_URL/resources" | jq .total_mem_mb)
@@ -292,7 +321,7 @@ $QJOB submit wait.sh
 $QJOB status
 ```
 
-Expected: both `wait` jobs are `queued`. Note their IDs (`W1=<first id>`, `W2=<second id>`). Then, as root, kill the holder:
+Expected: both `wait` jobs are `queued`. Note their IDs and assign them in the same shell (`W1=<first id>`, `W2=<second id>`). Then, in your shell, kill the holder:
 
 ```bash
 sudo systemctl show -p MainPID qjob-jobs.service
@@ -301,11 +330,16 @@ sleep 20
 systemctl is-active qjob.service qjob-jobs.service
 systemctl show -p MainPID qjob-jobs.service
 sudo journalctl -u qjob --since "1 min ago" --no-pager | tail -n 20
+```
+
+Then, in the test account's shell:
+
+```bash
 $QJOB status $STAY
 $QJOB status
 ```
 
-Expected: both units are `active` again after at most 20 seconds, `MainPID` of the jobs unit is a new number, the journal shows the daemon exiting with an error about the job cgroup (`is gone` or `cannot take jobs`) and being restarted (`Restart=on-failure`, 5 seconds), and `stay` is `failed` with `Fail reason` `terminated` or `lost`. No `sleep 600` process of qjobsmoke remains (`pgrep -u qjobsmoke -f 'sleep 600'` prints nothing). Neither `wait` job is `failed`, and the journal has no `cannot start the job` line for them: each is `queued`, `running` or `done`. They start once the daemon is back, one after the other. Within a minute:
+Expected: both units are `active` again after at most 20 seconds, `MainPID` of the jobs unit is a new number, the journal shows the daemon exiting with an error about the job cgroup (`is gone` or `cannot take jobs`) and being restarted (`Restart=on-failure`, 5 seconds), and `stay` is `failed` with `Fail reason` `terminated` or `lost`. No `sleep 600` process of qjobsmoke remains (`pgrep -u qjobsmoke -f 'sleep 600'` prints nothing). Neither `wait` job is `failed`, and the journal has no `cannot start the job` line for them: each is `queued`, `running` or `done`. They start once the daemon is back, one after the other, and both are done within a minute. Check it in the test account's shell:
 
 ```bash
 $QJOB status $W1
@@ -316,19 +350,33 @@ Expected: both `Status       : done`. A new job runs normally (`$QJOB submit ass
 
 ### 10. `qjob admin down` does not stop jobs; `--kill-jobs` does
 
+In the test account's shell:
+
 ```bash
 printf '#!/usr/bin/env bash\n#QJOB --name long --mem 128M\nsleep 900\n' > long.sh
 $QJOB submit long.sh
 LONG=<id>
+```
+
+In your shell:
+
+```bash
 sudo "$QJOB" admin down
 systemctl is-active qjob.service qjob-jobs.service
 pgrep -u qjobsmoke -f 'sleep 900'
 sudo "$QJOB" admin up
 sleep 10
+```
+
+Then, in the test account's shell:
+
+```bash
 $QJOB status $LONG
 ```
 
 Expected: `down` prints `qjob stopped; running jobs continue. Use ...`; the daemon is `inactive` and the jobs unit `active`; the `sleep 900` process is still there; after `up`, the job is still `running` (its original start time).
+
+In your shell:
 
 ```bash
 sudo "$QJOB" admin down --kill-jobs
@@ -336,6 +384,11 @@ systemctl is-active qjob.service qjob-jobs.service
 pgrep -u qjobsmoke -f 'sleep 900'
 sudo "$QJOB" admin up
 sleep 15
+```
+
+Then, in the test account's shell:
+
+```bash
 $QJOB status $LONG
 ```
 
@@ -343,19 +396,21 @@ Expected: `down --kill-jobs` prints `qjob stopped; all running jobs were termina
 
 ### 11. `qjob dash` leaves the terminal usable
 
-Run this in a real terminal (not in a pipe), as qjobsmoke, once for each way of leaving. After each, type a few characters and check that they are echoed, the cursor is visible and the screen is back to the normal one with your earlier output.
+Run this in the test account's shell, in a real terminal (not in a pipe), once for each way of leaving. After each, type a few characters and check that they are echoed, the cursor is visible and the screen is back to the normal one with your earlier output.
 
 ```bash
 $QJOB dash --refresh 1        # leave with q
 $QJOB dash --refresh 1        # leave with Ctrl-C
-$QJOB dash --refresh 1        # leave with: kill -TERM <pid> from a second terminal
+$QJOB dash --refresh 1        # leave with: sudo kill -TERM <pid> from your shell
 ```
 
-For the third, find the PID in the second terminal with `pgrep -u qjobsmoke -f 'qjob dash'`.
+For the third, use your shell, in the other terminal: find the PID with `pgrep -u qjobsmoke -f 'qjob dash'` and send the signal with `sudo kill -TERM <pid>` (the process belongs to qjobsmoke).
 
 Expected: the dashboard shows the header, `Resources`/`Statistics`, `Running`, `Queued`, `Recently Completed` and a footer, and refreshes every second; in all three cases the shell prompt comes back with a normal terminal (`stty -a` shows `echo` and `icanon`). A broken terminal after any of them is a failure; run `reset` and report it.
 
 ### 12. logind
+
+In your shell:
 
 ```bash
 busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager RemoveIPC
@@ -386,19 +441,21 @@ EOF
 /usr/local/bin/qjob submit shm.sh
 ```
 
-Note the job ID, wait until `qjob status <id>` shows `running` and `ls /dev/shm/qjob-smoke-*` shows the file, then **log out of every session of qjobsmoke** (`exit` in all of them; confirm with `loginctl list-sessions` as root that qjobsmoke has none). Wait 150 seconds, then log in again and:
+Note the job ID, wait until `/usr/local/bin/qjob status <id>` shows `running` and `ls /dev/shm/qjob-smoke-*` shows the file, then **log out of every session of qjobsmoke** (`exit` in all of them; confirm in your shell with `loginctl list-sessions` that qjobsmoke has none). Wait 150 seconds, then log in again over SSH as qjobsmoke. Set `QJOB_API_URL` again before anything else: a new login has none of the earlier exports, and without it the client uses its default address `http://127.0.0.1:8000`, the port of the production installation.
 
 ```bash
-qjob status <id>
-qjob log <id>
+export QJOB_API_URL=http://127.0.0.1:8100
+/usr/local/bin/qjob status <id>
+/usr/local/bin/qjob log <id>
 ```
 
 Expected: `Status       : done`, `Exit code    : 0`, and the log is `written by the job`. If the job failed with `cat: ... No such file or directory`, logind removed the file when the last session ended; check step 12 and `loginctl show-session`.
 
 ### 14. Clean up
 
+If a shell of the test account is still open (step 13 asked you to close them), leave it: type `exit` in that shell only, never in yours, which holds `$QJOB`. Then, in your shell:
+
 ```bash
-exit                                                   # leave qjobsmoke's shell
 sudo "$QJOB" admin uninstall --yes
 systemctl list-units 'qjob*' --all --no-pager
 ls /etc/systemd/system | grep -i qjob || echo "no qjob units"
@@ -418,13 +475,13 @@ sudo rm -rf /srv/qjob/smoke /srv/qjob/smoke.env
 
 Expected: `uninstall` stops both units and prints `Removed ...` for every file it removes (`Not found, skipping` for those that do not exist) and `Services uninstalled.`; no unit named `qjob*` remains; no logind drop-in remains; `DROP DATABASE` and `DROP ROLE` (the test database and role are gone). The `RemoveIPC` setting returns to what it was before.
 
-Last, the test account. `userdel` fails while a process of the account runs, so check first:
+Last, the test account. `userdel` fails while a process of the account runs, so check first, in your shell:
 
 ```bash
 pgrep -u qjobsmoke -l || echo "no process of qjobsmoke"
 ```
 
-Expected: `no process of qjobsmoke`. If processes are listed (a shell, an SSH session, the account's `systemd --user` that lingers for a few seconds after its last logout), close them, or end them with `sudo pkill -KILL -u qjobsmoke`, and check again. Then:
+Expected: `no process of qjobsmoke`. If processes are listed (a shell, an SSH session, the account's `systemd --user` that lingers for a few seconds after its last logout), close them, or end them with `sudo pkill -KILL -u qjobsmoke`, and check again. Then, in your shell:
 
 ```bash
 if getent passwd qjobsmoke | grep -q ':qjob-smoke-test-account:'; then

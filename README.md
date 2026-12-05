@@ -1,5 +1,7 @@
 # qjob
 
+日本語: [README.ja.md](README.ja.md)
+
 qjob is a lightweight job scheduler for single-node lab-scale GPU servers. It allows users to submit ordinary shell scripts annotated with `#QJOB` directives, and dispatches them while accounting for CPU cores, GPU devices, memory, walltime, user ownership, and job priority.
 
 The project is intended for small to medium shared GPU servers used in research laboratories, where a full HPC scheduler may be unnecessary but unmanaged execution can easily lead to resource conflicts.
@@ -220,7 +222,7 @@ With `--tls-cert` and `--tls-key` (or `QJOB_TLS_CERT` and `QJOB_TLS_KEY`) the da
 
 The Rust version uses a new database schema (`qjob`) beside the Python tables (`public`), and different systemd units. **Running and queued jobs are not carried over**, and neither are tokens or the resource settings. Plan a maintenance window.
 
-Who runs what: `qjob admin migrate`, `install`, `uninstall`, `up`, `down` and `create-token` for other users are run by root (`sudo`), with the database URL taken from the root-only env file (`--env-file /srv/qjob/.env`). `qjob admin set-resources` and `list-jobs` are run by the admin user, who needs an API token (step 5). Before step 1, install the Rust `qjob` (see [Installation](#installation)) and make sure that the `qjob` found first on `PATH` is the new one, **for root as well** (`sudo which qjob`; `sudo` may use a different `PATH` than your shell, in which case give the full path `/usr/local/bin/qjob`). The Python executable is typically in a virtual environment and has the same name; `qjob --version` prints `2.0.0` for this version. `qjob admin install` writes the path of the executable it is run from into the units.
+Who runs what: `qjob admin migrate`, `install`, `uninstall`, `up`, `down` and `create-token` for other users are run by root (`sudo`), with the database URL taken from the root-only env file (`--env-file /srv/qjob/.env`). `qjob admin list-jobs` (step 2) and `qjob admin set-resources` (step 5) are run by the admin user: `list-jobs` with the Python executable and the existing token, `set-resources` with the Rust executable and the new token created in step 5. Before step 1, install the Rust `qjob` (see [Installation](#installation)) and make sure that the `qjob` found first on `PATH` is the new one, **for root as well** (`sudo which qjob`; `sudo` may use a different `PATH` than your shell, in which case give the full path `/usr/local/bin/qjob`). The Python executable is typically in a virtual environment and has the same name; `qjob --version` prints `2.0.0` for this version. `qjob admin install` writes the path of the executable it is run from into the units.
 
 **Tokens are overwritten.** `create-token` replaces `~/.config/qjob/token` of the target user (by rename). After steps 5 and 6, the token files of the admin and of every user you reissued hold tokens that the Python database does not know. Back up the token files first (`cp -p ~/.config/qjob/token ~/.config/qjob/token.python`, for every user, or have each user do it) before you start.
 
@@ -234,11 +236,11 @@ Who runs what: `qjob admin migrate`, `install`, `uninstall`, `up`, `down` and `c
 
    If the database user lacks the `CREATE` privilege on the database, the command says how to grant it.
 
-2. Make sure that no job is running or queued, then stop both Python services. Running and queued jobs are not carried over to the new version: stopping the Python services terminates the running jobs, and queued jobs are lost. Let them finish, or cancel them, first:
+2. Make sure that no job is running or queued, then stop both Python services. Running and queued jobs are not carried over to the new version: stopping the Python services terminates the running jobs, and queued jobs are lost. Let them finish, or cancel them, first. The Python server is still the one running, and its own client is the one known to match it, so run the two `list-jobs` commands, and `cancel` if you need it (`/path/to/python/qjob cancel <job_id> ...`), with the Python executable, by its full path:
 
    ```bash
-   qjob admin list-jobs --status running
-   qjob admin list-jobs --status queued
+   /path/to/python/qjob admin list-jobs --status running
+   /path/to/python/qjob admin list-jobs --status queued
    sudo systemctl stop qjob-scheduler.service qjob-server.service
    ```
 
@@ -355,7 +357,7 @@ The following variables are injected into the job environment:
 | `QJOB_JOB_NAME` | Job name. |
 | `QJOB_USER` | Submitting username. |
 | `CUDA_VISIBLE_DEVICES` | Comma-separated assigned GPU device IDs, or an empty string for CPU-only jobs. |
-| `CUDA_DEVICE_ORDER` | `PCI_BUS_ID`, unless the daemon's own environment already sets it, in which case that value is kept. With `PCI_BUS_ID`, the device numbers in `CUDA_VISIBLE_DEVICES` match the numbering shown by `nvidia-smi`. |
+| `CUDA_DEVICE_ORDER` | `PCI_BUS_ID`, unless the daemon's environment or its env file sets it, in which case that value is kept. With `PCI_BUS_ID`, the device numbers in `CUDA_VISIBLE_DEVICES` match the numbering shown by `nvidia-smi`. |
 | `HOME` | Home directory of the submitting user, from the password database. |
 | `USER`, `LOGNAME` | Submitting username. |
 | `SHELL` | Login shell of the submitting user. |
@@ -368,7 +370,7 @@ The following variables are injected into the job environment:
 3. `ENV_PATH` (`ENV_SUPATH` for root) from `/etc/login.defs`.
 4. A built-in fallback, `/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin`.
 
-`~/.local/bin` and `~/bin` are prepended when they exist and are not already present.
+When `~/.local/bin` and `~/bin` exist and are not already present, they are put in front of the PATH found by entries 2 to 4. A PATH pinned with `QJOB_JOB_PATH` is used as it is.
 
 The job otherwise begins from the daemon's environment plus the entries of the daemon's env file (`--env-file`; a variable of the real environment wins over the file), so variables set in the unit file or in the env file reach jobs, as with the Python version. Left out are the variables that describe the daemon, the session that started it, or its database connection:
 
@@ -414,7 +416,7 @@ qjob status --sort priority
 qjob status --all
 ```
 
-By default, `qjob status` lists the latest 20 jobs for the current OS user sorted by submission time. Use `--since` to show jobs submitted after a relative duration (`30m`, `24h`, `7d`) or ISO date/time, `-n/--limit N` to show a different number of recent jobs, `--sort submitted|started|finished|priority|user` to change ordering, or `--all` to fetch all matching jobs for the current user.
+Without a job ID, `qjob status` lists the current user's jobs: by default the 20 most recently submitted, newest first. Use `-n/--limit N` to show a different number of jobs (at most 1000), `--all` to fetch all matching jobs, `--sort submitted|started|finished|priority|user` to change ordering, or `--since` to show jobs submitted after a relative duration (`30m`, `24h`, `7d`) or an ISO date or date and time. A date, or a date and time without a UTC offset, is read in the local time zone (a date stands for its midnight); one with an offset, such as `Z` or `+09:00`, is taken as given. The times in the output are UTC.
 
 `qjob status <job_id>` shows one job in detail: the requested CPUs and GPUs with the IDs that were assigned, the memory request, the walltime, the times, the exit code, the working directory and the log files. A failed job also shows its `Fail reason`, and a job with a recorded peak shows `Peak memory` (see [Memory limits](#memory-limits)).
 
@@ -426,7 +428,7 @@ qjob status --all-users
 qjob status --all-users --all
 ```
 
-Administrators can use `--all-users` to view jobs across users, or `--user USER` to inspect a specific user. Non-admin users are restricted by server-side authorization policy for most operations.
+`--all-users` lists the jobs of every user; any user may use it. `--user USER` lists the jobs of one user, but only for administrators: for any other user the daemon ignores it and lists that user's own jobs. Non-admin users are restricted by server-side authorization policy for most operations.
 
 ### Cancel jobs
 
@@ -436,7 +438,7 @@ qjob cancel <job_id_1> <job_id_2>
 qjob cancel --all
 ```
 
-Queued jobs move directly to `cancelled`. Running jobs move to `cancelling`; qjob sends SIGTERM to the job and escalates to SIGKILL if it does not exit within 10 seconds. A job is reported as finished only when its cgroup is empty: a job whose processes cannot die (for example processes stuck in a driver) stays `running` or `cancelling` and keeps its CPUs and GPUs until they do.
+Queued jobs move directly to `cancelled`. Running jobs move to `cancelling`, and the job's supervisor sends SIGTERM to the job's process group: the script's main process and the processes it started that have not left that group. If the main process has not exited 10 seconds later, every process of the job is killed, with `cgroup.kill` (or with SIGKILL to the process group when there is no job cgroup). Whenever the main process exits, within those 10 seconds or when the job ends on its own, whatever is left of the job is killed at once (without a job cgroup, what is left in its process group). A job that exceeds its walltime is stopped the same way. A job is reported as finished only when its cgroup is empty: a job whose processes cannot die (for example processes stuck in a driver) stays `running` or `cancelling` and keeps its CPUs and GPUs until they do.
 
 ### Read logs
 
@@ -493,7 +495,7 @@ qjob uses the following job states:
 | `queued` | The job has been accepted and is waiting for resources. |
 | `running` | The daemon has assigned resources and started the job. |
 | `cancelling` | Cancellation has been requested for a running job; termination is in progress. |
-| `done` | The process exited with code `0`. |
+| `done` | The job's script exited with code `0`, and no other end state takes precedence (see below). |
 | `failed` | The job did not finish with exit code `0`, was killed, or could not be started. |
 | `cancelled` | The job was cancelled before completion. |
 
@@ -507,7 +509,14 @@ A `failed` job may carry a failure reason (`qjob status <job_id>` shows it as `F
 | `terminated` | The job was stopped by an external SIGTERM to its supervisor, such as a host shutdown or `qjob admin down --kill-jobs`. |
 | `lost` | The supervisor disappeared without leaving a result (for example it was killed with SIGKILL). The job's processes are stopped. |
 
-A job that exits with a non-zero code without any of these causes is `failed` without a reason; the exit code is shown.
+When a running job ends, the first of these rules that applies decides its state:
+
+1. A job that was `cancelling` ends `cancelled`, whatever its exit code.
+2. A job whose supervisor left no result ends `failed` with reason `lost`.
+3. A job that could not be started, exceeded its walltime or was terminated ends `failed` with reason `spawn`, `walltime` or `terminated`, even if its script exited with code `0`.
+4. A job in which the kernel killed processes for exceeding the memory limit, and whose script exited with a code other than `0`, ends `failed` with reason `oom`.
+5. A job whose script exited with code `0` ends `done`, even if a process of the job was killed for exceeding the memory limit.
+6. Any other job ends `failed` without a reason; the exit code is shown.
 
 ## Daemon, jobs and restarts
 
@@ -516,7 +525,7 @@ Every job is watched by its own small supervisor process, which runs in the cgro
 - Stopping or restarting the daemon (`systemctl restart qjob`, `qjob admin down`, an upgrade of the executable) never signals a job. Jobs keep running under `qjob-jobs.service`, their limits stay in force, and queued jobs wait until the next start. Results of jobs that finished in the meantime are collected at the next start.
 - `qjob admin down --kill-jobs`, or stopping `qjob-jobs.service`, terminates all running jobs; they end `failed` with reason `terminated`. A host shutdown does the same.
 - A job cannot prevent its result from being recorded by killing all of its own processes or by running out of memory, because its supervisor is outside its cgroup.
-- If the jobs unit stops while the daemon runs (for example because its resident process died), systemd terminates the running jobs; they are recorded `failed` with reason `terminated` (or `lost` when a supervisor was killed before it could write the result), by the running daemon if it sees their supervisors end, otherwise at its next start. Queued jobs stay queued: before a scheduling pass starts jobs, the daemon checks that the jobs unit can take them. The daemon then exits with an error, and systemd restarts it and, through `Requires=`, the jobs unit; the queued jobs start once both are back. The daemon never silently carries on without limits.
+- If the jobs unit stops while the daemon runs (for example because its holder died), systemd terminates the running jobs; they are recorded `failed` with reason `terminated` (or `lost` when a supervisor was killed before it could write the result), by the running daemon if it sees their supervisors end, otherwise at its next start. Queued jobs stay queued: before a scheduling pass starts jobs, the daemon checks that the jobs unit can take them. The daemon then exits with an error, and systemd restarts it and, through `Requires=`, the jobs unit; the queued jobs start once both are back. The daemon never silently carries on without limits.
 - The same holds for any failure of the host to start a job's supervisor, such as a state directory that cannot be written or a missing executable: no job is failed for it. The job, and the other jobs that its scheduling pass was about to start, go back to the queue, and the daemon exits with an error at once. A failure that lasts gives a restart loop that loses no job (`journalctl -u qjob` shows the cause).
 
 On start, the daemon compares the database with what is actually running and corrects the difference: a job that the database calls running but whose supervisor is gone is marked `failed` with reason `lost`.
@@ -656,7 +665,6 @@ The `--env-file` option (default `.env`) loads variables from a file if it exist
 | CPU pinning | `taskset` | `cpuset` and CPU affinity |
 | GPU and CPU choice | consecutive GPU IDs, lowest CPU IDs | NUMA-aware (see above) |
 | Job processes | in the scheduler's cgroup; a restart stops them | in `qjob-jobs.service`; a daemon restart does not |
-| Job logs | `<script>.out`, `<script>.err` | `<script>.<job_id>.stdout.log`, `<script>.<job_id>.stderr.log` |
 | `submit` | | warns about scripts and directories in temporary locations |
 | Job names | any text | a name with a control character is refused (422) |
 | `status <id>` | | also shows walltime, assigned CPU and GPU IDs, failure reason and peak memory |
@@ -682,7 +690,7 @@ Measured with `scripts/measure.sh` on a release build (`lto = "fat"`, `codegen-u
 | Supervisor resident memory (RSS), one running job | 6.7 MB | 5 MB |
 | `qjob status`, mean of 100 calls | 5.5 ms | 20 ms |
 
-The 5 MB target for the supervisor's RSS is **not met**. RSS counts every resident page the process maps, including the pages of the shared `qjob` executable, which all supervisors (and the daemon and the CLI) map from the same file. Two more numbers from `/proc/<pid>/smaps_rollup` show what an additional job really costs:
+The 5 MB target for the supervisor's RSS is **not met**. RSS counts every resident page the process maps, including the pages of the shared `qjob` executable, which all supervisors (and the daemon and the CLI) map from the same file. Three more numbers from `/proc/<pid>/smaps_rollup` show what an additional job really costs:
 
 | Process | RSS | Pss | Private | Anonymous |
 | --- | ---: | ---: | ---: | ---: |
@@ -690,7 +698,7 @@ The 5 MB target for the supervisor's RSS is **not met**. RSS counts every reside
 | Supervisor, one job running | 6.7 MB | 2.6 MB | 0.8 MB | 0.7 MB |
 | Supervisor, two jobs running | 6.7 MB | 2.0 MB | 0.8 MB | 0.7 MB |
 
-Pss (proportional set size) divides each shared page by the number of processes that map it, so it is the share of the machine's memory that the process accounts for; the Pss of the first supervisor fell from 2.6 to 2.0 MB when a second one started. Private memory (private clean plus private dirty pages) is what is freed when only that process exits, and anonymous memory is its own heap and stack. Each additional running job therefore costs under 1 MB of memory that no other process shares, plus its share of the common pages.
+Pss (proportional set size) divides each shared page by the number of processes that map it, so it is the share of the machine's memory that the process accounts for; the Pss of the first supervisor fell from 2.6 to 2.0 MB when a second one started. Private memory (private clean plus private dirty pages) is what is freed when only that process exits, and anonymous memory is its own heap and stack. Each additional running job therefore costs under 1 MB of memory that no other process shares, plus its share of the common pages. The supervisor nevertheless stays part of the single `qjob` executable: a separate small executable would save only the pages that all supervisors share, a few megabytes in total however many jobs run, and would make installation and updates more complicated.
 
 Run `cargo build --release && scripts/dev-env.sh scripts/measure.sh` to repeat the measurement. It never touches an installed qjob or port 8000, and removes its database and temporary files when it ends.
 
@@ -700,7 +708,7 @@ Run `cargo build --release && scripts/dev-env.sh scripts/measure.sh` to repeat t
 - Without a job cgroup (a daemon started without `--job-cgroup`, as in development), there are no memory limits and no cgroup clean-up: a job's child that calls `setsid` is not caught when the job ends.
 - GPU assignment is implemented through `CUDA_VISIBLE_DEVICES`; qjob does not enforce GPU memory limits or prevent a process from opening a GPU it was not assigned.
 - CPUs are pinned (`cpuset`, CPU affinity), but CPU time is not limited by a quota.
-- The reservation window used for backfilling is estimated from CPU, GPU, and memory counts and ignores the requirement for consecutive GPU IDs, which can only make the estimate earlier than the time the blocked job can actually start. Jobs launched earlier in the same scheduling pass, jobs that are not yet marked as started, and `cancelling` jobs are counted as releases: a `cancelling` job releases its resources at once, the others after their walltime. The estimate is a lower bound on the blocked job's start only if every job with a walltime ends exactly at it, and running jobs without a walltime are assumed never to end; under those assumptions backfilling does not delay the blocked job.
+- The reservation window used for backfilling is estimated from CPU, GPU, and memory counts and ignores the requirement for consecutive GPU IDs, which can only make the estimate earlier than the time the blocked job can actually start. Jobs launched earlier in the same scheduling pass, jobs that are not yet marked as started, and `cancelling` jobs are counted as releases: a `cancelling` job releases its resources at once, the others after their walltime. The estimate is a lower bound on the blocked job's start, and backfilling therefore does not delay the blocked job, only if every job releases its resources at the time the estimate expects, which for a job with a walltime is the end of its walltime. A running job without a walltime, unless it is `cancelling`, is expected never to release its resources: when the blocked job cannot fit without them, there is no estimate, and nothing behind the blocked job is started.
 - Job logs are written next to the submitted script. Make sure that directory is persistent and writable by the user.
 - The submitted script path must be meaningful on the server host. qjob does not upload script contents.
 - Each user currently has at most one active API token.
@@ -711,6 +719,10 @@ Run `cargo build --release && scripts/dev-env.sh scripts/measure.sh` to repeat t
 - `docs/smoke-test.md`: the procedure for the checks that need root on the real host (installing the units, restarts, cgroup limits, logout).
 - `docs/python-test-map.md`: how each test of the Python version corresponds to a test of this version.
 - `scripts/check.sh` runs formatting, lints and all tests against a private development database. `scripts/test-cgroup.sh` runs the cgroup tests in a transient unit of the user's service manager. `scripts/test-root-docker.sh` runs the root-only tests that need neither network nor host cgroups in a container.
+
+## Claude Code Skill
+
+`skills/qjob/SKILL.md` is a skill for Claude Code. It teaches Claude to run long or GPU work through the queue instead of starting it directly: how to write a job script, submit it, follow it and read a failure. To use it, copy the directory `skills/qjob` to `~/.claude/skills/qjob` (for one user) or to `.claude/skills/qjob` of a project. It describes qjob 2.x.
 
 ## Minimal Example
 
