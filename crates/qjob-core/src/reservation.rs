@@ -826,6 +826,60 @@ mod tests {
         assert!(r.is_ready());
     }
 
+    /// A job of another user that holds CPUs of the reservation and none of its GPUs blocks it.
+    #[test]
+    fn a_job_on_its_cpus_alone_blocks() {
+        let all = [reservation(1, &[0, 1], 0..24, 250_000, &["araka"], false)];
+        let holders = [holder(
+            "aaaaaaaaaaaa",
+            "kato",
+            16..20,
+            &[],
+            1_000,
+            Some(hours(1)),
+            None,
+        )];
+        let r = readiness(1_000_000, &all, 0, &holders, now());
+        assert_eq!(
+            r.blockers,
+            vec![Blocker {
+                job: id("aaaaaaaaaaaa"),
+                user: "kato".into(),
+                gpus: vec![],
+                cpus: (16..20).collect(),
+                ends_by: Some(now() + hours(1))
+            }]
+        );
+        assert_eq!(r.ready_by, ReadyBy::At(now() + hours(1)));
+        assert!(!r.is_ready());
+    }
+
+    /// A blocker names only the IDs it shares with the reservation, not all it holds.
+    #[test]
+    fn a_blocker_lists_only_the_ids_it_shares() {
+        let all = [reservation(1, &[0, 1], 0..24, 250_000, &["araka"], false)];
+        let holders = [holder(
+            "bbbbbbbbbbbb",
+            "kato",
+            20..30,
+            &[1, 2],
+            1_000,
+            Some(hours(2)),
+            None,
+        )];
+        let r = readiness(1_000_000, &all, 0, &holders, now());
+        assert_eq!(
+            r.blockers,
+            vec![Blocker {
+                job: id("bbbbbbbbbbbb"),
+                user: "kato".into(),
+                gpus: vec![1],
+                cpus: (20..24).collect(),
+                ends_by: Some(now() + hours(2))
+            }]
+        );
+    }
+
     #[test]
     fn a_job_another_reservation_started_blocks() {
         // 予約 1 が GPU 1-3 から 2-3 に縮み、GPU 1 にそのジョブが残っている。後から GPU 0,1 を取った予約 2 を塞ぐ。
@@ -1032,6 +1086,50 @@ mod tests {
                 gpus: vec![1],
                 cpus: (8..16).collect()
             }
+        );
+    }
+
+    /// Among blocks free alike, one on a single node beats one across nodes, even in a longer
+    /// run of unreserved GPUs.
+    #[test]
+    fn a_block_on_one_node_beats_a_shorter_run_across_nodes() {
+        // Node 0 holds CPUs 0-7 and GPUs 0-3, node 1 CPUs 8-19 and GPUs 4-9: two CPUs per GPU.
+        let node = |id, cpus: Range<u32>, gpus: Range<u32>| NumaNode {
+            id,
+            cores: cpus.map(|cpu| vec![cpu]).collect(),
+            gpus: gpus.collect(),
+            distances: Vec::new(),
+        };
+        let topo = Topology {
+            nodes: vec![node(0, 0..8, 0..4), node(1, 8..20, 4..10)],
+            floating_gpus: Vec::new(),
+        };
+        // The runs left are 3-4, across the nodes, and 6-9 on node 1.
+        let all = [
+            reservation(1, &[0, 1, 2], 0..6, 1_000, &["araka"], true),
+            reservation(2, &[5], 10..12, 1_000, &["sato"], true),
+        ];
+        assert_eq!(
+            choose_block(&topo, 2, None, &all, &[], now()),
+            Some(Block {
+                gpus: vec![6, 7],
+                cpus: (12..16).collect()
+            })
+        );
+    }
+
+    /// Among blocks free alike on one node each, one in the shortest run of unreserved GPUs wins
+    /// (best fit), even over a lower ID at the end of a run.
+    #[test]
+    fn the_shortest_run_wins() {
+        // GPUs 4-5 reserved leave the runs 0-3 and 6-7.
+        let all = [reservation(1, &[4, 5], 48..72, 500_000, &["araka"], true)];
+        assert_eq!(
+            choose_block(&two_nodes(), 2, None, &all, &[], now()),
+            Some(Block {
+                gpus: vec![6, 7],
+                cpus: (72..96).collect()
+            })
         );
     }
 

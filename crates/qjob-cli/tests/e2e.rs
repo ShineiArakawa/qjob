@@ -14,7 +14,7 @@ use common::daemon::{TestDaemon, WAIT, current_user, daemon_command, free_port, 
 use common::fresh_db;
 use jiff::Timestamp;
 use nix::sys::signal::Signal;
-use qjob_api::reservation::{ReservationStatus, WaitReason};
+use qjob_api::reservation::{ReservationCreateRequest, ReservationStatus, WaitReason};
 use qjob_api::resource::ResourceUpdateRequest;
 use qjob_core::job::{FailReason, JobId, JobStatus};
 use qjob_db::{Finalization, NewJob, finalize_job, insert_job, mark_running};
@@ -40,6 +40,32 @@ fn succeeded(output: &Output, what: &str) -> String {
         stderr(output)
     );
     stdout(output)
+}
+
+/// IDs as the CLI shows them: runs of consecutive IDs as ranges, `0-1,4`, or a dash for none.
+fn ranges(ids: &[u32]) -> String {
+    if ids.is_empty() {
+        return "\u{2014}".to_owned();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    let mut rest = ids.as_slice();
+    while let [first, ..] = rest {
+        let run = rest
+            .iter()
+            .zip(*first..)
+            .take_while(|(id, expected)| **id == *expected)
+            .count();
+        let last = rest[run - 1];
+        parts.push(if run == 1 {
+            first.to_string()
+        } else {
+            format!("{first}-{last}")
+        });
+        rest = &rest[run..];
+    }
+    parts.join(",")
 }
 
 /// The job ID on the `Submitted job <id>` line of `qjob submit`.
@@ -453,13 +479,26 @@ async fn a_reservation_waits_for_a_foreign_job_then_confines_its_members(pool: P
             ..ResourceUpdateRequest::default()
         })
         .await;
-    let other = "qjob-e2e-other";
-    let foreign = ForeignJob::start(&mut daemon, &pool, other, &[2, 3], &[1]).await;
     let me = current_user();
-    let held = format!("job {} ({other}): GPU 1, CPU 2-3", foreign.id);
+    // GPU 1 brings its share of the CPUs, which depends on the host's topology, and half of the
+    // memory. A reservation made and released at once tells which CPUs those are; the other
+    // user's job then holds them all, and GPU 1.
+    let probe = ReservationCreateRequest {
+        gpu_ids: Some(vec![1]),
+        for_sec: Some(3600),
+        ..ReservationCreateRequest::default()
+    };
+    let cpus = daemon
+        .client()
+        .create_reservation(&probe)
+        .await
+        .unwrap()
+        .cpu_ids;
+    assert!(daemon.client().release_reservation(&me).await.unwrap());
+    let other = "qjob-e2e-other";
+    let foreign = ForeignJob::start(&mut daemon, &pool, other, &cpus, &[1]).await;
+    let held = format!("job {} ({other}): GPU 1, CPU {}", foreign.id, ranges(&cpus));
 
-    // GPU 1 brings CPUs 2-3, its half of the node, and half of the memory; the other user's job
-    // holds them all.
     let created = succeeded(
         &daemon.cli(&["reservation", "create", "--gpu-ids", "1", "--for", "1h"]),
         "qjob reservation create",
@@ -468,7 +507,7 @@ async fn a_reservation_waits_for_a_foreign_job_then_confines_its_members(pool: P
         format!("Created reservation {me}"),
         "Status       : pending".into(),
         "GPUs         : 1 (1 in use, free: —)".into(),
-        "CPUs         : 2-3 (2 in use)".into(),
+        format!("CPUs         : {} ({} in use)", ranges(&cpus), cpus.len()),
         "Memory       : 2048 MB (0 MB in use)".into(),
         "Until        : 1h after ready".into(),
         format!("Waiting for  : {held} (ends by "),
@@ -520,7 +559,7 @@ async fn a_reservation_waits_for_a_foreign_job_then_confines_its_members(pool: P
     assert_eq!(running.assigned_gpus, [1], "{running:#?}");
     assert_eq!(running.assigned_cpus.len(), 1, "{running:#?}");
     assert!(
-        running.assigned_cpus.iter().all(|cpu| [2, 3].contains(cpu)),
+        running.assigned_cpus.iter().all(|cpu| cpus.contains(cpu)),
         "{running:#?}"
     );
     assert_eq!(running.reservation.as_deref(), Some(me.as_str()));
@@ -537,8 +576,9 @@ async fn a_reservation_waits_for_a_foreign_job_then_confines_its_members(pool: P
             .take(4)
             .collect::<Vec<_>>()
     };
-    assert_eq!(scope("shared"), ["shared", "0", "0-1", "2G"]);
-    assert_eq!(scope(&me), [me.as_str(), "1", "2-3", "2G"]);
+    let shared: Vec<u32> = (0..4).filter(|cpu| !cpus.contains(cpu)).collect();
+    assert_eq!(scope("shared"), ["shared", "0", &ranges(&shared), "2G"]);
+    assert_eq!(scope(&me), [me.as_str(), "1", &ranges(&cpus), "2G"]);
 
     // Released, the reservation is gone and its job runs to the end.
     let released = succeeded(

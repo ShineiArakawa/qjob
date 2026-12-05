@@ -807,7 +807,7 @@ mod tests {
         }
 
         #[test]
-        fn running_reservation_prevents_second_tick_relaunch() {
+        fn running_job_prevents_second_tick_relaunch() {
             let limits = limits(1, &[], 1024);
             let first = plan_on(&limits, &[], &[queued_job("job", 1, 0, 512)], 2);
             assert_eq!(first.starts, vec![start("job", &[0], &[])]);
@@ -1135,7 +1135,7 @@ mod tests {
         }
 
         #[test]
-        fn no_backfill_when_reservation_unknown() {
+        fn no_backfill_when_backfill_window_unknown() {
             let candidates = [
                 candidate("b1", 1, 50, 800),
                 candidate("b3", 1, 45, 800),
@@ -1219,11 +1219,11 @@ mod tests {
         }
     }
 
-    mod easy_backfill_single_reservation {
+    mod easy_backfill_single_window {
         use super::*;
 
         #[test]
-        fn breaks_at_first_blocked_head_when_reservation_unknown() {
+        fn breaks_at_first_blocked_head_when_backfill_window_unknown() {
             let running = [
                 running_job("r1", &[0, 1, 2], &[], 512),
                 RunningJob {
