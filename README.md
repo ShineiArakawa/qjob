@@ -167,6 +167,8 @@ As an admin user, set the total resources managed by qjob:
 qjob admin set-resources --cpus 32 --gpus 4 --mem 1T
 ```
 
+`--mem` accepts `64G`, `512M` and the like; unlike `qjob submit --mem`, a bare number given to `set-resources --mem` is megabytes, not bytes.
+
 `--gpus` manages GPU IDs `0..N-1`. To manage a non-contiguous or explicit device set, use `--gpu-ids`:
 
 ```bash
@@ -175,7 +177,7 @@ qjob admin set-resources --gpu-ids 0,2,5
 
 Multi-GPU jobs are placed only on consecutive GPU IDs (see [GPU placement](#gpu-placement)). When the configured IDs have gaps, the largest multi-GPU job is therefore limited by the longest run of consecutive IDs, and a job that requests more GPUs than that is rejected when it is submitted. With `0,2,5`, for example, no two IDs are consecutive, so a job cannot request two or more GPUs; with `0,1,2,5`, a job can request up to three.
 
-GPU IDs are treated in ascending order, not in the order in which they were listed. Both `CUDA_VISIBLE_DEVICES` and the free GPU IDs that qjob reports are always ascending. Three places keep the order in which the administrator entered the IDs: the `GPU IDs` line of `qjob resources`, the output of `qjob admin set-resources` (which prints the same table), and the `gpu_ids` field of the API. A bare number given to `set-resources --mem` is megabytes; `64G`, `512M` and the like are accepted too.
+GPU IDs are treated in ascending order, not in the order in which they were listed. Both `CUDA_VISIBLE_DEVICES` and the free GPU IDs that qjob reports are always ascending. Three places keep the order in which the administrator entered the IDs: the `GPU IDs` line of `qjob resources`, the output of `qjob admin set-resources` (which prints the same table), and the `gpu_ids` field of the API.
 
 A maximum per-job walltime can also be configured:
 
@@ -208,7 +210,11 @@ With `--tls-cert` and `--tls-key` (or `QJOB_TLS_CERT` and `QJOB_TLS_KEY`) the da
 
 ## Migrating from the Python version
 
-The Rust version uses a new database schema (`qjob`) beside the Python tables (`public`), and different systemd units. **Running and queued jobs are not carried over**, and neither are tokens or the resource settings. Plan a maintenance window, and run these steps as root on the host.
+The Rust version uses a new database schema (`qjob`) beside the Python tables (`public`), and different systemd units. **Running and queued jobs are not carried over**, and neither are tokens or the resource settings. Plan a maintenance window.
+
+Who runs what: `qjob admin migrate`, `install`, `uninstall`, `up`, `down` and `create-token` for other users are run by root (`sudo`), with the database URL taken from the root-only env file (`--env-file /srv/qjob/.env`). `qjob admin set-resources` and `list-jobs` are run by the admin user, who needs an API token (step 5). Before step 1, install the Rust `qjob` (see [Installation](#installation)) and make sure that the `qjob` found first on `PATH` is the new one, **for root as well** (`sudo which qjob`; `sudo` may use a different `PATH` than your shell, in which case give the full path `/usr/local/bin/qjob`). The Python executable is typically in a virtual environment and has the same name; `qjob --version` prints `2.0.0` for this version. `qjob admin install` writes the path of the executable it is run from into the units.
+
+**Tokens are overwritten.** `create-token` replaces `~/.config/qjob/token` of the target user (by rename). After steps 5 and 6, the token files of the admin and of every user you reissued hold tokens that the Python database does not know. Back up the token files first (`cp -p ~/.config/qjob/token ~/.config/qjob/token.python`, for every user, or have each user do it) before you start.
 
 1. Check the connection and the privileges first. This changes nothing and can run while the Python version is in service:
 
@@ -255,7 +261,7 @@ The Rust version uses a new database schema (`qjob`) beside the Python tables (`
 
 7. When everything works, drop the Python tables from the database (`jobs`, `resources` and `api_tokens` in the `public` schema, and `alembic_version` if it exists), for example with `psql`. Keep them until then: they are your way back.
 
-To go back to the Python version, run `qjob admin uninstall`, reinstall the Python units and start them; the Python tables are untouched.
+To go back to the Python version: run `sudo qjob admin uninstall` with the Rust executable (it removes the new units and the logind drop-in, and stops the jobs), then, with the **Python** executable (use its full path, so that the units name it), run `sudo /path/to/python/qjob admin install --svc-env-file /absolute/path/to/.env` and `sudo /path/to/python/qjob admin up`. The Python tables were never changed, so its data and tokens are intact, but the token files on disk are now the Rust ones: restore the backed-up `~/.config/qjob/token` of each user. If a file was not backed up, the Python version cannot issue a new token while the old one exists: delete that user's row from the `api_tokens` table first, then run `qjob admin create-token <user>` with the Python executable. Jobs that were running when the Python services were stopped are gone.
 
 ## User Management
 
@@ -651,15 +657,25 @@ The `--env-file` option (default `.env`) loads variables from a file if it exist
 
 ## Performance
 
-Measured with `scripts/measure.sh` on a release build, with an idle daemon 10 seconds after it started, one running job (`sleep 60`), and 100 consecutive calls of `qjob status`:
+Measured with `scripts/measure.sh` on a release build (`lto = "fat"`, `codegen-units = 1`). The script starts its own daemon, not the systemd units: a non-root daemon without `--job-cgroup` (so no cgroup work), on `127.0.0.1`, with a throw-away database. The daemon is idle, 10 seconds after it started; the supervisor is measured with one running job (`sleep 60`), 3 seconds after the job started; `qjob status` is called 100 times in a row with that job running, and the time is the mean wall-clock time of one call, from starting the process to its exit (it includes starting the executable, the HTTP request to the daemon and printing the table).
 
 | Measurement | Result | Target |
 | --- | ---: | ---: |
-| Daemon resident memory (RSS), idle | 14.7 MB | 50 MB |
-| Supervisor resident memory (RSS), one running job | 7.1 MB | 5 MB |
-| `qjob status`, mean time of 100 calls (process start to exit) | 5.9 ms | 20 ms |
+| Daemon resident memory (RSS), idle | 13.0 MB | 50 MB |
+| Supervisor resident memory (RSS), one running job | 6.9 MB | 5 MB |
+| `qjob status`, mean of 100 calls | 5.6 ms | 20 ms |
 
-Run `cargo build --release && scripts/dev-env.sh scripts/measure.sh` to repeat the measurement; it starts its own daemon with a throw-away database on the development cluster and never touches an installed qjob. The supervisor misses its target; there is one supervisor per running job.
+The 5 MB target for the supervisor's RSS is **not met**. RSS counts every resident page the process maps, including the pages of the shared `qjob` executable, which all supervisors (and the daemon and the CLI) map from the same file. Two more numbers from `/proc/<pid>/smaps_rollup` show what an additional job really costs:
+
+| Process | RSS | Pss | Private | Anonymous |
+| --- | ---: | ---: | ---: | ---: |
+| Daemon, idle | 13.0 MB | 8.5 MB | 6.5 MB | 2.8 MB |
+| Supervisor, one job running | 6.9 MB | 2.7 MB | 0.7 MB | 0.6 MB |
+| Supervisor, two jobs running | 6.9 MB | 2.1 MB | 0.7 MB | 0.6 MB |
+
+Pss (proportional set size) divides each shared page by the number of processes that map it, so it is the share of the machine's memory that the process accounts for; the Pss of the first supervisor fell from 2.7 to 2.1 MB when a second one started. Private memory (private clean plus private dirty pages) is what is freed when only that process exits, and anonymous memory is its own heap and stack. Each additional running job therefore costs well under 1 MB of memory that no other process shares, plus its share of the common pages.
+
+Run `cargo build --release && scripts/dev-env.sh scripts/measure.sh` to repeat the measurement. It never touches an installed qjob or port 8000, and removes its database and temporary files when it ends.
 
 ## Operational Notes and Limitations
 

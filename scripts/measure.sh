@@ -27,6 +27,13 @@ TARGET_DAEMON_KB=51200
 TARGET_SUPERVISOR_KB=5120
 TARGET_STATUS_MS=20
 
+for tool in jq ss curl awk od tr grep mktemp env id date seq sleep kill tee; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "measure.sh: required tool '$tool' not found" >&2; exit 2; }
+done
+for tool in createdb dropdb; do
+    [ -x "$PG_BIN/$tool" ] || { echo "measure.sh: $PG_BIN/$tool not found (PostgreSQL 18 client tools)" >&2; exit 2; }
+done
+
 if [ ! -x "$QJOB" ]; then
     echo "$QJOB not found: run 'cargo build --release' first" >&2
     exit 2
@@ -34,9 +41,12 @@ fi
 
 TMP=""
 DB=""
+PORT=""
 DAEMON_PID=""
 SUPERVISOR_PID=""
 JOB_PID=""
+SUPERVISOR2_PID=""
+JOB2_PID=""
 PG_STARTED=0
 PG_ARGS=()
 
@@ -62,33 +72,46 @@ wait_gone() {
     return 1
 }
 
+# Stops everything this run started. Every step is guarded: none may abort the rest.
 clean_up() {
     trap - EXIT INT TERM
     set +e
-    if [ -n "$TMP" ]; then
-        # Stop the job through the daemon first, so that the supervisor records it.
+    if [ -n "$TMP" ] && [ -n "$DAEMON_PID" ] && [ -n "$PORT" ]; then
+        # Stop the jobs through the daemon first, so that the supervisors record them.
         api_cli cancel --all >/dev/null 2>&1
         sleep 1
     fi
-    if [ -n "$JOB_PID" ] && is_ours "$JOB_PID" "$TMP"; then
-        kill -TERM -- "-$JOB_PID" 2>/dev/null
+    local pid
+    for pid in "$JOB_PID" "$JOB2_PID"; do
+        if [ -n "$pid" ] && [ -n "$TMP" ] && is_ours "$pid" "$TMP"; then
+            kill -TERM -- "-$pid" 2>/dev/null
+        fi
+    done
+    if [ -n "$DAEMON_PID" ] && [ -n "$TMP" ]; then
+        signal_ours "$DAEMON_PID" TERM "$TMP"
+        wait_gone "$DAEMON_PID" 15 || signal_ours "$DAEMON_PID" KILL "$TMP"
     fi
-    signal_ours "$DAEMON_PID" TERM "admin daemon"
-    [ -n "$DAEMON_PID" ] && { wait_gone "$DAEMON_PID" 15 || signal_ours "$DAEMON_PID" KILL "admin daemon"; }
-    if [ -n "$SUPERVISOR_PID" ] && is_ours "$SUPERVISOR_PID" "$TMP"; then
-        signal_ours "$SUPERVISOR_PID" TERM "$TMP"
-        wait_gone "$SUPERVISOR_PID" 15 || signal_ours "$SUPERVISOR_PID" KILL "$TMP"
-    fi
-    if [ -n "$JOB_PID" ] && is_ours "$JOB_PID" "$TMP"; then
-        kill -KILL -- "-$JOB_PID" 2>/dev/null
-    fi
-    if [ -n "$DB" ]; then
+    for pid in "$SUPERVISOR_PID" "$SUPERVISOR2_PID"; do
+        if [ -n "$pid" ] && [ -n "$TMP" ] && is_ours "$pid" "$TMP"; then
+            signal_ours "$pid" TERM "$TMP"
+            wait_gone "$pid" 15 || signal_ours "$pid" KILL "$TMP"
+        fi
+    done
+    for pid in "$JOB_PID" "$JOB2_PID"; do
+        if [ -n "$pid" ] && [ -n "$TMP" ] && is_ours "$pid" "$TMP"; then
+            kill -KILL -- "-$pid" 2>/dev/null
+        fi
+    done
+    if [ -n "$DB" ] && [ "${#PG_ARGS[@]}" -gt 0 ]; then
         "$PG_BIN/dropdb" "${PG_ARGS[@]}" --force --if-exists "$DB" >/dev/null 2>&1
     fi
     if [ "$PG_STARTED" -eq 1 ]; then
         "$ROOT/scripts/dev-db.sh" stop >/dev/null 2>&1
     fi
-    [ -n "$TMP" ] && rm -rf "$TMP"
+    if [ -n "$TMP" ]; then
+        rm -rf "$TMP" 2>/dev/null
+    fi
+    return 0
 }
 trap clean_up EXIT
 trap 'exit 130' INT TERM
@@ -102,6 +125,26 @@ api_cli() {
 
 rss_kb() {
     awk '/^VmRSS:/ { print $2 }' "/proc/$1/status" 2>/dev/null
+}
+
+# "<Pss> <private> <anonymous>" in kB from smaps_rollup.
+mem_detail() {
+    awk '/^Pss:/ { pss = $2 } /^Private_(Clean|Dirty):/ { priv += $2 } /^Anonymous:/ { anon = $2 }
+         END { if (pss != "") print pss, priv + 0, anon + 0 }' "/proc/$1/smaps_rollup" 2>/dev/null
+}
+
+# Waits for the supervisor record of a job other than the ones in "$@"; prints "<pid> <job pid>".
+find_supervisor() {
+    local known=" $* " record pid
+    for _ in $(seq 1 150); do
+        while read -r pid job; do
+            case "$known" in *" $pid "*) continue ;; esac
+            echo "$pid $job"
+            return 0
+        done < <(jq -r 'select(.job_pid != null) | "\(.pid) \(.job_pid)"' "$TMP"/state/jobs/*/supervisor.json 2>/dev/null)
+        sleep 0.2
+    done
+    return 1
 }
 
 fail() {
@@ -132,7 +175,6 @@ env -i PATH="$PATH" HOME="$TMP/home" QJOB_DB_URL="$DB_URL" \
     { cat "$TMP/migrate.log" >&2; fail "migration failed"; }
 
 # A free port, never the production one.
-PORT=""
 for _ in $(seq 1 50); do
     candidate=$((20000 + RANDOM % 40000))
     if [ -z "$(ss -Hltn "sport = :$candidate")" ]; then
@@ -171,17 +213,13 @@ DAEMON_KB="$(rss_kb "$DAEMON_PID" || true)"
 # One running job.
 printf '#!/usr/bin/env bash\nsleep 60\n' >"$TMP/sleep.sh"
 (cd "$TMP" && api_cli submit sleep.sh --mem 64M >/dev/null 2>&1)
-RECORD=""
-for _ in $(seq 1 150); do
-    RECORD="$(jq -r 'select(.job_pid != null) | "\(.pid) \(.job_pid)"' "$TMP"/state/jobs/*/supervisor.json 2>/dev/null || true)"
-    [ -n "$RECORD" ] && break
-    sleep 0.2
-done
-[ -n "$RECORD" ] || fail "the job did not start"
+RECORD="$(find_supervisor)" || fail "the job did not start"
 read -r SUPERVISOR_PID JOB_PID <<<"$RECORD"
 is_ours "$SUPERVISOR_PID" "$TMP" || fail "process $SUPERVISOR_PID is not this run's supervisor"
 sleep 3
 SUPERVISOR_KB="$(rss_kb "$SUPERVISOR_PID" || true)"
+SUPERVISOR_DETAIL="$(mem_detail "$SUPERVISOR_PID" || true)"
+DAEMON_DETAIL="$(mem_detail "$DAEMON_PID" || true)"
 
 # `qjob status`, with the job running.
 BEGIN_NS="$(date +%s%N)"
@@ -190,6 +228,15 @@ for _ in $(seq 1 "$STATUS_CALLS"); do
 done
 END_NS="$(date +%s%N)"
 STATUS_US=$(((END_NS - BEGIN_NS) / 1000 / STATUS_CALLS))
+
+# A second job, to see how much of a supervisor is shared with the other one.
+(cd "$TMP" && api_cli submit sleep.sh --mem 64M >/dev/null 2>&1)
+RECORD2="$(find_supervisor "$SUPERVISOR_PID")" || fail "the second job did not start"
+read -r SUPERVISOR2_PID JOB2_PID <<<"$RECORD2"
+is_ours "$SUPERVISOR2_PID" "$TMP" || fail "process $SUPERVISOR2_PID is not this run's supervisor"
+sleep 3
+SUPERVISOR_DETAIL2="$(mem_detail "$SUPERVISOR_PID" || true)"
+SUPERVISOR2_DETAIL="$(mem_detail "$SUPERVISOR2_PID" || true)"
 
 mb() { awk -v kb="$1" 'BEGIN { printf "%.1f MB", kb / 1024 }'; }
 verdict() { [ "$1" -le "$2" ] && echo "met" || echo "MISSED"; }
@@ -213,4 +260,20 @@ fi
 printf '%-44s %7s ms   <= %s ms (%s)\n' "qjob status, mean of $STATUS_CALLS calls" \
     "$(awk -v us="$STATUS_US" 'BEGIN { printf "%.1f", us / 1000 }')" "$TARGET_STATUS_MS" \
     "$(verdict "$STATUS_US" "$((TARGET_STATUS_MS * 1000))")"
+
+detail_row() {
+    local label=$1 rss=$2 detail=$3
+    if [ -z "$detail" ]; then
+        printf '%-44s (smaps_rollup could not be read)\n' "$label" >&2
+        status=1
+        return
+    fi
+    read -r pss priv anon <<<"$detail"
+    printf '%-44s %9s %9s %9s %9s\n' "$label" "${rss:+$(mb "$rss")}" "$(mb "$pss")" "$(mb "$priv")" "$(mb "$anon")"
+}
+printf '\n%-44s %9s %9s %9s %9s\n' "Memory detail (smaps_rollup)" "RSS" "Pss" "private" "anonymous"
+detail_row "daemon, idle" "$DAEMON_KB" "$DAEMON_DETAIL"
+detail_row "supervisor, one job running" "$SUPERVISOR_KB" "$SUPERVISOR_DETAIL"
+detail_row "supervisor 1, two jobs running" "$(rss_kb "$SUPERVISOR_PID")" "$SUPERVISOR_DETAIL2"
+detail_row "supervisor 2, two jobs running" "$(rss_kb "$SUPERVISOR2_PID")" "$SUPERVISOR2_DETAIL"
 exit "$status"
