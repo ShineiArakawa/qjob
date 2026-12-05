@@ -540,7 +540,7 @@ qjob reservation show [NAME]
 
 The GPUs are named with `--gpu-ids`, or counted with `--gpus N`. Named IDs need not be consecutive, but a job inside can then use at most as many GPUs as the longest run of consecutive IDs. With `--gpus N`, qjob picks N consecutive managed GPU IDs that no reservation holds, and fixes them at creation. It prefers, in this order: the block that will be free soonest (one that is free now first, one without an estimate last), the block that spans the fewest NUMA nodes, the shortest run of unreserved IDs (best fit), a block at the end of a run, and the lowest ID. If no block is possible, the request is refused with the list of the reservations.
 
-`--name` names the reservation; the default is the owner's user name. A name has at most 64 characters, no control character, and is not `/`, `.` or `..`. `--member USER` adds a member besides the owner (repeat it for more). Owners and members must exist as OS users (an unknown one is refused with a 400), but need no token. An administrator can create a reservation for another user with `--owner USER`. The commands that take a `NAME` act, without it, on the reservation you belong to.
+`--name` names the reservation; the default is the owner's user name. A name has at most 64 characters and no control character, contains no `/` and is not `.` or `..`. `--member USER` adds a member besides the owner (repeat it for more). Owners and members must exist as OS users (an unknown one is refused with a 400), but need no token. An administrator can create a reservation for another user with `--owner USER`. The commands that take a `NAME` act, without it, on the reservation you belong to.
 
 `create` and `update` print the reservation as `show` does. In this example, a job of carol runs on GPU 0 and CPUs 0-3 of a host with 16 CPUs, GPU IDs 0-3 and 64 GB of memory, and alice, on a host whose local time is UTC+9, reserves GPUs 0 and 1 for herself and bob:
 
@@ -592,7 +592,7 @@ Users who are not administrators may ask for fewer CPUs or less memory than the 
 
 ### Deadlines
 
-Every reservation ends. Give exactly one of these options:
+A reservation needs an end: give exactly one of these options. Only administrators may make one without end, with `--forever`.
 
 | Option | End |
 | --- | --- |
@@ -700,6 +700,8 @@ qjob admin set-resources --reservation-max-gpus none --reservation-max-time none
 ```
 
 `--reservation-max-gpus N` is the most GPUs one reservation may hold; since a user can belong to only one reservation, it is also a limit per user. `--reservation-max-time DURATION` (written as for `--for`) is the longest a reservation may last, checked when it is created or changed: `--until` must be at most that far ahead, and `--for` at most that long. Switching the mode or changing a limit leaves the existing reservations as they are. The current mode and limits are on the last line of `qjob reservation list` and on the `Reservations` row of `qjob resources`.
+
+`self` mode assumes that the users trust each other: an owner can add any user as a member without asking, which moves that user's queued jobs into the reservation until they leave it with `qjob reservation leave`. When you enable `self` mode, set `--reservation-max-gpus` and `--reservation-max-time` too: without them, one user can reserve every GPU and renew the reservation without bound.
 
 ## Administrative Commands
 

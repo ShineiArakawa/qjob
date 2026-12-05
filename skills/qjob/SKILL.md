@@ -260,8 +260,8 @@ waits for more than its turn adds a `Waiting` row that says why:
 
 | `Waiting` | Meaning → what to do |
 | --- | --- |
-| `reservation is pending` | Its reservation waits for other users' jobs on its IDs to end; the job starts once it is active. `qjob reservation show` gives `Estimate : ready by <time> at the latest`, or `no estimate` when a job it waits for has no walltime. Nothing to fix; tell the user. |
-| `does not fit the reservation` | The job asks for more than its reservation holds (it was made smaller after submission). Cancel and resubmit smaller, or ask the user to have the reservation enlarged. |
+| `reservation is pending` | Its reservation waits for other users' jobs on its IDs to end; the job starts once it is active. Its `Estimate` line in `qjob reservation show` says `ready by <time> at the latest`, or `no estimate` when a job it waits for has no walltime. Nothing to fix; tell the user. |
+| `does not fit the reservation` | The job asks for more than its reservation holds: the reservation was made smaller after the job was submitted, or the job's user became a member after submitting it (it was checked against the whole node then). Cancel and resubmit smaller, or ask the user to have the reservation enlarged. |
 | `does not fit the shared pool` | The job asks for more than the reservations leave unreserved now. It starts when a reservation ends or shrinks; or cancel and resubmit smaller. |
 | no `Waiting` row | Ordinary queueing behind other jobs. |
 

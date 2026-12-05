@@ -364,9 +364,10 @@ $QJOB submit long.sh
 LONG=<id>
 ```
 
-自分のシェルで、次を実行します。
+自分のシェルで、このステップを始めた時刻を記録してから(ステップ 13 のジャーナルの確認は、この時刻から始めます。`STEP10` はこのシェルにだけあります)、デーモンを止めます。
 
 ```bash
+STEP10=$(date '+%Y-%m-%d %H:%M:%S')
 sudo "$QJOB" admin down
 systemctl is-active qjob.service qjob-jobs.service
 pgrep -u qjobsmoke -f 'sleep 900'
@@ -438,7 +439,7 @@ HOLD=<id>
 $QJOB status $HOLD
 ```
 
-期待される結果: `set-resources` は `Resources updated.` を表示します。`hold` は `running` です。その `GPUs` 行(`GPUs         : 1 (IDs g)`)の GPU ID と、CPU ID を控えます。
+期待される結果: `set-resources` は `Resources updated.` と、`Reservations  self-service (at most 1 GPU, at most 1h)` 行を含む資源の表を表示します。`hold` は `running` です。その `GPUs` 行(`GPUs         : 1 (IDs g)`)の GPU ID と、CPU ID を控えます。
 
 3 つ目の端末で qjobsmoke2 のシェルを開き、このステップの終わりまで開いたままにします。`G` に控えた GPU ID `g` を設定し、上限で拒否される要求を 3 つと、許される要求を 1 つ試します。
 
@@ -454,7 +455,7 @@ $QJOB reservation create --gpu-ids $G --forever
 $QJOB reservation create --gpu-ids $G --for 3m
 ```
 
-期待される結果: 最初の 3 つは終了ステータス 1 で終わり、それぞれ `error: Requested GPU count 2 exceeds the limit of 1 per reservation.`、`error: Requested duration 7200 s exceeds the limit of 3600 s per reservation.`、`error: Only administrators may make a reservation without end.` を表示します。4 つ目は `Created reservation qjobsmoke2` と予約の内容を表示します。内容は、`Status       : pending`、`GPUs         : g (1 in use, free: —)`、GPU `g` の分け前の CPU(NUMA ノードが 1 つのホストで `--cpus 8 --gpus 2` なら 4 つ)、`Until        : 3m after ready`、`Waiting for  :` 行、`Estimate     : ready by` 行です。`Waiting for  :` 行は、qjobsmoke のジョブ `hold` と、その GPU `g`、その CPU のうち予約に入っているものを示し、`ends by` にジョブの起動の 10 分後を示します。`Estimate     : ready by` も同じ時刻です。
+期待される結果: 最初の 3 つは終了ステータス 1 で終わり、それぞれ `error: Requested GPU count 2 exceeds the limit of 1 per reservation.`、`error: Requested duration 7200 s exceeds the limit of 3600 s per reservation.`、`error: Only administrators may make a reservation without end.` を表示します。4 つ目は `Created reservation qjobsmoke2` と予約の内容を表示します。内容は、`Status       : pending`、`GPUs         : g (1 in use, free: —)`、GPU `g` の分け前の CPU(NUMA ノードが 1 つのホストで `--cpus 8 --gpus 2` なら 4 つ)、`Until        : 3m after ready`、`Waiting for  :` 行、`Estimate     : ready by` 行です。`Waiting for  :` 行は、qjobsmoke のジョブ `$HOLD`(ID で示されます)と、その GPU `g`、その CPU のうち予約に入っているものを示し、`ends by` にジョブの起動の 10 分後を示します。`Estimate     : ready by` も同じ時刻です。
 
 引き続き qjobsmoke2 のシェルで、予約にジョブを投入します。
 
@@ -483,7 +484,7 @@ sleep 10
 $QJOB resources
 ```
 
-期待される結果: `resources` の最後に `SCOPE` の表が表示されます。表には、`shared` 行(もう一方の GPU と、予約されていない CPU)と、`qjobsmoke2` 行(GPU `g` とその CPU。使用中は `GPU 1/1`)があります。
+期待される結果: `resources` は `SCOPE` の表を表示します。表には、`shared` 行(もう一方の GPU と、予約されていない CPU)と、`qjobsmoke2` 行(GPU `g` とその CPU。使用中は `GPU 1/1`)があります。
 
 qjobsmoke2 のシェルで、次を実行します。
 
@@ -504,7 +505,7 @@ $QJOB status $RSV
 $QJOB cancel $RSV
 ```
 
-期待される結果: `No reservations.` と表示されます。ジョブは、キャンセルするまで `running` のままです(予約の終了は、そのジョブを止めません)。続いて、qjobsmoke2 のシェルで `exit` を実行して抜けます。`exit` は、必ずその端末でだけ実行してください。
+期待される結果: `No reservations.` と、続いて `Mode: self (at most 1 GPU, at most 1h per reservation)` が表示されます。ジョブは、キャンセルするまで `running` のままです(予約の終了は、そのジョブを止めません)。続いて、qjobsmoke2 のシェルで `exit` を実行して抜けます。`exit` は、必ずその端末でだけ実行してください。
 
 自分のシェルで、このステップの開始以降のデーモンのジャーナルを読みます。
 
@@ -522,10 +523,10 @@ sudo journalctl -u qjob --since "$STEP12" --no-pager | grep ERROR || echo "no ER
 ```bash
 busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager RemoveIPC
 cat /etc/systemd/logind.conf.d/50-qjob.conf
-sudo journalctl -u qjob --since "10 min ago" --no-pager | grep -i RemoveIPC || echo "no RemoveIPC warning"
+sudo journalctl -u qjob --since "$STEP10" --no-pager | grep -i RemoveIPC || echo "no RemoveIPC warning"
 ```
 
-期待される結果: `b false` と表示されます。ファイルには `[Login]` と `RemoveIPC=no` があります。ジャーナルに `RemoveIPC` の警告はありません(実効値がまだ `yes` だと、デーモンは起動時に警告を出します)。
+期待される結果: `b false` と表示されます。ファイルには `[Login]` と `RemoveIPC=no` があります。ステップ 10 以降のジャーナルに `RemoveIPC` の警告はありません。ステップ 10 の `admin up` で、デーモンは 2 回起動しています(実効値がまだ `yes` だと、デーモンは起動時に警告を出します)。
 
 ### 14. 投入者がログアウトしてもジョブが生き残る
 

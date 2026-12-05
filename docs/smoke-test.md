@@ -364,9 +364,10 @@ $QJOB submit long.sh
 LONG=<id>
 ```
 
-In your shell:
+In your shell, note when this step starts (step 13 reads the journal from there; `STEP10` exists only in this shell), then stop the daemon:
 
 ```bash
+STEP10=$(date '+%Y-%m-%d %H:%M:%S')
 sudo "$QJOB" admin down
 systemctl is-active qjob.service qjob-jobs.service
 pgrep -u qjobsmoke -f 'sleep 900'
@@ -438,7 +439,7 @@ HOLD=<id>
 $QJOB status $HOLD
 ```
 
-Expected: `set-resources` prints `Resources updated.`; `hold` is `running`. Note the GPU ID of its `GPUs` line (`GPUs         : 1 (IDs g)`) and its CPU IDs.
+Expected: `set-resources` prints `Resources updated.` and the resources with the row `Reservations  self-service (at most 1 GPU, at most 1h)`; `hold` is `running`. Note the GPU ID of its `GPUs` line (`GPUs         : 1 (IDs g)`) and its CPU IDs.
 
 Open a shell for qjobsmoke2 in a third terminal; keep it until the end of this step. Set `G` to the GPU ID `g` you noted, then try three requests that the limits refuse, and one that they allow:
 
@@ -454,7 +455,7 @@ $QJOB reservation create --gpu-ids $G --forever
 $QJOB reservation create --gpu-ids $G --for 3m
 ```
 
-Expected: the first three exit with status 1 and print `error: Requested GPU count 2 exceeds the limit of 1 per reservation.`, `error: Requested duration 7200 s exceeds the limit of 3600 s per reservation.` and `error: Only administrators may make a reservation without end.` The fourth prints `Created reservation qjobsmoke2` and the reservation: `Status       : pending`, `GPUs         : g (1 in use, free: —)`, the CPUs of GPU `g`'s share (with `--cpus 8 --gpus 2` on a host with one NUMA node, four of them), `Until        : 3m after ready`, a `Waiting for  :` line that names the job `hold` of qjobsmoke, its GPU `g` and those of its CPUs that are in the reservation, and `ends by` ten minutes after its start, and `Estimate     : ready by` the same time.
+Expected: the first three exit with status 1 and print `error: Requested GPU count 2 exceeds the limit of 1 per reservation.`, `error: Requested duration 7200 s exceeds the limit of 3600 s per reservation.` and `error: Only administrators may make a reservation without end.` The fourth prints `Created reservation qjobsmoke2` and the reservation: `Status       : pending`, `GPUs         : g (1 in use, free: —)`, the CPUs of GPU `g`'s share (with `--cpus 8 --gpus 2` on a host with one NUMA node, four of them), `Until        : 3m after ready`, a `Waiting for  :` line that names the job `$HOLD` of qjobsmoke by its ID, its GPU `g` and those of its CPUs that are in the reservation, and `ends by` ten minutes after its start, and `Estimate     : ready by` the same time.
 
 Still in qjobsmoke2's shell, submit a job into the reservation:
 
@@ -483,7 +484,7 @@ sleep 10
 $QJOB resources
 ```
 
-Expected: `resources` ends with a `SCOPE` table with a `shared` row (the other GPU and the CPUs that are not reserved) and a `qjobsmoke2` row (GPU `g`, its CPUs, `GPU 1/1` in use).
+Expected: `resources` shows a `SCOPE` table with a `shared` row (the other GPU and the CPUs that are not reserved) and a `qjobsmoke2` row (GPU `g`, its CPUs, `GPU 1/1` in use).
 
 In qjobsmoke2's shell:
 
@@ -504,7 +505,7 @@ $QJOB status $RSV
 $QJOB cancel $RSV
 ```
 
-Expected: `No reservations.`; the job is still `running` (the end of a reservation does not stop its jobs) until it is cancelled. Then leave qjobsmoke2's shell: type `exit` in that terminal only.
+Expected: `No reservations.`, then `Mode: self (at most 1 GPU, at most 1h per reservation)`; the job is still `running` (the end of a reservation does not stop its jobs) until it is cancelled. Then leave qjobsmoke2's shell: type `exit` in that terminal only.
 
 In your shell, read the daemon's journal from the start of this step on:
 
@@ -522,10 +523,10 @@ In your shell:
 ```bash
 busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager RemoveIPC
 cat /etc/systemd/logind.conf.d/50-qjob.conf
-sudo journalctl -u qjob --since "10 min ago" --no-pager | grep -i RemoveIPC || echo "no RemoveIPC warning"
+sudo journalctl -u qjob --since "$STEP10" --no-pager | grep -i RemoveIPC || echo "no RemoveIPC warning"
 ```
 
-Expected: `b false`; the file contains `[Login]` and `RemoveIPC=no`; no `RemoveIPC` warning in the journal (the daemon warns at start-up when the effective value is still `yes`).
+Expected: `b false`; the file contains `[Login]` and `RemoveIPC=no`; no `RemoveIPC` warning in the journal since step 10, whose `admin up` started the daemon twice (the daemon warns at start-up when the effective value is still `yes`).
 
 ### 14. A job survives the logout of its submitter
 
