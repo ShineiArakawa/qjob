@@ -122,10 +122,21 @@ pub struct EngineDeps {
     pub poll_interval: Duration,
 }
 
+/// Pause before a failed wait for a supervisor is reported, so that a lasting failure cannot spin.
+const FAILED_WAIT_PAUSE: Duration = Duration::from_secs(1);
+
+/// A supervisor that a thread waits for.
+struct Supervisor {
+    /// Shared with the waiting thread.
+    pidfd: Arc<OwnedFd>,
+    /// Set when the supervisor is this process's child, so that it gets reaped.
+    child: Option<Child>,
+}
+
 /// Where a job the engine answers for stands.
 enum Watch {
-    /// The supervisor runs; its pidfd is shared with the thread that waits for its exit.
-    Running(Arc<OwnedFd>),
+    /// The supervisor runs and a thread waits for its exit.
+    Running(Supervisor),
     /// The supervisor has exited and its outcome still has to be recorded.
     Pending,
 }
@@ -136,6 +147,8 @@ pub struct Engine {
     handle: EngineHandle,
     rx: mpsc::UnboundedReceiver<Event>,
     watched: HashMap<JobId, Watch>,
+    /// Supervisors started here that no thread waits for; reaped once they exit.
+    strays: Vec<Child>,
 }
 
 impl Engine {
@@ -147,6 +160,7 @@ impl Engine {
             handle,
             rx,
             watched: HashMap::new(),
+            strays: Vec::new(),
         }
     }
 
@@ -180,11 +194,11 @@ impl Engine {
 
     /// Sends SIGTERM to the supervisor of `id`; does nothing if none is running.
     pub fn cancel(&self, id: &JobId) {
-        let Some(Watch::Running(pidfd)) = self.watched.get(id) else {
+        let Some(Watch::Running(supervisor)) = self.watched.get(id) else {
             debug!(job = %id, "no running supervisor to cancel");
             return;
         };
-        match pidfd_send_signal(pidfd.as_fd(), nix::libc::SIGTERM) {
+        match pidfd_send_signal(supervisor.pidfd.as_fd(), nix::libc::SIGTERM) {
             Ok(()) => info!(job = %id, "sent SIGTERM to the supervisor"),
             Err(error) if error.raw_os_error() == Some(nix::libc::ESRCH) => {
                 debug!(job = %id, "the supervisor has already exited");
@@ -225,43 +239,80 @@ impl Engine {
     /// Watches a supervisor until it exits, then queues [`Event::SupervisorExited`].
     ///
     /// `child` is given when the supervisor is this process's child, so that it gets reaped.
-    /// The wait runs on a thread of its own: registering a raw descriptor with tokio's reactor
-    /// needs `unsafe`, and a blocking-pool task would hold up the runtime's shutdown.
     fn watch(&mut self, id: &JobId, pidfd: OwnedFd, child: Option<Child>) {
-        let pidfd = Arc::new(pidfd);
-        self.watched
-            .insert(id.clone(), Watch::Running(Arc::clone(&pidfd)));
+        let supervisor = Supervisor {
+            pidfd: Arc::new(pidfd),
+            child,
+        };
+        self.start_watcher(id, supervisor);
+    }
+
+    /// Starts a thread that waits for the supervisor; the job is watched only if the thread runs.
+    ///
+    /// The wait runs on a thread of its own: registering a raw descriptor with tokio's reactor
+    /// needs `unsafe`, and a blocking-pool task would hold up the runtime's shutdown. A job
+    /// whose thread cannot start is left to the next [`Engine::reconcile`].
+    fn start_watcher(&mut self, id: &JobId, supervisor: Supervisor) {
+        let pidfd = Arc::clone(&supervisor.pidfd);
         let handle = self.handle.clone();
         let job = id.clone();
         let spawned = thread::Builder::new()
             .name("qjob-watch".into())
-            .spawn(move || wait_for_exit(job, &pidfd, child, &handle));
-        if let Err(error) = spawned {
-            error!(job = %id, "cannot watch the supervisor: {error}");
+            .spawn(move || wait_for_exit(&job, &pidfd, &handle));
+        match spawned {
+            Ok(_) => {
+                self.watched.insert(id.clone(), Watch::Running(supervisor));
+            }
+            Err(error) => {
+                error!(job = %id, "cannot watch the supervisor, trying again later: {error}");
+                self.watched.remove(id);
+                self.strays.extend(supervisor.child);
+            }
         }
+    }
+
+    /// Reaps the unwatched supervisors that have exited.
+    fn reap_strays(&mut self) {
+        self.strays
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
     }
 }
 
-/// Blocks until the supervisor behind `pidfd` exits, reaps `child` and tells the engine.
-fn wait_for_exit(id: JobId, pidfd: &OwnedFd, child: Option<Child>, handle: &EngineHandle) {
+/// Blocks until the supervisor behind `pidfd` exits, then tells the engine.
+///
+/// A failed wait is reported too, after a pause, so that the engine looks at the job again.
+fn wait_for_exit(id: &JobId, pidfd: &OwnedFd, handle: &EngineHandle) {
     loop {
         let mut fds = [PollFd::new(pidfd.as_fd(), PollFlags::POLLIN)];
         match poll(&mut fds, PollTimeout::NONE) {
             Ok(_) => break,
             Err(Errno::EINTR) => {}
             Err(error) => {
-                error!(job = %id, "stopped watching the supervisor: {error}");
-                return;
+                error!(job = %id, "cannot wait for the supervisor: {error}");
+                thread::sleep(FAILED_WAIT_PAUSE);
+                break;
             }
         }
     }
-    if let Some(mut child) = child {
-        match child.wait() {
-            Ok(status) => debug!(job = %id, %status, "supervisor exited"),
-            Err(error) => warn!(job = %id, "cannot reap the supervisor: {error}"),
-        }
+    handle.send(Event::SupervisorExited(id.clone()));
+}
+
+/// Whether the process behind `pidfd` has exited, without waiting.
+fn has_exited(pidfd: &OwnedFd) -> nix::Result<bool> {
+    let mut fds = [PollFd::new(pidfd.as_fd(), PollFlags::POLLIN)];
+    Ok(poll(&mut fds, PollTimeout::ZERO)? > 0)
+}
+
+/// Reaps a supervisor that has exited, if it is this process's child.
+async fn reap(id: &JobId, child: Option<Child>) {
+    let Some(mut child) = child else {
+        return;
+    };
+    match tokio::task::spawn_blocking(move || child.wait()).await {
+        Ok(Ok(status)) => debug!(job = %id, %status, "supervisor exited"),
+        Ok(Err(error)) => warn!(job = %id, "cannot reap the supervisor: {error}"),
+        Err(error) => warn!(job = %id, "reaping the supervisor failed: {error}"),
     }
-    handle.send(Event::SupervisorExited(id));
 }
 
 #[cfg(test)]

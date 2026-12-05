@@ -13,7 +13,7 @@ use qjob_supervisor::protocol::{EndReason, JobResult, LOG_FILE, RESULT_FILE, rea
 use tracing::{debug, info, warn};
 
 use super::reconcile::EMPTY_WAIT;
-use super::{Engine, Watch};
+use super::{Engine, Watch, has_exited, reap};
 
 /// How much of the end of `supervisor.log` goes to the daemon's log for a lost or unstartable job.
 const LOG_TAIL_BYTES: u64 = 2048;
@@ -61,23 +61,39 @@ pub fn decide(db_status: JobStatus, result: Option<&JobResult>) -> Outcome {
 impl Engine {
     /// Records the outcome of a job whose supervisor has exited, then wakes the engine.
     ///
-    /// An unreadable `result.json` counts as none. Without a result, the processes the job left
-    /// are stopped first; if they cannot be, the job stays active in the database and is left to
+    /// A watched supervisor that still runs is watched again instead. A `result.json` that is
+    /// not valid JSON counts as none. Without a result, the processes the job left are stopped
+    /// first; if they cannot be, the job stays active in the database and is left to
     /// [`Engine::reconcile`]. A job finalised elsewhere is only cleaned up.
     ///
     /// # Errors
     ///
-    /// Fails when the database cannot be read or written. The job directory is then kept and
-    /// the job waits for [`Engine::retry_pending`].
+    /// Fails when `result.json` cannot be read or the database cannot be read or written. The
+    /// job directory is then kept and the job waits for [`Engine::retry_pending`].
     pub async fn collect(&mut self, id: &JobId) -> anyhow::Result<()> {
         self.collect_by(id, Instant::now() + EMPTY_WAIT).await
     }
 
     /// [`Engine::collect`], waiting for a lost job's cgroup to empty until `deadline` at most.
     pub(super) async fn collect_by(&mut self, id: &JobId, deadline: Instant) -> anyhow::Result<()> {
+        if let Some(Watch::Running(supervisor)) = self.watched.remove(id) {
+            match has_exited(&supervisor.pidfd) {
+                Ok(true) => reap(id, supervisor.child).await,
+                Ok(false) => {
+                    warn!(job = %id, "the supervisor still runs; watching it again");
+                    self.start_watcher(id, supervisor);
+                    return Ok(());
+                }
+                Err(error) => {
+                    warn!(job = %id, "cannot tell whether the supervisor runs: {error}");
+                    self.strays.extend(supervisor.child);
+                    return Ok(());
+                }
+            }
+        }
         self.watched.insert(id.clone(), Watch::Pending);
         let dir = self.job_dir(id);
-        let result = read_result(id, &dir).await;
+        let result = read_result(id, &dir).await?;
         if result.is_none() && !self.stop_lost(id, &dir, deadline).await {
             warn!(
                 job = %id,
@@ -135,17 +151,19 @@ impl Engine {
     }
 }
 
-/// Reads `result.json`; a missing or unreadable one is `None`.
-async fn read_result(id: &JobId, dir: &Path) -> Option<JobResult> {
+/// Reads `result.json`; a missing one, or one that is not valid JSON, is `None`.
+async fn read_result(id: &JobId, dir: &Path) -> anyhow::Result<Option<JobResult>> {
     let dir = dir.to_owned();
     let read = tokio::task::spawn_blocking(move || read_json::<JobResult>(&dir, RESULT_FILE))
         .await
-        .map_err(io::Error::other)
-        .and_then(|read| read);
-    read.unwrap_or_else(|error| {
-        warn!(job = %id, "ignoring {RESULT_FILE}: {error}");
-        None
-    })
+        .with_context(|| format!("reading {RESULT_FILE}"))?;
+    match read {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            warn!(job = %id, "ignoring {RESULT_FILE}: {error}");
+            Ok(None)
+        }
+        read => read.with_context(|| format!("reading {RESULT_FILE}")),
+    }
 }
 
 /// Copies the end of the supervisor's log into the daemon's log.

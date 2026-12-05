@@ -639,3 +639,57 @@ async fn repeated_exit_is_ignored(pool: PgPool) {
         JobStatus::Done
     );
 }
+
+#[sqlx::test(migrations = false)]
+async fn unreadable_result_is_retried(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut engine, _handle) = engine(&pool, tmp.path(), Behavior::Exit(0));
+    let job = running_job(&pool, tmp.path(), |_| {}).await;
+    let dir = engine.job_dir(&job.id);
+    // A directory in its place makes the read fail (EISDIR), as a passing I/O error would.
+    fs::create_dir_all(dir.join(RESULT_FILE)).unwrap();
+
+    assert!(engine.collect(&job.id).await.is_err());
+    assert_eq!(engine.watched(), slice::from_ref(&job.id));
+    assert!(dir.join(RESULT_FILE).is_dir());
+    let row = get_job(&pool, &job.id).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Running);
+
+    fs::remove_dir(dir.join(RESULT_FILE)).unwrap();
+    write_success(&dir);
+    engine.retry_pending().await;
+    assert_eq!(engine.watched(), Vec::<JobId>::new());
+    assert!(!dir.exists());
+    let row = get_job(&pool, &job.id).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Done);
+    assert_eq!(row.finished_at, Some(finished_at()));
+}
+
+#[sqlx::test(migrations = false)]
+async fn exit_report_for_a_live_supervisor_watches_again(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let job = running_job(&pool, tmp.path(), |_| {}).await;
+    engine.launch(&job).await.unwrap();
+    let dir = engine.job_dir(&job.id);
+    let live = Live::wait(&fake_dir(tmp.path()), job.id.as_str()).await;
+
+    // What the engine does when a watcher whose wait failed reports an exit.
+    engine.collect(&job.id).await.unwrap();
+    assert_eq!(engine.watched(), slice::from_ref(&job.id));
+    let row = get_job(&pool, &job.id).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Running);
+    assert!(dir.exists());
+    assert!(live.is_alive());
+
+    let run = tokio::spawn(engine.run());
+    live.terminate();
+    let row = wait_finished(&pool, &job.id).await;
+    stop(&handle, run).await;
+    assert_eq!(row.status, JobStatus::Failed);
+    assert_eq!(row.fail_reason, Some(FailReason::Terminated));
+    assert_eq!(row.exit_code, Some(-15));
+    assert!(!dir.exists());
+}

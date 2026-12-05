@@ -3,13 +3,12 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use nix::errno::Errno;
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpgrp, getpid};
 use qjob_core::job::{JobId, JobStatus};
@@ -20,9 +19,9 @@ use qjob_supervisor::procfs::{boot_id, process_start_time};
 use qjob_supervisor::protocol::{SUPERVISOR_FILE, SupervisorRecord, read_json};
 use tracing::{info, warn};
 
-use super::{CgroupRoot, Engine};
+use super::{CgroupRoot, Engine, has_exited};
 
-/// How long one pass waits in all for killed cgroups to empty.
+/// Time from the start of a pass (or a collect) within which killed cgroups must empty.
 pub(super) const EMPTY_WAIT: Duration = Duration::from_secs(2);
 
 impl Engine {
@@ -30,14 +29,18 @@ impl Engine {
     ///
     /// A live supervisor is watched again, and sent SIGTERM again if its job is cancelling; the
     /// other jobs are collected. Jobs already watched are left alone, so a pass may run at any
-    /// time. Job directories and job cgroups of jobs that are not active are then removed.
-    /// One pass waits at most two seconds in all for cgroups to empty; a group still populated
-    /// after that is left for the next pass.
+    /// time. Job directories and job cgroups of jobs that are not active are then removed, and
+    /// exited supervisors that no thread waited for are reaped.
+    ///
+    /// The waits for killed cgroups to empty share one two-second deadline per pass; after it, a
+    /// group is checked once and, if still populated, left for the next pass. Removing a group
+    /// that has emptied may still retry briefly while it is busy.
     ///
     /// # Errors
     ///
     /// Fails when the active jobs cannot be read; problems with single jobs are logged.
     pub async fn reconcile(&mut self) -> anyhow::Result<()> {
+        self.reap_strays();
         let active = active_jobs(&self.deps.pool)
             .await
             .context("reading the active jobs")?;
@@ -87,16 +90,27 @@ impl Engine {
     }
 
     /// Stops what a job without supervisor and result left running; `true` once nothing is left.
+    ///
+    /// Without a cgroup, the job process comes from `supervisor.json`. A missing one, or one
+    /// that is not valid JSON, names none; one that cannot be read now gives `false`.
     pub(super) async fn stop_lost(&self, id: &JobId, dir: &Path, deadline: Instant) -> bool {
         let cgroup = self.deps.cgroup.as_ref().map(|root| root.path.clone());
         let (id, dir) = (id.clone(), dir.to_owned());
         tokio::task::spawn_blocking(move || {
-            let record =
-                read_json::<SupervisorRecord>(&dir, SUPERVISOR_FILE).unwrap_or_else(|error| {
+            if let Some(root) = cgroup {
+                return stop_group(&root, &id, deadline);
+            }
+            match read_json::<SupervisorRecord>(&dir, SUPERVISOR_FILE) {
+                Ok(record) => record.is_none_or(|record| kill_job_group(&id, &record)),
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     warn!(job = %id, "ignoring {SUPERVISOR_FILE}: {error}");
-                    None
-                });
-            stop_leftovers_by(cgroup.as_deref(), &id, record.as_ref(), deadline)
+                    true
+                }
+                Err(error) => {
+                    warn!(job = %id, "cannot read {SUPERVISOR_FILE}: {error}");
+                    false
+                }
+            }
         })
         .await
         .unwrap_or_else(|error| {
@@ -129,20 +143,9 @@ pub fn stop_leftovers(
     job_id: &JobId,
     record: Option<&SupervisorRecord>,
 ) -> bool {
-    let root = cgroup.map(|root| root.path.as_path());
-    stop_leftovers_by(root, job_id, record, Instant::now() + EMPTY_WAIT)
-}
-
-/// [`stop_leftovers`], waiting for the cgroup to empty until `deadline` at most.
-fn stop_leftovers_by(
-    cgroup: Option<&Path>,
-    id: &JobId,
-    record: Option<&SupervisorRecord>,
-    deadline: Instant,
-) -> bool {
     match (cgroup, record) {
-        (Some(root), _) => stop_group(root, id, deadline),
-        (None, Some(record)) => kill_job_group(id, record),
+        (Some(root), _) => stop_group(&root.path, job_id, Instant::now() + EMPTY_WAIT),
+        (None, Some(record)) => kill_job_group(job_id, record),
         (None, None) => true,
     }
 }
@@ -194,10 +197,9 @@ fn identify(pid: u32, start_time: u64, boot: &str) -> Liveness {
         Ok(None) => return Liveness::Gone("it has exited"),
         Err(error) => return Liveness::Unknown(error),
     }
-    let mut fds = [PollFd::new(pidfd.as_fd(), PollFlags::POLLIN)];
-    match poll(&mut fds, PollTimeout::ZERO) {
-        Ok(0) => Liveness::Alive(pidfd),
-        Ok(_) => Liveness::Gone("it has exited"),
+    match has_exited(&pidfd) {
+        Ok(false) => Liveness::Alive(pidfd),
+        Ok(true) => Liveness::Gone("it has exited"),
         Err(errno) => Liveness::Unknown(errno.into()),
     }
 }
@@ -328,9 +330,11 @@ fn job_dirs(jobs: &Path) -> Vec<JobId> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsFd;
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
 
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use qjob_supervisor::cgroup::Controllers;
 
     use super::*;

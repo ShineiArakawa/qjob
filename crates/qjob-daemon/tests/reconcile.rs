@@ -363,6 +363,9 @@ async fn result_wins_over_dead_supervisor_race(pool: PgPool) {
     let mut process = Sleeper::start();
     let mut record = process.as_supervisor();
     record.start_time += 1;
+    // The job process is live and identifiable: only the result keeps it from being stopped.
+    record.job_pid = Some(process.pid());
+    record.job_start_time = Some(process.start_time());
     let dir = job_dir_with(&engine, &job.id, &record);
     write_result(&dir, 0);
 
@@ -372,7 +375,40 @@ async fn result_wins_over_dead_supervisor_race(pool: PgPool) {
     assert_eq!(row.status, JobStatus::Done);
     assert_eq!(row.finished_at, Some(finished_at()));
     assert!(!dir.exists());
+    settle().await;
     assert!(process.is_running());
+}
+
+#[sqlx::test(migrations = false)]
+async fn unreadable_supervisor_record_keeps_the_job(pool: PgPool) {
+    let (tmp, mut engine, _handle) = setup(&pool).await;
+    let job = running_job(&pool, tmp.path(), |_| {}).await;
+    let dir = engine.job_dir(&job.id);
+    // A directory in its place makes the read fail (EISDIR), as a passing I/O error would.
+    fs::create_dir_all(dir.join(SUPERVISOR_FILE)).unwrap();
+
+    // After an exit event: without the record, the job's processes cannot be found.
+    engine.collect(&job.id).await.unwrap();
+    assert_eq!(row(&pool, &job.id).await.status, JobStatus::Running);
+    assert!(dir.join(SUPERVISOR_FILE).is_dir());
+    assert_eq!(engine.watched(), Vec::<JobId>::new());
+
+    // Reconciliation cannot tell whether the supervisor runs and leaves the job alone.
+    engine.reconcile().await.unwrap();
+    assert_eq!(row(&pool, &job.id).await.status, JobStatus::Running);
+    assert!(dir.join(SUPERVISOR_FILE).is_dir());
+
+    let mut process = Sleeper::start();
+    let mut record = dead_supervisor();
+    record.job_pid = Some(process.pid());
+    record.job_start_time = Some(process.start_time());
+    fs::remove_dir(dir.join(SUPERVISOR_FILE)).unwrap();
+    write_json(&dir, SUPERVISOR_FILE, &record).unwrap();
+    engine.reconcile().await.unwrap();
+
+    assert_lost(&row(&pool, &job.id).await);
+    assert!(!dir.exists());
+    assert_eq!(process.ended_by().await, Some(9));
 }
 
 #[sqlx::test(migrations = false)]
@@ -572,7 +608,7 @@ async fn stubborn_cgroups_share_one_wait(pool: PgPool) {
         assert!(killed(group), "{}", group.display());
     }
     assert_eq!(active_jobs(&pool).await.unwrap().len(), 2);
-    // One pass waits about two seconds in all, not two seconds per group.
+    // One pass waits about two seconds in all; a wait per group would take about six.
     assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
 }
