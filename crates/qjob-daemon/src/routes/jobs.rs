@@ -1,16 +1,18 @@
 //! Job submission, listing, lookup, cancellation and log tails.
 
+use std::io::Read;
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use jiff::Timestamp;
+use nix::errno::Errno;
 use qjob_api::job::{
     JobListQuery, JobListResponse, JobLogQuery, JobLogResponse, JobResponse, JobSubmitRequest,
     MAX_JOB_LIST_LIMIT, MAX_LOG_MAX_BYTES,
 };
 use qjob_api::problem::Problem;
-use qjob_core::directive::{DirectiveError, parse_script};
+use qjob_core::directive::{DirectiveError, parse_text, script_not_found, script_read_error};
 use qjob_core::gpu_blocks::max_contiguous_run;
 use qjob_core::job::{JobId, JobStatus};
 use qjob_core::units::py_repr;
@@ -25,7 +27,7 @@ use crate::auth::CurrentUser;
 use crate::error::ApiError;
 use crate::extract::{Json, Path, Query};
 use crate::jobenv::lookup_user;
-use crate::logs::{LogError, job_response, read_tail};
+use crate::logs::{LogError, job_response, open_guarded, read_tail};
 use crate::state::AppState;
 
 /// Primary-key collisions tolerated before giving up; a fresh ID is drawn each time.
@@ -43,6 +45,45 @@ async fn blocking<T: Send + 'static>(
     spawn_blocking(work)
         .await
         .map_err(|e| ApiError::Internal(e.into()))
+}
+
+/// Most of a script that is read; `#QJOB` lines sit in its leading block.
+const SCRIPT_HEAD_BYTES: u64 = 1 << 20;
+
+/// Reads the head of the script at `path` as the daemon, which may be root.
+///
+/// The open never blocks and only a regular file is read, so a FIFO or a device cannot pin a
+/// thread or fill memory. Symbolic links are followed. Errors read like `parse_script`'s.
+fn read_script_head(path: &FsPath) -> Result<String, DirectiveError> {
+    let mut file = match open_guarded(path, true) {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(nix::libc::ENOENT | nix::libc::ENOTDIR)
+            ) =>
+        {
+            return Err(script_not_found(path));
+        }
+        Err(e) => return Err(script_read_error(path, &e)),
+    };
+    let meta = file.metadata().map_err(|e| script_read_error(path, &e))?;
+    if meta.is_dir() {
+        let is_dir = std::io::Error::from_raw_os_error(nix::libc::EISDIR);
+        return Err(script_read_error(path, &is_dir));
+    }
+    if !meta.is_file() {
+        return Err(DirectiveError::NotFound(format!(
+            "Script is not a regular file: {}",
+            path.display()
+        )));
+    }
+    let mut head = Vec::new();
+    file.by_ref()
+        .take(SCRIPT_HEAD_BYTES)
+        .read_to_end(&mut head)
+        .map_err(|e| script_read_error(path, &e))?;
+    Ok(String::from_utf8_lossy(&head).into_owned())
 }
 
 /// Submit a job
@@ -71,7 +112,8 @@ pub(super) async fn submit_job(
     let script = PathBuf::from(&request.script_path);
     let overrides = request.overrides;
     let (mut directives, script) = blocking(move || {
-        let directives = parse_script(&script, &overrides)?;
+        let text = read_script_head(&script)?;
+        let directives = parse_text(&text, &overrides)?;
         let resolved = script.canonicalize().unwrap_or(script);
         Ok((directives, resolved))
     })
@@ -274,8 +316,8 @@ pub(super) async fn list(
     }
     let offset = i64::try_from(query.offset)
         .map_err(|_| ApiError::Unprocessable("offset is too large.".to_owned()))?;
-    let states = query.state.as_deref().map(parse_states).transpose()?;
     let sort = parse_sort(&query.sort)?;
+    let states = query.state.as_deref().map(parse_states).transpose()?;
     let filter_user = if user.admin {
         query.user
     } else if query.all_users {
@@ -455,20 +497,27 @@ pub(super) async fn get_log(
     }))
 }
 
-/// Reads a log as the job's user.
+/// Reads a log, which must belong to the job's user (no account: refused).
 ///
 /// A file that does not exist yet is a note in the content, as in the Python server; a link or
 /// other non-regular file is 404, and a file of another owner 403.
 async fn read_log(path: String, username: String, max_bytes: u64) -> Result<String, ApiError> {
     blocking(move || {
-        let owner = lookup_user(&username).ok().map(|u| u.uid);
+        let Some(owner) = account_uid(&username)? else {
+            tracing::warn!("refusing the log of a job whose user {username:?} has no account");
+            return Err(ApiError::Forbidden("Access denied.".to_owned()));
+        };
         match read_tail(FsPath::new(&path), owner, max_bytes) {
             Ok(text) => Ok(text),
             Err(LogError::NotFound(shown)) => {
-                if matches!(
+                let absent = matches!(
                     std::fs::symlink_metadata(&path),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
-                ) {
+                    Err(e) if matches!(
+                        e.raw_os_error(),
+                        Some(nix::libc::ENOENT | nix::libc::ENOTDIR)
+                    )
+                );
+                if absent {
                     Ok(format!("Log file not found: {shown}"))
                 } else {
                     Err(ApiError::NotFound(format!("Log file not found: {shown}")))
@@ -479,4 +528,19 @@ async fn read_log(path: String, username: String, max_bytes: u64) -> Result<Stri
         }
     })
     .await?
+}
+
+/// The uid of `name`; `None` when there is no such account, an error when the lookup fails.
+fn account_uid(name: &str) -> Result<Option<u32>, ApiError> {
+    if name.is_empty() || name.contains(['/', '\0']) {
+        return Ok(None);
+    }
+    match nix::unistd::User::from_name(name) {
+        Ok(user) => Ok(user.map(|u| u.uid.as_raw())),
+        // POSIX lets getpwnam_r report an absent user with these instead of a null result.
+        Err(Errno::ENOENT | Errno::ESRCH | Errno::EBADF | Errno::EPERM) => Ok(None),
+        Err(e) => Err(ApiError::Internal(
+            anyhow::Error::new(e).context("looking up the job's user"),
+        )),
+    }
 }

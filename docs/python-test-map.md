@@ -249,21 +249,6 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_runner.py::TestDbTransitions::test_mark_finished_cancelled_preserves_cancelled` | `qjob-daemon/tests/engine.rs::job_finalised_elsewhere_is_left_alone` | The row is set to `cancelled` before the result is collected; it stays `cancelled` and the job directory is removed |
 | `tests/test_runner.py::TestDbTransitions::test_mark_failed_sets_status` | `qjob-daemon/tests/engine.rs::unknown_user_is_spawn_failure` | Records `failed` with reason `spawn`; `unwritable_state_dir_is_spawn_failure` covers another start failure |
 | `tests/test_runner.py::TestDbTransitions::test_mark_failed_releases_pool_resources` | `qjob-daemon/tests/engine.rs::unknown_user_is_spawn_failure` | No resource pool: the test asserts that `active_jobs` is empty after the failed start |
-
-## Python test counts
-
-| ファイル | 件数 |
-| --- | --- |
-| test_api | 89 |
-| test_parser | 53 |
-| test_scheduling | 52 |
-| test_runner | 42 |
-| test_scheduler | 38 |
-| test_models_database | 37 |
-| test_dashboard | 36 |
-| test_gpu_blocks | 22 |
-| test_cli_resources | 8 |
-| 計 | 377 |
 | `tests/test_api.py::TestSubmitJob::test_returns_201` | `qjob-daemon/tests/api_jobs.rs::submit_returns_201` |  |
 | `tests/test_api.py::TestSubmitJob::test_response_contains_id` | `qjob-daemon/tests/api_jobs.rs::submit_returns_201` | Asserts `id` is present in the same test |
 | `tests/test_api.py::TestSubmitJob::test_status_is_queued` | `qjob-daemon/tests/api_jobs.rs::submit_returns_201` | Asserts `status` is `queued` in the same test |
@@ -319,3 +304,18 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_api.py::TestGetLog::test_log_response_is_limited_to_tail` | `qjob-daemon/tests/api_jobs.rs::log_is_limited_to_the_tail` | Asserts the exact truncation prefix |
 | `tests/test_api.py::TestGetLog::test_invalid_max_bytes_returns_422` | `qjob-daemon/tests/api_jobs.rs::log_out_of_range_max_bytes_returns_422` | Only the status is asserted; Pydantic worded the Python `detail` |
 | `tests/test_api.py::TestGetLog::test_response_contains_stream_field` | `qjob-daemon/tests/api_jobs.rs::log_without_a_path_says_not_yet_available` | Asserts `stream` and `job_id` in the same test |
+
+## Python test counts
+
+| ファイル | 件数 |
+| --- | --- |
+| test_api | 89 |
+| test_parser | 53 |
+| test_scheduling | 52 |
+| test_runner | 42 |
+| test_scheduler | 38 |
+| test_models_database | 37 |
+| test_dashboard | 36 |
+| test_gpu_blocks | 22 |
+| test_cli_resources | 8 |
+| 計 | 377 |

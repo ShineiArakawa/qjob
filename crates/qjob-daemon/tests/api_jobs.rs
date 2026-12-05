@@ -1014,10 +1014,24 @@ async fn admin_can_cancel_any_job(pool: PgPool) {
 
 // TestGetLog
 
+/// The OS user running the tests; their jobs' logs pass the owner check.
+fn me() -> String {
+    nix::unistd::User::from_uid(nix::unistd::getuid())
+        .unwrap()
+        .expect("the test uid needs a passwd entry for the log tests")
+        .name
+}
+
+/// `path` fetched with a token of the OS user running the tests.
+async fn as_me(app: &mut TestApp, pool: &PgPool, path: &str) -> Reply {
+    let token = issue_token(pool, &me()).await;
+    get_as(app, Method::GET, path, &token).await
+}
+
 async fn with_log(pool: &PgPool, dir: &TempDir, stream: &str, content: &[u8]) -> JobRow {
     let file = dir.path().join(format!("{stream}.log"));
     fs::write(&file, content).unwrap();
-    let job = persist(pool, |_| {}).await;
+    let job = persist(pool, |j| j.username = me()).await;
     set_log(pool, &job.id, stream, &file).await;
     job
 }
@@ -1046,11 +1060,24 @@ async fn log_returns_stdout_and_stderr(pool: PgPool) {
     let stderr = dir.path().join("stderr.log");
     fs::write(&stderr, "error output\n").unwrap();
     set_log(&pool, &job.id, "stderr", &stderr).await;
-    let mut app = TestApp::new(pool).await;
-    let (status, _, body) = alice_get(&mut app, &format!("/jobs/{}/log", job.id)).await;
+    let mut app = TestApp::new(pool.clone()).await;
+    let token = issue_token(&pool, &me()).await;
+    let (status, _, body) = get_as(
+        &mut app,
+        Method::GET,
+        &format!("/jobs/{}/log", job.id),
+        &token,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["content"], "hello from job\n");
-    let (_, _, body) = alice_get(&mut app, &format!("/jobs/{}/log?stream=stderr", job.id)).await;
+    let (_, _, body) = get_as(
+        &mut app,
+        Method::GET,
+        &format!("/jobs/{}/log?stream=stderr", job.id),
+        &token,
+    )
+    .await;
     assert_eq!(body["content"], "error output\n");
     assert_eq!(body["stream"], "stderr");
 }
@@ -1060,8 +1087,13 @@ async fn log_is_limited_to_the_tail(pool: PgPool) {
     let dir = TempDir::new().unwrap();
     let text = format!("old content\n{}new content\n", "x".repeat(128));
     let job = with_log(&pool, &dir, "stdout", text.as_bytes()).await;
-    let mut app = TestApp::new(pool).await;
-    let (_, _, body) = alice_get(&mut app, &format!("/jobs/{}/log?max_bytes=32", job.id)).await;
+    let mut app = TestApp::new(pool.clone()).await;
+    let (_, _, body) = as_me(
+        &mut app,
+        &pool,
+        &format!("/jobs/{}/log?max_bytes=32", job.id),
+    )
+    .await;
     let content = body["content"].as_str().unwrap();
     assert!(
         content.starts_with(&format!(
@@ -1157,10 +1189,10 @@ async fn log_unknown_job_returns_404_and_foreign_job_403(pool: PgPool) {
 async fn log_not_created_yet_is_a_message(pool: PgPool) {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("later.log");
-    let job = persist(&pool, |_| {}).await;
+    let job = persist(&pool, |j| j.username = me()).await;
     set_log(&pool, &job.id, "stdout", &file).await;
-    let mut app = TestApp::new(pool).await;
-    let (status, _, body) = alice_get(&mut app, &format!("/jobs/{}/log", job.id)).await;
+    let mut app = TestApp::new(pool.clone()).await;
+    let (status, _, body) = as_me(&mut app, &pool, &format!("/jobs/{}/log", job.id)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body["content"],
@@ -1175,17 +1207,10 @@ async fn log_symlink_is_not_followed(pool: PgPool) {
     fs::write(&target, "secret\n").unwrap();
     let link = dir.path().join("stdout.log");
     symlink(&target, &link).unwrap();
-    let job = persist(&pool, |_| {}).await;
+    let job = persist(&pool, |j| j.username = me()).await;
     set_log(&pool, &job.id, "stdout", &link).await;
-    let mut app = TestApp::new(pool).await;
-    let token = app.alice.clone();
-    let (status, headers, body) = get_as(
-        &mut app,
-        Method::GET,
-        &format!("/jobs/{}/log", job.id),
-        &token,
-    )
-    .await;
+    let mut app = TestApp::new(pool.clone()).await;
+    let (status, headers, body) = as_me(&mut app, &pool, &format!("/jobs/{}/log", job.id)).await;
     assert_problem(
         status,
         &headers,
@@ -1251,11 +1276,10 @@ fn log_of_other_owner_is_refused() {
     let file = dir.path().join("log");
     fs::write(&file, "x").unwrap();
     assert!(matches!(
-        read_tail(&file, Some(my_uid() + 1), 100),
+        read_tail(&file, my_uid() + 1, 100),
         Err(LogError::Forbidden(_))
     ));
-    assert_eq!(read_tail(&file, Some(my_uid()), 100).unwrap(), "x");
-    assert_eq!(read_tail(&file, None, 100).unwrap(), "x");
+    assert_eq!(read_tail(&file, my_uid(), 100).unwrap(), "x");
 }
 
 #[test]
@@ -1264,7 +1288,7 @@ fn log_with_invalid_utf8() {
     let file = dir.path().join("log");
     fs::write(&file, b"ok \xff\xfe end").unwrap();
     assert_eq!(
-        read_tail(&file, None, 100).unwrap(),
+        read_tail(&file, my_uid(), 100).unwrap(),
         "ok \u{fffd}\u{fffd} end"
     );
 }
@@ -1275,33 +1299,33 @@ fn read_tail_marks_truncation_like_python() {
     let file = dir.path().join("log");
     fs::write(&file, "0123456789").unwrap();
     assert_eq!(
-        read_tail(&file, None, 4).unwrap(),
+        read_tail(&file, my_uid(), 4).unwrap(),
         "[log truncated: showing last 4 of 10 bytes]\n6789"
     );
-    assert_eq!(read_tail(&file, None, 10).unwrap(), "0123456789");
-    assert_eq!(read_tail(&file, None, 11).unwrap(), "0123456789");
+    assert_eq!(read_tail(&file, my_uid(), 10).unwrap(), "0123456789");
+    assert_eq!(read_tail(&file, my_uid(), 11).unwrap(), "0123456789");
     fs::write(&file, "").unwrap();
-    assert_eq!(read_tail(&file, None, 4).unwrap(), "");
+    assert_eq!(read_tail(&file, my_uid(), 4).unwrap(), "");
 }
 
 #[test]
 fn read_tail_refuses_what_is_not_a_regular_file() {
     let dir = TempDir::new().unwrap();
     let missing = dir.path().join("missing");
-    let err = read_tail(&missing, None, 10).unwrap_err();
+    let err = read_tail(&missing, my_uid(), 10).unwrap_err();
     assert_eq!(
         err.to_string(),
         format!("Log file not found: {}", missing.display())
     );
     assert!(matches!(
-        read_tail(dir.path(), None, 10),
+        read_tail(dir.path(), my_uid(), 10),
         Err(LogError::NotFound(_))
     ));
     let fifo = dir.path().join("fifo");
     nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     let start = Instant::now();
     assert!(matches!(
-        read_tail(&fifo, None, 10),
+        read_tail(&fifo, my_uid(), 10),
         Err(LogError::NotFound(_))
     ));
     assert!(
@@ -1313,13 +1337,13 @@ fn read_tail_refuses_what_is_not_a_regular_file() {
     let link = dir.path().join("link");
     symlink(&target, &link).unwrap();
     assert!(matches!(
-        read_tail(&link, None, 10),
+        read_tail(&link, my_uid(), 10),
         Err(LogError::NotFound(_))
     ));
     let dangling = dir.path().join("dangling");
     symlink(dir.path().join("nowhere"), &dangling).unwrap();
     assert!(matches!(
-        read_tail(&dangling, None, 10),
+        read_tail(&dangling, my_uid(), 10),
         Err(LogError::NotFound(_))
     ));
 }
@@ -1360,3 +1384,151 @@ async fn openapi_documents_the_job_routes(pool: PgPool) {
     );
     assert!(doc["components"]["schemas"]["JobResponse"].is_object());
 }
+
+// Fix round 1
+
+#[sqlx::test(migrations = false)]
+async fn list_validates_sort_before_state(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let token = app.alice.clone();
+    let (status, headers, body) = get_as(
+        &mut app,
+        Method::GET,
+        "/jobs?sort=bogus&state=bogus",
+        &token,
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "Invalid sort 'bogus'. Valid values: ['submitted', 'started', 'finished', 'priority', 'user']",
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_refuses_scripts_that_are_not_regular_files(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let fifo = dir.path().join("fifo.sh");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    for path in [fifo.to_str().unwrap(), "/dev/zero"] {
+        let start = Instant::now();
+        let (status, headers, body) = tokio::time::timeout(
+            Duration::from_secs(10),
+            submit(&mut app, json!({ "script_path": path })),
+        )
+        .await
+        .expect("submit must return promptly");
+        assert_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::NOT_FOUND,
+            &format!("Script is not a regular file: {path}"),
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    let path = dir.path().to_str().unwrap();
+    let (status, headers, body) = submit(&mut app, json!({ "script_path": path })).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::NOT_FOUND,
+        &format!("[Errno 21] Is a directory: '{path}'"),
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_reads_only_the_head_of_a_large_script(pool: PgPool) {
+    set_resources(&pool, 4, &[], 1024, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let mut text = String::from("#!/bin/bash\n#QJOB --name big --cpus 3\n");
+    text.push_str(&"echo filler\n".repeat(200_000));
+    assert!(text.len() > 2 << 20);
+    let (status, _, body) = submit(&mut app, json!({ "script_path": script(&dir, &text) })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["name"], "big");
+    assert_eq!(body["req_cpus"], 3);
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_follows_a_symlinked_script(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let real = script(&dir, "#QJOB --name linked\n");
+    let link = dir.path().join("link.sh");
+    symlink(&real, &link).unwrap();
+    let (status, _, body) = submit(&mut app, json!({ "script_path": link })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["name"], "linked");
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_of_a_user_without_an_account_is_refused(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    // Readable by everyone, so only the account rule can refuse it.
+    let file = dir.path().join("stdout.log");
+    fs::write(&file, "readable\n").unwrap();
+    let job = persist(&pool, |j| j.username = "alice".into()).await;
+    set_log(&pool, &job.id, "stdout", &file).await;
+    let mut app = TestApp::new(pool).await;
+    let token = app.alice.clone();
+    let (status, headers, body) = get_as(
+        &mut app,
+        Method::GET,
+        &format!("/jobs/{}/log", job.id),
+        &token,
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "Access denied.",
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_behind_a_symlinked_directory_is_readable(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    fs::write(real.join("stdout.log"), "via link\n").unwrap();
+    let linked = dir.path().join("linked");
+    symlink(&real, &linked).unwrap();
+    let job = persist(&pool, |j| j.username = me()).await;
+    set_log(&pool, &job.id, "stdout", &linked.join("stdout.log")).await;
+    let mut app = TestApp::new(pool.clone()).await;
+    let (status, _, body) = as_me(&mut app, &pool, &format!("/jobs/{}/log", job.id)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["content"], "via link\n");
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_path_through_a_file_is_a_missing_log(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    let plain = dir.path().join("plain");
+    fs::write(&plain, "x").unwrap();
+    let path = plain.join("stdout.log");
+    let job = persist(&pool, |j| j.username = me()).await;
+    set_log(&pool, &job.id, "stdout", &path).await;
+    let mut app = TestApp::new(pool.clone()).await;
+    let (status, _, body) = as_me(&mut app, &pool, &format!("/jobs/{}/log", job.id)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["content"],
+        format!("Log file not found: {}", path.display())
+    );
+    assert!(matches!(
+        read_tail(&path, my_uid(), 10),
+        Err(LogError::NotFound(_))
+    ));
+}
+
+// A hard link to a file of another user is refused by the owner rule alone (the link has the
+// same owner as the target); creating such a file needs root, so no test builds it.

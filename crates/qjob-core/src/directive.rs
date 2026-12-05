@@ -56,23 +56,30 @@ pub enum DirectiveError {
 /// [`DirectiveError::Invalid`] for a malformed directive.
 pub fn parse_script(path: &Path, overrides: &[String]) -> Result<Directives, DirectiveError> {
     if !path.exists() {
-        return Err(DirectiveError::NotFound(format!(
-            "Script not found: {}",
-            path.display()
-        )));
+        return Err(script_not_found(path));
     }
-    let bytes = std::fs::read(path).map_err(|e| {
-        let reason = e.to_string();
-        let reason = reason.split(" (os error").next().unwrap_or(&reason);
-        let errno = e
-            .raw_os_error()
-            .map_or_else(String::new, |n| format!("[Errno {n}] "));
-        DirectiveError::NotFound(format!(
-            "{errno}{reason}: {}",
-            py_repr(&path.display().to_string())
-        ))
-    })?;
+    let bytes = std::fs::read(path).map_err(|e| script_read_error(path, &e))?;
     parse_text(&String::from_utf8_lossy(&bytes), overrides)
+}
+
+/// The error for a script path that does not exist.
+#[must_use]
+pub fn script_not_found(path: &Path) -> DirectiveError {
+    DirectiveError::NotFound(format!("Script not found: {}", path.display()))
+}
+
+/// The error for a script that exists but cannot be read, worded like Python's `OSError`.
+#[must_use]
+pub fn script_read_error(path: &Path, error: &std::io::Error) -> DirectiveError {
+    let reason = error.to_string();
+    let reason = reason.split(" (os error").next().unwrap_or(&reason);
+    let errno = error
+        .raw_os_error()
+        .map_or_else(String::new, |n| format!("[Errno {n}] "));
+    DirectiveError::NotFound(format!(
+        "{errno}{reason}: {}",
+        py_repr(&path.display().to_string())
+    ))
 }
 
 /// Parses script text like [`parse_script`], without touching the filesystem.

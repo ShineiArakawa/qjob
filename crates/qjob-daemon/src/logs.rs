@@ -22,33 +22,39 @@ pub enum LogError {
     Io(#[from] io::Error),
 }
 
-/// Opens `path` for reading without following a link in its last component.
+/// Opens `path` read-only without blocking on a FIFO or becoming a controlling terminal.
 ///
-/// `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer; it has no effect on
-/// regular files, which are the only files accepted afterwards.
-fn open_log(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
-        .open(path)
+/// `O_NONBLOCK` has no effect on regular files, the only kind callers accept afterwards.
+/// With `follow` false, a symbolic link in the last component is refused (`ELOOP`).
+pub(crate) fn open_guarded(path: &Path, follow: bool) -> io::Result<File> {
+    let mut flags = nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY;
+    if !follow {
+        flags |= nix::libc::O_NOFOLLOW;
+    }
+    OpenOptions::new().read(true).custom_flags(flags).open(path)
 }
 
 /// Reads the last `max_bytes` of a log without following a symbolic link.
 ///
-/// The log must be a regular file owned by `owner_uid` (any owner when `None`). Type, owner
+/// The log must be a regular file owned by `owner_uid`. Type, owner
 /// and size come from the opened descriptor, so the path cannot be swapped between the checks
 /// and the read. When the start is cut off, `[log truncated: showing last N of SIZE bytes]` and
 /// a newline precede the text. Bytes that are not UTF-8 become U+FFFD.
 ///
 /// # Errors
 ///
-/// [`LogError::NotFound`] when the path is missing, a symbolic link or not a regular file,
-/// [`LogError::Forbidden`] when the owner differs, [`LogError::Io`] for any other failure.
-pub fn read_tail(path: &Path, owner_uid: Option<u32>, max_bytes: u64) -> Result<String, LogError> {
+/// [`LogError::NotFound`] when the path is missing, a symbolic link or not a regular file
+/// (a file used as a directory counts as missing), [`LogError::Forbidden`] when the owner differs, [`LogError::Io`] for any other failure.
+pub fn read_tail(path: &Path, owner_uid: u32, max_bytes: u64) -> Result<String, LogError> {
     let not_found = || LogError::NotFound(path.display().to_string());
-    let mut file = match open_log(path) {
+    let mut file = match open_guarded(path, false) {
         Ok(file) => file,
-        Err(e) if matches!(e.raw_os_error(), Some(nix::libc::ELOOP | nix::libc::ENOENT)) => {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(nix::libc::ELOOP | nix::libc::ENOENT | nix::libc::ENOTDIR)
+            ) =>
+        {
             return Err(not_found());
         }
         Err(e) => return Err(e.into()),
@@ -57,7 +63,7 @@ pub fn read_tail(path: &Path, owner_uid: Option<u32>, max_bytes: u64) -> Result<
     if !meta.is_file() {
         return Err(not_found());
     }
-    if owner_uid.is_some_and(|uid| meta.uid() != uid) {
+    if meta.uid() != owner_uid {
         return Err(LogError::Forbidden(
             "The log file is not owned by the job's user.".to_owned(),
         ));
