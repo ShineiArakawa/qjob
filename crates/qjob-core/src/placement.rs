@@ -62,21 +62,21 @@ pub fn place(
 
     let mut picked: Vec<u32> = slots
         .iter()
-        .flat_map(|slot| pick_cpus(slot.node, free_cpus, slot.take))
+        .flat_map(|slot| pick_cpus(&slot.node.cores, free_cpus, slot.take))
         .collect();
     picked.sort_unstable();
     Some(Placement { cpus: picked, gpus })
 }
 
 /// A node, how many of its CPUs are free, and how many the job takes.
-struct Slot<'a> {
-    node: &'a NumaNode,
+pub(crate) struct Slot<'a> {
+    pub(crate) node: &'a NumaNode,
     free: usize,
-    take: usize,
+    pub(crate) take: usize,
 }
 
 impl<'a> Slot<'a> {
-    fn new(node: &'a NumaNode, free_cpus: &BTreeSet<u32>) -> Self {
+    pub(crate) fn new(node: &'a NumaNode, free_cpus: &BTreeSet<u32>) -> Self {
         let free = node.cpus().filter(|cpu| free_cpus.contains(cpu)).count();
         Self {
             node,
@@ -138,7 +138,12 @@ fn locality(slots: &[Slot<'_>], window: &[u32], cpus: usize) -> (usize, usize) {
 }
 
 /// GPU job: CPUs from the window's nodes first, then from the nodes nearest to them.
-fn share_by_window(topo: &Topology, slots: &mut [Slot<'_>], window: &[u32], cpus: usize) {
+pub(crate) fn share_by_window(
+    topo: &Topology,
+    slots: &mut [Slot<'_>],
+    window: &[u32],
+    cpus: usize,
+) {
     split_by_gpus(slots, window, cpus);
     let anchors: Vec<u32> = slots
         .iter()
@@ -253,7 +258,7 @@ fn reserve(slot: &Slot<'_>, free_gpus: &BTreeSet<u32>) -> usize {
 }
 
 /// Shortest distance from node `id` to any of `anchors`; 0 without anchors.
-fn nearest(topo: &Topology, id: u32, anchors: &[u32]) -> u32 {
+pub(crate) fn nearest(topo: &Topology, id: u32, anchors: &[u32]) -> u32 {
     anchors
         .iter()
         .map(|&anchor| topo.distance(id, anchor))
@@ -261,15 +266,14 @@ fn nearest(topo: &Topology, id: u32, anchors: &[u32]) -> u32 {
         .unwrap_or(0)
 }
 
-/// The first `count` free CPUs of `node`, taking fully free cores before partly free ones.
-fn pick_cpus(
-    node: &NumaNode,
+/// The first `count` free CPUs of `cores`, taking fully free cores before partly free ones.
+pub(crate) fn pick_cpus<'a>(
+    cores: impl IntoIterator<Item = &'a Vec<u32>>,
     free_cpus: &BTreeSet<u32>,
     count: usize,
 ) -> impl Iterator<Item = u32> {
-    let (whole, partial): (Vec<&Vec<u32>>, Vec<&Vec<u32>>) = node
-        .cores
-        .iter()
+    let (whole, partial): (Vec<&Vec<u32>>, Vec<&Vec<u32>>) = cores
+        .into_iter()
         .partition(|core| core.iter().all(|cpu| free_cpus.contains(cpu)));
     whole
         .into_iter()

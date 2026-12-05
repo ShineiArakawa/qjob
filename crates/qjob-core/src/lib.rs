@@ -4,6 +4,7 @@ pub mod directive;
 pub mod gpu_blocks;
 pub mod job;
 pub mod placement;
+pub mod reservation;
 pub mod schedule;
 pub mod topology;
 pub mod units;
