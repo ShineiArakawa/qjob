@@ -1367,6 +1367,11 @@ fn reservation_list_prints_the_table() {
         lines[2].starts_with("lab   bob    bob, alice  active  2-3   16-19  64G"),
         "{lines:#?}"
     );
+    assert_eq!(
+        lines[lines.len() - 1],
+        "Mode: self (no limits)",
+        "{lines:#?}"
+    );
     assert_eq!(api.requests(), ["GET /reservations "]);
 }
 
@@ -1706,6 +1711,12 @@ fn set_resources_sends_the_reservation_settings() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         stdout(&output).starts_with("Resources updated.\n"),
+        "{}",
+        stdout(&output)
+    );
+    // The settings as the daemon answers them, which this one does not know.
+    assert!(
+        stdout(&output).ends_with("\nReservations  admin only\n"),
         "{}",
         stdout(&output)
     );

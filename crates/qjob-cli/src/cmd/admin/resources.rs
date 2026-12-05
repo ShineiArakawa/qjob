@@ -35,7 +35,7 @@ fn build_request(args: &SetResourcesArgs) -> Result<ResourceUpdateRequest, Strin
     {
         return Err(
             "specify at least one of --cpus, --gpus, --gpu-ids, --mem, --max-walltime, \
-                    --enforce-mem."
+             --enforce-mem, --reservation-mode, --reservation-max-gpus, --reservation-max-time."
                 .into(),
         );
     }
@@ -181,7 +181,12 @@ mod tests {
     fn nothing_given_is_an_error() {
         assert_eq!(
             build_request(&args()),
-            Err("specify at least one of --cpus, --gpus, --gpu-ids, --mem, --max-walltime, --enforce-mem.".into())
+            Err(
+                "specify at least one of --cpus, --gpus, --gpu-ids, --mem, --max-walltime, \
+                 --enforce-mem, --reservation-mode, --reservation-max-gpus, \
+                 --reservation-max-time."
+                    .into()
+            )
         );
     }
 

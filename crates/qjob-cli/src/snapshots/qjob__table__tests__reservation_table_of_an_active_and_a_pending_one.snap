@@ -9,3 +9,5 @@ tanaka  tanaka  tanaka       pending  0-1   0-23   250G  3d after ready
                              waiting for job 3f2a91c0d4e7 (suzuki): GPU 1, CPU 0-7
                              waiting for job 9b8c7d6e5f4a (kato): CPU 8-9
                              ready by 2026-12-06 05:00+00:00 at the latest
+
+Mode: self (no limits)

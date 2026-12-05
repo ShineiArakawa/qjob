@@ -476,7 +476,7 @@ The API returns a bounded tail of the selected log stream. The default maximum i
 qjob resources
 ```
 
-This prints configured totals, current usage, free resources, configured GPU IDs, the GPU IDs that are free right now, the size of the largest block of consecutive free GPU IDs, whether the memory limit is on (and effective), and the configured maximum walltime. When the host has two or more NUMA nodes, a per-node table follows with the CPUs and GPUs of each node and how many are free.
+This prints configured totals, current usage, free resources, configured GPU IDs, the GPU IDs that are free right now, the size of the largest block of consecutive free GPU IDs, whether the memory limit is on (and effective), the configured maximum walltime, and who may create reservations (the `Reservations` row: `admin only`, or `self-service` with its limits; see [Who may reserve](#who-may-reserve)). When the host has two or more NUMA nodes, a per-node table follows with the CPUs and GPUs of each node and how many are free.
 
 The free IDs are on the `Free GPU IDs` line (`—` when none is free) and the largest block is on the `GPU block` line. A job that requests GPUs needs a free block at least as large as its GPU request: if `GPU block` is smaller than the request, the job waits even when the `GPUs` row shows enough free devices. The `GPUs` row is a count, whereas the two GPU lines are computed from the GPUs assigned to running (and cancelling) jobs; they can disagree for as long as a job keeps running on GPU IDs that a reconfiguration removed from the configured list.
 
@@ -494,6 +494,7 @@ GPU block              3  (largest run of consecutive free GPU IDs)
 Memory(MB)         65536      1024     64512
 Memory limit          on
 Walltime        24:00:00
+Reservations  self-service (at most 2 GPUs, at most 7d)
 
 SCOPE   GPUS  CPUS   MEM  USED
 --------------------------------------------------
@@ -573,7 +574,11 @@ alice  alice  alice, bob  pending  0-1   0-7   32G  2026-12-12 09:00+00:00
                           waiting for job fd2caa786177 (carol): GPU 0, CPU 0-3
                           ready by 2026-12-05 15:42+00:00 at the latest
 dave   dave   dave        active   2     8-11  16G  2026-12-08 13:41+00:00
+
+Mode: self (at most 2 GPUs, at most 7d per reservation)
 ```
+
+The last line gives the reservation mode and its limits (see [Who may reserve](#who-may-reserve)); it is there also when the list is empty.
 
 ### CPUs and memory
 
@@ -591,7 +596,7 @@ Every reservation ends. Give exactly one of these options:
 
 | Option | End |
 | --- | --- |
-| `--until TIME` | At that time. A date (`2026-12-12`, meaning its midnight) or a date and time without an offset (`2026-12-12T18:00`) is local time; one with an offset (`2026-12-12T18:00Z`, `2026-12-12T18:00+09:00`) is taken as given. The year may be left out (`12-12T18:00`): it is then the current local year. |
+| `--until TIME` | At that time. A date (`2026-12-12`, meaning its midnight) or a date and time without an offset (`2026-12-12T18:00`) is local time; one with an offset (`2026-12-12T18:00Z`, `2026-12-12T18:00+09:00`) is taken as given. The year may be left out (`12-12T18:00`): it is then the next time that date comes in local time, this year or next; `02-29` is refused when that year has no 29 February. |
 | `--for DURATION` | That long after the reservation first becomes active, in whole days, hours and minutes (`3d`, `12h`, `90m`, `1d12h`). Time spent pending does not count. |
 | `--forever` | Never. Administrators only. |
 
@@ -694,7 +699,7 @@ qjob admin set-resources --reservation-mode self --reservation-max-gpus 2 --rese
 qjob admin set-resources --reservation-max-gpus none --reservation-max-time none   # no limits
 ```
 
-`--reservation-max-gpus N` is the most GPUs one reservation may hold; since a user can belong to only one reservation, it is also a limit per user. `--reservation-max-time DURATION` (written as for `--for`) is the longest a reservation may last, checked when it is created or changed: `--until` must be at most that far ahead, and `--for` at most that long. Switching the mode or changing a limit leaves the existing reservations as they are. The current settings are the fields `reservation_mode`, `reservation_max_gpus` and `reservation_max_sec` of `GET /resources`.
+`--reservation-max-gpus N` is the most GPUs one reservation may hold; since a user can belong to only one reservation, it is also a limit per user. `--reservation-max-time DURATION` (written as for `--for`) is the longest a reservation may last, checked when it is created or changed: `--until` must be at most that far ahead, and `--for` at most that long. Switching the mode or changing a limit leaves the existing reservations as they are. The current mode and limits are on the last line of `qjob reservation list` and on the `Reservations` row of `qjob resources`.
 
 ## Administrative Commands
 

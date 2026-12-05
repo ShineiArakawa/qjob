@@ -12,6 +12,7 @@ GPU block              3  (largest run of consecutive free GPU IDs)
 Memory(MB)       1024000     65536    958464
 Memory limit          on
 Walltime               —
+Reservations  admin only
 
 SCOPE   GPUS  CPUS   MEM   USED
 ------------------------------------------------------

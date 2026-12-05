@@ -16,7 +16,7 @@ use crate::cli::{DeadlineArgs, ReservationCommand, ReservationCreateArgs, Reserv
 use crate::env::Env;
 use crate::style;
 use crate::table::{reservation_detail, reservation_table, shown};
-use crate::timearg::{parse_duration, parse_time};
+use crate::timearg::{Yearless, parse_duration, parse_time};
 
 /// Statuses whose `detail` is shown as it is: the daemon says there what to do instead.
 const BARE_DETAIL: [u16; 5] = [400, 403, 404, 409, 422];
@@ -127,7 +127,7 @@ fn deadline(
     Ok((
         args.until
             .as_deref()
-            .map(|v| parse_time(v, now, zone))
+            .map(|v| parse_time(v, now, zone, Yearless::Next))
             .transpose()?,
         args.for_duration
             .as_deref()

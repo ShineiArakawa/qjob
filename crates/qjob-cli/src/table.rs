@@ -11,7 +11,8 @@ use jiff::tz::TimeZone;
 use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
 use qjob_api::job::JobResponse;
 use qjob_api::reservation::{
-    BlockerResponse, ReservationListResponse, ReservationResponse, ReservationStatus, WaitReason,
+    BlockerResponse, ReservationListResponse, ReservationMode, ReservationResponse,
+    ReservationStatus, WaitReason,
 };
 use qjob_api::resource::{NumaNodeResponse, ResourceResponse};
 use qjob_core::units::format_walltime;
@@ -174,8 +175,8 @@ pub fn job_detail(job: &JobResponse) -> String {
         .join("\n")
 }
 
-/// Shows totals, usage and free capacity, then the shared pool and each reservation when there
-/// are any, then a per-node table when there are several NUMA nodes.
+/// Shows totals, usage, free capacity and who may reserve, then the shared pool and each
+/// reservation when there are any, then a per-node table when there are several NUMA nodes.
 #[must_use]
 pub fn resources_view(res: &ResourceResponse, reservations: &[ReservationResponse]) -> String {
     let mut lines = vec![
@@ -211,6 +212,14 @@ pub fn resources_view(res: &ResourceResponse, reservations: &[ReservationRespons
         "Walltime",
         format_walltime(res.max_walltime_sec)
     ));
+    let reserving = match res.reservation_mode {
+        ReservationMode::Admin => "admin only".to_owned(),
+        ReservationMode::SelfService => format!(
+            "self-service ({})",
+            limits(res.reservation_max_gpus, res.reservation_max_sec, "")
+        ),
+    };
+    lines.push(format!("{:<12}  {reserving:>10}", "Reservations"));
     if !reservations.is_empty() {
         lines.push(String::new());
         lines.extend(scope_table(res, reservations));
@@ -222,21 +231,51 @@ pub fn resources_view(res: &ResourceResponse, reservations: &[ReservationRespons
     lines.join("\n")
 }
 
-/// Lists reservations one per line under a header, or says there are none.
+/// Lists reservations one per line under a header, or says there are none; then who may
+/// reserve, and how much.
 ///
 /// Below a pending reservation come the jobs that hold it up, the memory it waits for and when
 /// it should be ready, indented to the `STATE` column.
 #[must_use]
 pub fn reservation_table(list: &ReservationListResponse) -> String {
-    if list.reservations.is_empty() {
-        return "No reservations.".to_owned();
+    let table = if list.reservations.is_empty() {
+        "No reservations.".to_owned()
+    } else {
+        listed(&list.reservations)
+    };
+    let mode = match list.mode {
+        ReservationMode::Admin => "admin (only administrators change reservations)".to_owned(),
+        ReservationMode::SelfService => format!(
+            "self ({})",
+            limits(list.max_gpus, list.max_sec, " per reservation")
+        ),
+    };
+    format!("{table}\n\nMode: {mode}")
+}
+
+/// `at most 2 GPUs, at most 7d` followed by `per`, or `no limits`.
+fn limits(max_gpus: Option<u32>, max_sec: Option<u32>, per: &str) -> String {
+    let each: Vec<String> = [
+        max_gpus.map(|n| format!("at most {n} GPU{}", if n == 1 { "" } else { "s" })),
+        max_sec.map(|sec| format!("at most {}", duration(sec))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if each.is_empty() {
+        "no limits".to_owned()
+    } else {
+        format!("{}{per}", each.join(", "))
     }
+}
+
+/// The reservations one per line under a header, with what the pending ones wait for.
+fn listed(reservations: &[ReservationResponse]) -> String {
     let header = [
         "NAME", "OWNER", "MEMBERS", "STATE", "GPUS", "CPUS", "MEM", "UNTIL",
     ]
     .map(str::to_owned);
-    let rows: Vec<[String; 8]> = list
-        .reservations
+    let rows: Vec<[String; 8]> = reservations
         .iter()
         .map(|r| {
             [
@@ -276,7 +315,7 @@ pub fn reservation_table(list: &ReservationListResponse) -> String {
         .unwrap_or(0);
     let indent = " ".repeat(widths[..3].iter().map(|w| w + 2).sum());
     let mut body = Vec::new();
-    for (r, line) in list.reservations.iter().zip(lines) {
+    for (r, line) in reservations.iter().zip(lines) {
         body.push(line);
         if r.status == ReservationStatus::Pending {
             let mut notes: Vec<String> = r
@@ -695,7 +734,7 @@ fn format_time(time: Option<Timestamp>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use qjob_api::reservation::{BlockerResponse, ReservationMode, SharedPoolResponse};
+    use qjob_api::reservation::{BlockerResponse, SharedPoolResponse};
     use qjob_core::job::{FailReason, JobStatus};
 
     use super::*;
@@ -974,6 +1013,46 @@ mod tests {
         insta::assert_snapshot!(resources_view(&res, &[]));
     }
 
+    /// Users see whether they may reserve even when nobody has; an older server, which does not
+    /// send the settings, reads as `admin` mode.
+    #[test]
+    fn the_reservation_row_is_always_shown() {
+        let row = |reservation_mode, reservation_max_gpus, reservation_max_sec| {
+            let res = ResourceResponse {
+                reservation_mode,
+                reservation_max_gpus,
+                reservation_max_sec,
+                ..resources()
+            };
+            let text = resources_view(&res, &[]);
+            let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+            let at = lines
+                .iter()
+                .position(|l| l.starts_with("Walltime"))
+                .unwrap();
+            assert_eq!(lines.len(), at + 2, "{text}");
+            lines[at + 1].clone()
+        };
+        assert_eq!(
+            row(ReservationMode::Admin, Some(2), None),
+            "Reservations  admin only"
+        );
+        assert_eq!(
+            row(ReservationMode::SelfService, None, None),
+            "Reservations  self-service (no limits)"
+        );
+        assert_eq!(
+            row(ReservationMode::SelfService, Some(2), Some(604_800)),
+            "Reservations  self-service (at most 2 GPUs, at most 7d)"
+        );
+        let res: ResourceResponse = serde_json::from_value(older_payload()).unwrap();
+        assert!(
+            resources_view(&res, &[]).ends_with("\nReservations  admin only"),
+            "{}",
+            resources_view(&res, &[])
+        );
+    }
+
     #[test]
     fn memory_limit_off() {
         let mut res = resources();
@@ -1189,6 +1268,53 @@ mod tests {
     #[test]
     fn reservation_table_of_nothing() {
         insta::assert_snapshot!(reservation_table(&reservations(vec![])));
+    }
+
+    /// Who may reserve, and how much, closes the list, also an empty one.
+    #[test]
+    fn the_list_ends_with_the_mode_and_its_limits() {
+        let last_line = |mode, max_gpus, max_sec| {
+            let list = ReservationListResponse {
+                reservations: vec![],
+                mode,
+                max_gpus,
+                max_sec,
+            };
+            reservation_table(&list).lines().last().unwrap().to_owned()
+        };
+        let admin = "Mode: admin (only administrators change reservations)";
+        assert_eq!(last_line(ReservationMode::Admin, None, None), admin);
+        // The limits bind users of `self` mode only.
+        assert_eq!(
+            last_line(ReservationMode::Admin, Some(2), Some(3600)),
+            admin
+        );
+        for (max_gpus, max_sec, line) in [
+            (None, None, "Mode: self (no limits)"),
+            (
+                Some(2),
+                Some(604_800),
+                "Mode: self (at most 2 GPUs, at most 7d per reservation)",
+            ),
+            (Some(1), None, "Mode: self (at most 1 GPU per reservation)"),
+            (
+                None,
+                Some(129_600),
+                "Mode: self (at most 1d12h per reservation)",
+            ),
+        ] {
+            assert_eq!(
+                last_line(ReservationMode::SelfService, max_gpus, max_sec),
+                line
+            );
+        }
+        let text = reservation_table(&reservations(vec![active()]));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[lines.len() - 2..],
+            ["", "Mode: self (no limits)"],
+            "{text}"
+        );
     }
 
     /// A reservation whose every text field carries an escape sequence and a line break.

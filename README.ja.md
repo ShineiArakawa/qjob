@@ -476,7 +476,7 @@ API は、選んだログストリームの末尾を、大きさを制限して�
 qjob resources
 ```
 
-このコマンドは、設定した総量、現在の使用量、空いている資源、設定した GPU ID、いま空いている GPU ID、連続する空き GPU ID の最大ブロックの大きさ、メモリ上限が有効か(また実際に効いているか)、設定した walltime の上限を表示します。ホストに NUMA ノードが 2 つ以上あれば、続けてノードごとの表を表示し、各ノードの CPU と GPU、そのうちいくつ空いているかを示します。
+このコマンドは、設定した総量、現在の使用量、空いている資源、設定した GPU ID、いま空いている GPU ID、連続する空き GPU ID の最大ブロックの大きさ、メモリ上限が有効か(また実際に効いているか)、設定した walltime の上限、予約を作れる人(`Reservations` 行。`admin only` か、上限を添えた `self-service`。[予約できる人](#予約できる人)を参照)を表示します。ホストに NUMA ノードが 2 つ以上あれば、続けてノードごとの表を表示し、各ノードの CPU と GPU、そのうちいくつ空いているかを示します。
 
 空いている ID は `Free GPU IDs` 行(空きがなければ `—`)に、最大ブロックは `GPU block` 行に表示されます。GPU を要求するジョブには、要求数以上の大きさの空きブロックが必要です。`GPU block` が要求より小さければ、`GPUs` 行に十分な空きデバイスが表示されていても、ジョブは待ちます。`GPUs` 行は数を数えたものですが、2 つの GPU 行は、実行中(および `cancelling`)のジョブに割り当てられた GPU から計算します。設定の変更で GPU ID が設定済みのリストから外されても、その ID でジョブが動き続けている間は、両者が食い違うことがあります。
 
@@ -494,6 +494,7 @@ GPU block              3  (largest run of consecutive free GPU IDs)
 Memory(MB)         65536      1024     64512
 Memory limit          on
 Walltime        24:00:00
+Reservations  self-service (at most 2 GPUs, at most 7d)
 
 SCOPE   GPUS  CPUS   MEM  USED
 --------------------------------------------------
@@ -573,7 +574,11 @@ alice  alice  alice, bob  pending  0-1   0-7   32G  2026-12-12 09:00+00:00
                           waiting for job fd2caa786177 (carol): GPU 0, CPU 0-3
                           ready by 2026-12-05 15:42+00:00 at the latest
 dave   dave   dave        active   2     8-11  16G  2026-12-08 13:41+00:00
+
+Mode: self (at most 2 GPUs, at most 7d per reservation)
 ```
+
+最後の行は、予約のモードとその上限です([予約できる人](#予約できる人)を参照)。予約が 1 つもないときも表示されます。
 
 ### CPU とメモリ
 
@@ -591,7 +596,7 @@ dave   dave   dave        active   2     8-11  16G  2026-12-08 13:41+00:00
 
 | オプション | 期限 |
 | --- | --- |
-| `--until TIME` | その時刻。日付(`2026-12-12`。その日の 0 時を表します)と、UTC オフセットのない日時(`2026-12-12T18:00`)は、ローカルのタイムゾーンで解釈します。オフセットの付いたもの(`2026-12-12T18:00Z`、`2026-12-12T18:00+09:00`)は、そのとおりに解釈します。年は省略でき(`12-12T18:00`)、その場合はローカル時刻での今年です。 |
+| `--until TIME` | その時刻。日付(`2026-12-12`。その日の 0 時を表します)と、UTC オフセットのない日時(`2026-12-12T18:00`)は、ローカルのタイムゾーンで解釈します。オフセットの付いたもの(`2026-12-12T18:00Z`、`2026-12-12T18:00+09:00`)は、そのとおりに解釈します。年は省略でき(`12-12T18:00`)、その場合は、ローカル時刻でその日付が次に来る日(今年か来年)です。`02-29` は、その年に 2 月 29 日がなければ拒否されます。 |
 | `--for DURATION` | 予約が最初に有効になった時点から、その長さだけ。日、時間、分を整数で書きます(`3d`、`12h`、`90m`、`1d12h`)。待機中の時間は数えません。 |
 | `--forever` | 無期限。管理者だけが指定できます。 |
 
@@ -694,7 +699,7 @@ qjob admin set-resources --reservation-mode self --reservation-max-gpus 2 --rese
 qjob admin set-resources --reservation-max-gpus none --reservation-max-time none   # 上限なし
 ```
 
-`--reservation-max-gpus N` は、予約 1 つが持てる GPU の枚数の上限です。1 人が所属できる予約は 1 つなので、1 人あたりの上限でもあります。`--reservation-max-time DURATION`(書き方は `--for` と同じ)は予約の長さの上限で、作成と変更の時点で検査します。`--until` は現在時刻からその長さ以内、`--for` はその長さ以内でなければなりません。モードを切り替えても、上限を変えても、既存の予約はそのまま残ります。現在の設定は、`GET /resources` の `reservation_mode`、`reservation_max_gpus`、`reservation_max_sec` フィールドで分かります。
+`--reservation-max-gpus N` は、予約 1 つが持てる GPU の枚数の上限です。1 人が所属できる予約は 1 つなので、1 人あたりの上限でもあります。`--reservation-max-time DURATION`(書き方は `--for` と同じ)は予約の長さの上限で、作成と変更の時点で検査します。`--until` は現在時刻からその長さ以内、`--for` はその長さ以内でなければなりません。モードを切り替えても、上限を変えても、既存の予約はそのまま残ります。現在のモードと上限は、`qjob reservation list` の最後の行と、`qjob resources` の `Reservations` 行に表示されます。
 
 ## 管理コマンド
 

@@ -1,6 +1,6 @@
 ---
 source: crates/qjob-cli/src/table.rs
-expression: resources_view(&res)
+expression: "resources_view(&res, &[])"
 ---
 RESOURCE           TOTAL      USED      FREE
 --------------------------------------------
@@ -12,3 +12,4 @@ GPU block              2  (largest run of consecutive free GPU IDs)
 Memory(MB)        131072     32768     98304
 Memory limit  on (not enforced: memory cgroup unavailable)
 Walltime               —
+Reservations  admin only

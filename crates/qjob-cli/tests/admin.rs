@@ -507,7 +507,8 @@ fn set_resources_and_list_jobs_parse_their_arguments() {
     for (args, message) in [
         (
             &["admin", "set-resources"][..],
-            "error: specify at least one of --cpus, --gpus, --gpu-ids, --mem, --max-walltime, --enforce-mem.\n",
+            "error: specify at least one of --cpus, --gpus, --gpu-ids, --mem, --max-walltime, \
+             --enforce-mem, --reservation-mode, --reservation-max-gpus, --reservation-max-time.\n",
         ),
         (
             &["admin", "set-resources", "--gpu-ids", "0,-1"],

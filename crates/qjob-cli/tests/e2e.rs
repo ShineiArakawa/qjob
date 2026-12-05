@@ -553,7 +553,10 @@ async fn a_reservation_waits_for_a_foreign_job_then_confines_its_members(pool: P
         &daemon.cli(&["reservation", "list"]),
         "qjob reservation list",
     );
-    assert_eq!(listed.trim(), "No reservations.");
+    assert_eq!(
+        listed.trim(),
+        "No reservations.\n\nMode: admin (only administrators change reservations)"
+    );
     let after = daemon.client().job(&id).await.unwrap().unwrap();
     assert_eq!(after.status, JobStatus::Running, "{after:#?}");
     std::fs::write(daemon.work_dir().join("finish"), "").unwrap();

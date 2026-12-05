@@ -3,3 +3,5 @@ source: crates/qjob-cli/src/table.rs
 expression: "reservation_table(&reservations(vec![]))"
 ---
 No reservations.
+
+Mode: self (no limits)
