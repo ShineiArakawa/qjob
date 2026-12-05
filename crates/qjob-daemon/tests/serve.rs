@@ -8,7 +8,7 @@ mod common;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use common::engine_setup::{JOB_PATH, LIMIT, deps, fake_dir, queued_job, wait_finished};
@@ -19,6 +19,7 @@ use qjob_daemon::hold::holder_target;
 use qjob_daemon::serve::{DaemonError, Prepared, prepare, serve, tls_config};
 use qjob_db::{JobRow, SchedulerLock, get_job};
 use reqwest::{Certificate, Client, Version, tls};
+use sd_notify::NotifyState;
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -105,15 +106,35 @@ fn config_error(result: Result<Prepared, DaemonError>) -> String {
 
 /// The messages a daemon sent to systemd, in order.
 #[derive(Clone, Default)]
-struct Notices(Arc<Mutex<Vec<String>>>);
+struct Notices {
+    messages: Arc<Mutex<Vec<String>>>,
+    /// A path whose presence is recorded when `READY=1` arrives.
+    watched: Option<PathBuf>,
+    present_at_ready: Arc<OnceLock<bool>>,
+}
 
 impl Notices {
-    fn push(&self, message: String) {
-        self.0.lock().unwrap().push(message);
+    fn watching(path: PathBuf) -> Self {
+        Self {
+            watched: Some(path),
+            ..Self::default()
+        }
+    }
+
+    fn push(&self, state: &NotifyState<'_>) {
+        if let (NotifyState::Ready, Some(path)) = (state, &self.watched) {
+            let _ = self.present_at_ready.set(path.exists());
+        }
+        self.messages.lock().unwrap().push(state.to_string());
     }
 
     fn all(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
+        self.messages.lock().unwrap().clone()
+    }
+
+    /// Whether the watched path existed when `READY=1` arrived; `None` before that.
+    fn present_at_ready(&self) -> Option<bool> {
+        self.present_at_ready.get().copied()
     }
 
     async fn wait_for(&self, message: &str) {
@@ -139,21 +160,20 @@ struct Daemon {
 
 impl Daemon {
     async fn start(config: DaemonConfig) -> Self {
-        let prepared = prepare(&config).await.unwrap();
-        Self::start_prepared(config, prepared).await
+        Self::start_with(config, Notices::default()).await
     }
 
-    async fn start_prepared(config: DaemonConfig, prepared: Prepared) -> Self {
+    async fn start_with(config: DaemonConfig, notices: Notices) -> Self {
+        let prepared = prepare(&config).await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let notices = Notices::default();
         let sink = notices.clone();
         let (trigger, triggered) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let shutdown = async {
                 let _ = triggered.await;
             };
-            let notify = move |state: sd_notify::NotifyState<'_>| sink.push(state.to_string());
+            let notify = move |state: NotifyState<'_>| sink.push(&state);
             serve(&config, prepared, listener, shutdown, notify).await
         });
         Self {
@@ -323,7 +343,14 @@ async fn job_cgroup_is_prepared(pool: PgPool) {
 async fn start_with_a_job(pool: &PgPool, tmp: &Path) -> (Daemon, JobId, Live) {
     qjob_db::migrate(pool).await.unwrap();
     let id = small_job(pool, tmp).await;
-    let daemon = Daemon::start(config(pool, tmp)).await;
+    let config = config(pool, tmp);
+    // The directory of a job the database does not know; the start-up reconciliation removes it.
+    let leftover = config
+        .state_dir
+        .join("jobs")
+        .join(JobId::generate().as_str());
+    fs::create_dir_all(&leftover).unwrap();
+    let daemon = Daemon::start_with(config, Notices::watching(leftover.clone())).await;
 
     assert_eq!(
         health(&plain_client(), &daemon.url("http", "/health")).await,
@@ -333,6 +360,11 @@ async fn start_with_a_job(pool: &PgPool, tmp: &Path) -> (Daemon, JobId, Live) {
     assert_eq!(row(pool, &id).await.status, JobStatus::Running);
     daemon.notices.wait_for("READY=1").await;
     assert_eq!(daemon.notices.all()[0], "READY=1");
+    // READY=1 came after the start-up reconciliation. This cannot show that it came after the
+    // server began to accept: the listener is bound before `serve` starts, so a connection made
+    // earlier waits in the backlog and is answered all the same.
+    assert_eq!(daemon.notices.present_at_ready(), Some(false));
+    assert!(!leftover.exists());
     (daemon, id, live)
 }
 
@@ -401,7 +433,7 @@ async fn vanished_job_cgroup_stops_the_daemon(pool: PgPool) {
     config.poll_interval = Duration::from_millis(50);
     let url = config.db_url.clone();
     let mut daemon = Daemon::start(config).await;
-    daemon.notices.wait_for("READY=1").await;
+    daemon.notices.wait_for("STATUS=0 running, 0 queued").await;
     assert_eq!(
         daemon.notices.all()[..2],
         ["READY=1", "STATUS=0 running, 0 queued"]
@@ -429,14 +461,7 @@ async fn lost_lock_stops_the_daemon(pool: PgPool) {
     let mut daemon = Daemon::start(config).await;
     daemon.notices.wait_for("READY=1").await;
 
-    let ended: Vec<bool> = sqlx::query_scalar(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-         WHERE application_name = 'qjob-lock' AND datname = current_database()",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert_eq!(ended, [true]);
+    end_lock_session(&pool).await;
 
     let error = daemon
         .finished()
@@ -447,27 +472,98 @@ async fn lost_lock_stops_the_daemon(pool: PgPool) {
     assert!(daemon.notices.all().iter().any(|m| m == "STOPPING=1"));
 }
 
+/// Ends the session that holds the scheduler lock of this test's database.
+async fn end_lock_session(pool: &PgPool) {
+    let ended: Vec<bool> = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE application_name = 'qjob-lock' AND datname = current_database()",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(ended, [true]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn stuck_status_query_does_not_hide_a_lost_lock(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = config(&pool, tmp.path());
+    config.poll_interval = Duration::from_millis(50);
+    let mut daemon = Daemon::start(config).await;
+    daemon.notices.wait_for("READY=1").await;
+
+    // Every query on the jobs table now waits, the job count of STATUS= among them.
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE qjob.jobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let counting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+             AND wait_event_type = 'Lock' AND query LIKE '%FILTER (WHERE status%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if counting > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no job count waits");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    end_lock_session(&pool).await;
+
+    // The count gives up after 5 s and the next check finds the lock gone.
+    daemon.notices.wait_for("STOPPING=1").await;
+    // Lets the engine's pass finish, so that the engine can stop.
+    blocker.rollback().await.unwrap();
+    let error = daemon
+        .finished()
+        .await
+        .expect_err("the daemon kept running without its lock");
+    assert!(error.to_string().contains("lock"), "{error}");
+}
+
 // TLS
 
-/// A self-signed certificate for 127.0.0.1 and its key, written to `tmp`; returns the files and
-/// the certificate in PEM.
-fn self_signed(tmp: &Path) -> (TlsFiles, String) {
+/// A self-signed certificate for 127.0.0.1 and its key, written to `tmp` as `<name>.crt` and
+/// `<name>.key`; returns the files and the certificate in PEM.
+fn self_signed(tmp: &Path, name: &str) -> (TlsFiles, String) {
     let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
     let pem = certified.cert.pem();
     let files = TlsFiles {
-        cert: tmp.join("cert.pem"),
-        key: tmp.join("key.pem"),
+        cert: tmp.join(format!("{name}.crt")),
+        key: tmp.join(format!("{name}.key")),
     };
     fs::write(&files.cert, &pem).unwrap();
     fs::write(&files.key, certified.signing_key.serialize_pem()).unwrap();
     (files, pem)
 }
 
+/// Whether a rustls error is among the causes of `error`, also inside I/O errors, whose
+/// `source` skips the error they wrap.
+fn caused_by_tls(error: &(dyn std::error::Error + 'static)) -> bool {
+    if error.is::<rustls::Error>() {
+        return true;
+    }
+    if let Some(inner) = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+        && caused_by_tls(inner)
+    {
+        return true;
+    }
+    error.source().is_some_and(caused_by_tls)
+}
+
 #[sqlx::test(migrations = false)]
 async fn tls_is_1_3_with_h2(pool: PgPool) {
     qjob_db::migrate(&pool).await.unwrap();
     let tmp = tempfile::tempdir().unwrap();
-    let (files, pem) = self_signed(tmp.path());
+    let (files, pem) = self_signed(tmp.path(), "server");
     let mut config = config(&pool, tmp.path());
     config.tls = Some(files);
     let daemon = Daemon::start(config).await;
@@ -487,8 +583,14 @@ async fn tls_is_1_3_with_h2(pool: PgPool) {
         .no_proxy()
         .build()
         .unwrap();
-    let refused = old.get(&url).timeout(LIMIT).send().await;
-    assert!(refused.is_err(), "{refused:?}");
+    let error = old
+        .get(&url)
+        .timeout(LIMIT)
+        .send()
+        .await
+        .expect_err("a TLS 1.2 client was served");
+    assert!(error.is_connect(), "{error:?}");
+    assert!(caused_by_tls(&error), "{error:?}");
 
     daemon.stop().await.0.unwrap();
 }
@@ -496,7 +598,7 @@ async fn tls_is_1_3_with_h2(pool: PgPool) {
 #[test]
 fn tls_config_offers_h2_then_http_1_1() {
     let tmp = tempfile::tempdir().unwrap();
-    let (files, _) = self_signed(tmp.path());
+    let (files, _) = self_signed(tmp.path(), "server");
 
     let config = tls_config(&files).unwrap();
 
@@ -510,15 +612,25 @@ fn tls_config_offers_h2_then_http_1_1() {
 async fn bad_tls_files_are_config_errors(pool: PgPool) {
     qjob_db::migrate(&pool).await.unwrap();
     let tmp = tempfile::tempdir().unwrap();
-    let (good, _) = self_signed(tmp.path());
+    let (good, _) = self_signed(tmp.path(), "good");
+    let (other, _) = self_signed(tmp.path(), "other");
     let garbage = tmp.path().join("garbage.pem");
     fs::write(&garbage, "-----BEGIN hunter2\nhunter2\n").unwrap();
     let absent = tmp.path().join("absent.pem");
     let cases = [
-        (absent.clone(), good.key.clone(), absent),
-        (garbage.clone(), good.key.clone(), garbage.clone()),
-        (good.cert.clone(), garbage.clone(), garbage.clone()),
-        (good.cert.clone(), good.cert.clone(), good.cert.clone()),
+        (absent.clone(), good.key.clone(), vec![absent]),
+        (garbage.clone(), good.key.clone(), vec![garbage.clone()]),
+        (good.cert.clone(), garbage.clone(), vec![garbage.clone()]),
+        (
+            good.cert.clone(),
+            good.cert.clone(),
+            vec![good.cert.clone()],
+        ),
+        (
+            good.cert.clone(),
+            other.key.clone(),
+            vec![good.cert.clone(), other.key.clone()],
+        ),
     ];
 
     for (cert, key, named) in cases {
@@ -533,10 +645,37 @@ async fn bad_tls_files_are_config_errors(pool: PgPool) {
         let Err(DaemonError::Config(message)) = result else {
             panic!("expected a configuration error, got {result:?}");
         };
-        assert!(message.contains(named.to_str().unwrap()), "{message}");
+        for path in &named {
+            assert!(message.contains(path.to_str().unwrap()), "{message}");
+        }
         assert!(!message.contains("hunter2"), "{message}");
         assert!(lock_is_free(&url).await);
     }
+}
+
+#[sqlx::test(migrations = false)]
+async fn run_checks_tls_before_anything_else(pool: PgPool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = config(&pool, tmp.path());
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    config.db_url = format!("postgresql://qjob:s3cret@127.0.0.1:{port}/qjob");
+    let cert = tmp.path().join("absent.crt");
+    config.tls = Some(TlsFiles {
+        cert: cert.clone(),
+        key: tmp.path().join("absent.key"),
+    });
+    let started = Instant::now();
+
+    let result = qjob_daemon::run(config).await;
+
+    // The database comes first otherwise: a connection error after 5 s.
+    let Err(DaemonError::Config(message)) = result else {
+        panic!("expected a configuration error, got {result:?}");
+    };
+    assert!(message.contains(cert.to_str().unwrap()), "{message}");
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 // The cgroup holder
@@ -546,25 +685,38 @@ fn holder_target_points_into_holder() {
     let mount = Path::new("/sys/fs/cgroup");
     assert_eq!(
         holder_target("0::/system.slice/qjob-jobs.service\n", mount),
-        Some(PathBuf::from(
+        Ok(Some(PathBuf::from(
             "/sys/fs/cgroup/system.slice/qjob-jobs.service/holder/cgroup.procs"
-        ))
+        )))
     );
     assert_eq!(
         holder_target("0::/system.slice/qjob-jobs.service/holder\n", mount),
-        None
+        Ok(None)
     );
 }
 
 #[test]
 fn holder_target_needs_a_unified_cgroup_below_the_root() {
     let mount = Path::new("/sys/fs/cgroup");
-    assert_eq!(holder_target("0::/\n", mount), None);
-    assert_eq!(holder_target("", mount), None);
+    assert_eq!(holder_target("0::/\n", mount), Ok(None));
+    assert_eq!(holder_target("", mount), Ok(None));
     assert_eq!(
         holder_target("1:name=systemd:/x\n0::/user.slice/u.service\n", mount),
-        Some(PathBuf::from(
+        Ok(Some(PathBuf::from(
             "/sys/fs/cgroup/user.slice/u.service/holder/cgroup.procs"
-        ))
+        )))
     );
+}
+
+#[test]
+fn holder_target_never_leaves_the_mount() {
+    let mount = Path::new("/sys/fs/cgroup");
+    for line in [
+        "0::/../../etc\n",
+        "0::/system.slice/../../etc\n",
+        "0::/./x\n",
+    ] {
+        let refused = holder_target(line, mount).expect_err(line);
+        assert!(refused.contains(line[3..].trim_end()), "{refused}");
+    }
 }

@@ -3,10 +3,10 @@
 use jiff::Timestamp;
 use qjob_core::job::{FailReason, JobId, JobStatus};
 use qjob_db::{
-    Finalization, JobFilter, JobRow, JobSort, NewJob, ResourceRow, active_jobs, finalize_job,
-    get_job, get_resources, insert_job, insert_token, list_jobs, lock_job, lock_resources,
-    mark_cancelled_queued, mark_cancelling, mark_running, migrate, queued_jobs, update_resources,
-    user_for_token_hash,
+    Finalization, JobCounts, JobFilter, JobRow, JobSort, NewJob, ResourceRow, active_jobs,
+    count_jobs, finalize_job, get_job, get_resources, insert_job, insert_token, list_jobs,
+    lock_job, lock_resources, mark_cancelled_queued, mark_cancelling, mark_running, migrate,
+    queued_jobs, update_resources, user_for_token_hash,
 };
 use sqlx::PgPool;
 
@@ -332,6 +332,41 @@ async fn queued_jobs_returns_only_queued_oldest_first(pool: PgPool) {
         .map(|j| j.id)
         .collect();
     assert_eq!(got, vec![early, late]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn count_jobs_counts_active_and_queued(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    assert_eq!(
+        count_jobs(&pool).await.unwrap(),
+        JobCounts {
+            active: 0,
+            queued: 0
+        }
+    );
+    let seeded = [
+        (JobStatus::Queued, 3),
+        (JobStatus::Running, 2),
+        (JobStatus::Cancelling, 1),
+        (JobStatus::Done, 1),
+        (JobStatus::Failed, 1),
+        (JobStatus::Cancelled, 1),
+    ];
+    for (status, n) in seeded {
+        for _ in 0..n {
+            seed(&pool, "a", 50, status, "2026-01-01T00:00:00Z", None, None).await;
+        }
+    }
+
+    let counts = count_jobs(&pool).await.unwrap();
+
+    assert_eq!(
+        counts,
+        JobCounts {
+            active: 3,
+            queued: 3
+        }
+    );
 }
 
 #[sqlx::test(migrations = false)]

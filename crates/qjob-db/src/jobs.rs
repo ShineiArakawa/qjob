@@ -434,6 +434,35 @@ where
     Ok((rows(raw)?, total))
 }
 
+/// Numbers of unfinished jobs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct JobCounts {
+    /// Running and cancelling jobs.
+    pub active: u64,
+    /// Queued jobs.
+    pub queued: u64,
+}
+
+/// Counts the running, cancelling and queued jobs without reading them.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub async fn count_jobs<'e>(ex: impl PgExecutor<'e>) -> Result<JobCounts, DbError> {
+    let counts = sqlx::query!(
+        r#"SELECT count(*) FILTER (WHERE status IN ('running', 'cancelling')) AS "active!",
+                  count(*) FILTER (WHERE status = 'queued') AS "queued!"
+           FROM qjob.jobs WHERE status IN ('queued', 'running', 'cancelling')"#
+    )
+    .fetch_one(ex)
+    .await?;
+    let count = |n: i64| u64::try_from(n).map_err(|_| DbError::OutOfRange("job count"));
+    Ok(JobCounts {
+        active: count(counts.active)?,
+        queued: count(counts.queued)?,
+    })
+}
+
 /// Lists queued jobs, oldest submission first.
 ///
 /// # Errors

@@ -10,9 +10,9 @@ mod tokens;
 mod url;
 
 pub use jobs::{
-    Finalization, JobFilter, JobRow, JobSort, NewJob, active_jobs, finalize_job, get_job,
-    insert_job, list_jobs, lock_job, mark_cancelled_queued, mark_cancelling, mark_running,
-    queued_jobs,
+    Finalization, JobCounts, JobFilter, JobRow, JobSort, NewJob, active_jobs, count_jobs,
+    finalize_job, get_job, insert_job, list_jobs, lock_job, mark_cancelled_queued, mark_cancelling,
+    mark_running, queued_jobs,
 };
 pub use lock::SchedulerLock;
 pub use migrate::{SchemaStatus, can_create_schema, legacy_tables_present, migrate, schema_status};

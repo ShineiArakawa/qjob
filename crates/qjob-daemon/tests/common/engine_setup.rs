@@ -39,7 +39,10 @@ pub fn fake_dir(tmp: &Path) -> PathBuf {
 }
 
 /// Dependencies with the state directory `tmp/state`, no cgroup and the fake supervisor.
+///
+/// Installs the log subscriber first, so that no engine logs before it is in place.
 pub fn deps(pool: &PgPool, tmp: &Path, behavior: Behavior) -> EngineDeps {
+    super::logs::install();
     let fake = fake_dir(tmp);
     fs::create_dir_all(&fake).unwrap();
     let state = tmp.join("state");

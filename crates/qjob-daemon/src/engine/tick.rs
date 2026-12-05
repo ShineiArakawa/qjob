@@ -10,7 +10,7 @@ use qjob_core::schedule::{AGING_FACTOR, Limits, PlanInput, QueuedJob, RunningJob
 use qjob_db::{
     JobRow, ResourceRow, active_jobs, get_job, lock_resources, mark_running, queued_jobs,
 };
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use super::Engine;
 
@@ -88,15 +88,20 @@ impl Engine {
             let marked = mark_running(&mut tx, &start.id, &start.cpus, &start.gpus, now)
                 .await
                 .with_context(|| format!("marking job {} running", start.id))?;
-            match queued.iter().find(|job| job.id == start.id) {
-                Some(job) if marked => started.push(JobRow {
+            let read = queued.iter().find(|job| job.id == start.id);
+            if !marked {
+                debug!(job = %start.id, "the job left the queue before it could start");
+            } else if let Some(job) = read {
+                started.push(JobRow {
                     status: JobStatus::Running,
                     assigned_cpus: start.cpus,
                     assigned_gpus: start.gpus,
                     started_at: Some(now),
                     ..job.clone()
-                }),
-                _ => debug!(job = %start.id, "the job left the queue before it could start"),
+                });
+            } else {
+                // The plan only starts jobs read from the queue.
+                error!(job = %start.id, "started a job the pass did not read");
             }
         }
         tx.commit().await.context("recording the started jobs")?;

@@ -17,8 +17,7 @@ use axum::Router;
 use axum_server::Handle;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use qjob_db::{
-    DbError, SchedulerLock, SchemaStatus, active_jobs, describe_target, get_resources, queued_jobs,
-    schema_status,
+    DbError, SchedulerLock, SchemaStatus, count_jobs, describe_target, get_resources, schema_status,
 };
 use qjob_supervisor::cgroup::{format_cpu_list, prepare_root};
 use rustls::ServerConfig;
@@ -52,6 +51,8 @@ const ENGINE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long connecting to the database may take at start-up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long counting the jobs for `STATUS=` may take.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why the daemon could not start or had to stop.
 #[derive(Debug, thiserror::Error)]
@@ -81,12 +82,17 @@ pub struct Prepared {
 
 /// Starts in the order of design §7.1 and stops on SIGTERM or SIGINT.
 ///
-/// A signal during [`prepare`] ends the start-up at once.
+/// The TLS files are checked before anything else. A signal during [`prepare`] ends the
+/// start-up at once; one during the rest of the start-up, such as the reconciliation in
+/// [`serve`], is acted on right after `READY=1`.
 ///
 /// # Errors
 ///
 /// See [`DaemonError`]; the database URL never appears in an error.
 pub async fn run(config: DaemonConfig) -> Result<(), DaemonError> {
+    if let Some(files) = &config.tls {
+        load_tls(files)?;
+    }
     let mut shutdown = Box::pin(termination().context("cannot handle SIGTERM and SIGINT")?);
     let prepared = tokio::select! {
         prepared = prepare(&config) => prepared?,
@@ -152,7 +158,9 @@ pub async fn prepare(config: &DaemonConfig) -> Result<Prepared, DaemonError> {
 /// server and the engine still run, and sends `STATUS=`. A failed check stops the daemon like
 /// `shutdown` and is returned as an error. Stopping sends `STOPPING=1`, lets requests in
 /// flight finish for up to 10 seconds, stops the engine and releases the lock; supervisors
-/// and jobs are left running.
+/// and jobs are left running. An engine that does not stop within 10 seconds is left behind:
+/// jobs its current pass had marked running but not yet launched are recorded as lost by the
+/// next start.
 ///
 /// # Errors
 ///
@@ -175,7 +183,6 @@ pub async fn serve(
     let result = match start(config, &pool, cgroup, host, listener).await {
         Ok(running) => {
             notify(NotifyState::Ready);
-            report_status(&pool, &notify).await;
             let checks = Checks {
                 lock: &mut lock,
                 cgroup: cgroup_dir.as_deref(),
@@ -243,6 +250,11 @@ fn pem_error(what: &str, path: &Path, error: &pem::Error) -> anyhow::Error {
         pem::Error::NoItemsFound => anyhow!("the {what} {path} holds no {what}"),
         _ => anyhow!("the {what} {path} is not valid PEM"),
     }
+}
+
+/// [`tls_config`], failing as [`DaemonError::Config`].
+fn load_tls(files: &TlsFiles) -> Result<ServerConfig, DaemonError> {
+    tls_config(files).map_err(|error| DaemonError::Config(format!("{error:#}")))
 }
 
 /// `connecting`'s result, or an error once `limit` has passed.
@@ -359,9 +371,7 @@ async fn start(
     listener: TcpListener,
 ) -> Result<Running, DaemonError> {
     let tls = match &config.tls {
-        Some(files) => Some(RustlsConfig::from_config(Arc::new(
-            tls_config(files).map_err(|error| DaemonError::Config(format!("{error:#}")))?,
-        ))),
+        Some(files) => Some(RustlsConfig::from_config(Arc::new(load_tls(files)?))),
         None => None,
     };
     if remove_ipc_enabled().await == Some(true) {
@@ -454,7 +464,11 @@ impl Running {
             Ok(Ok(())) => info!("the engine has stopped"),
             Ok(Err(error)) => error!("the engine failed: {error}"),
             Err(_) => {
-                error!("the engine did not stop within {ENGINE_STOP_TIMEOUT:?}; leaving it");
+                error!(
+                    "the engine did not stop within {ENGINE_STOP_TIMEOUT:?}; leaving it: jobs it \
+                     had marked running but not yet launched will be recorded as lost by the \
+                     next start"
+                );
                 engine_task.abort();
             }
         }
@@ -469,8 +483,8 @@ struct Checks<'a> {
 }
 
 impl Checks<'_> {
-    /// Checks every `period` and reports the job counts until `shutdown` completes or a check
-    /// fails.
+    /// Reports the job counts, then checks and reports them again every `period`, until
+    /// `shutdown` completes or a check fails. Everything is raced against `shutdown`.
     async fn until(
         mut self,
         shutdown: impl Future<Output = ()>,
@@ -482,6 +496,10 @@ impl Checks<'_> {
         let mut ticks = interval_at(Instant::now() + period, period);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut shutdown = std::pin::pin!(shutdown);
+        tokio::select! {
+            () = &mut shutdown => return Ok(()),
+            () = report_status(pool, notify) => {}
+        }
         loop {
             tokio::select! {
                 () = &mut shutdown => return Ok(()),
@@ -531,23 +549,18 @@ impl Checks<'_> {
 }
 
 /// Sends `STATUS=` with the numbers of running and queued jobs.
+///
+/// A count that fails or takes over 5 seconds is only logged, so that it cannot hold up the
+/// checks.
 async fn report_status(pool: &PgPool, notify: &impl Fn(NotifyState<'_>)) {
-    match job_counts(pool).await {
-        Ok((running, queued)) => {
-            notify(NotifyState::Status(&format!(
-                "{running} running, {queued} queued"
-            )));
-        }
-        Err(error) => warn!("cannot count the jobs: {error}"),
+    match timeout(STATUS_TIMEOUT, count_jobs(pool)).await {
+        Ok(Ok(counts)) => notify(NotifyState::Status(&format!(
+            "{} running, {} queued",
+            counts.active, counts.queued
+        ))),
+        Ok(Err(error)) => warn!("cannot count the jobs: {error}"),
+        Err(_) => warn!("counting the jobs took over {STATUS_TIMEOUT:?}"),
     }
-}
-
-/// Running (and cancelling) jobs, and queued jobs.
-async fn job_counts(pool: &PgPool) -> Result<(usize, usize), DbError> {
-    Ok((
-        active_jobs(pool).await?.len(),
-        queued_jobs(pool).await?.len(),
-    ))
 }
 
 /// Unlocks; a connection that fails or hangs is closed instead, which frees the lock too.

@@ -5,7 +5,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use nix::sys::signal::{SigSet, Signal};
@@ -40,7 +40,7 @@ fn hold_until_signal() -> Result<Signal, String> {
         .map_err(|error| format!("cannot block SIGTERM and SIGINT: {error}"))?;
     let own = fs::read_to_string("/proc/self/cgroup")
         .map_err(|error| format!("cannot read /proc/self/cgroup: {error}"))?;
-    if let Some(procs) = holder_target(&own, Path::new(CGROUP_MOUNT)) {
+    if let Some(procs) = holder_target(&own, Path::new(CGROUP_MOUNT))? {
         move_into(&procs)
             .map_err(|error| format!("cannot move into {}: {error}", procs.display()))?;
     }
@@ -70,18 +70,38 @@ fn move_into(procs: &Path) -> io::Result<()> {
 ///
 /// `None` when the process is already in a `holder/` group, sits in the root group, or has no
 /// cgroup v2 entry.
-#[must_use]
-pub fn holder_target(proc_self_cgroup: &str, cgroup_mount: &Path) -> Option<PathBuf> {
-    let group = proc_self_cgroup
+///
+/// # Errors
+///
+/// Refuses a group path with a component other than a plain name, such as the `/..` prefix a
+/// cgroup namespace can show, so that the target never leaves `cgroup_mount`.
+pub fn holder_target(
+    proc_self_cgroup: &str,
+    cgroup_mount: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let Some(group) = proc_self_cgroup
         .lines()
-        .find_map(|line| line.strip_prefix("0::"))?
-        .trim_end()
-        .trim_start_matches('/');
-    let name = Path::new(group).file_name()?;
-    (name != HOLDER_GROUP).then(|| {
-        cgroup_mount
-            .join(group)
-            .join(HOLDER_GROUP)
-            .join("cgroup.procs")
-    })
+        .find_map(|line| line.strip_prefix("0::"))
+    else {
+        return Ok(None);
+    };
+    let group = Path::new(group.trim_end().trim_start_matches('/'));
+    if !group
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(format!(
+            "refusing the cgroup path /{}, which is not a plain path",
+            group.display()
+        ));
+    }
+    Ok(group
+        .file_name()
+        .filter(|name| *name != HOLDER_GROUP)
+        .map(|_| {
+            cgroup_mount
+                .join(group)
+                .join(HOLDER_GROUP)
+                .join("cgroup.procs")
+        }))
 }

@@ -20,8 +20,7 @@ use qjob_db::{
 };
 use sqlx::PgPool;
 use tokio::sync::oneshot;
-use tracing::Level;
-use tracing::instrument::WithSubscriber;
+use tracing::{Instrument, Level};
 
 // Helpers
 
@@ -225,11 +224,7 @@ async fn unsatisfiable_job_is_skipped_once(pool: PgPool) {
     let logs = Logs::default();
 
     for _ in 0..3 {
-        engine
-            .tick()
-            .with_subscriber(logs.dispatch())
-            .await
-            .unwrap();
+        engine.tick().instrument(logs.span()).await.unwrap();
     }
 
     assert_eq!(
@@ -244,11 +239,7 @@ async fn unsatisfiable_job_is_skipped_once(pool: PgPool) {
 
     configure(&pool, 4, &[0, 2], 8192).await;
     for _ in 0..2 {
-        engine
-            .tick()
-            .with_subscriber(logs.dispatch())
-            .await
-            .unwrap();
+        engine.tick().instrument(logs.span()).await.unwrap();
     }
 
     let warnings = skip_warnings(&logs, &id);
@@ -433,7 +424,7 @@ async fn queued_wakes_cost_one_pass(pool: PgPool) {
     handle.wake();
     handle.wake();
     handle.send(Event::Shutdown(reply));
-    let run = tokio::spawn(engine.run().with_subscriber(logs.dispatch()));
+    let run = tokio::spawn(engine.run().instrument(logs.span()));
     tokio::time::timeout(LIMIT, answered)
         .await
         .expect("the engine did not stop")
