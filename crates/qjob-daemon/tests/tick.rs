@@ -1,0 +1,431 @@
+//! The engine starts queued jobs: one plan per pass, on wake-ups and on a timer (design §7.3).
+
+mod common;
+
+use std::path::Path;
+use std::slice;
+use std::time::{Duration, Instant};
+
+use common::engine_setup::{
+    LIMIT, current_user, deps, engine, engine_with, fake_dir, queued_job, running_job, stop,
+    wait_finished,
+};
+use common::fake_supervisor::{Behavior, Live};
+use common::logs::Logs;
+use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
+use qjob_core::job::{FailReason, JobId, JobStatus};
+use qjob_daemon::engine::{Engine, EngineHandle, Event};
+use qjob_db::{
+    JobRow, get_job, lock_resources, mark_cancelled_queued, queued_jobs, update_resources,
+};
+use sqlx::PgPool;
+use tokio::sync::oneshot;
+use tracing::Level;
+use tracing::instrument::WithSubscriber;
+
+// Helpers
+
+/// Sets the managed CPUs, GPU IDs and memory.
+async fn configure(pool: &PgPool, total_cpus: u32, gpu_ids: &[u32], total_mem_mb: u32) {
+    let mut tx = pool.begin().await.unwrap();
+    let mut resources = lock_resources(&mut tx).await.unwrap();
+    resources.total_cpus = total_cpus;
+    resources.gpu_ids = gpu_ids.to_vec();
+    resources.total_mem_mb = total_mem_mb;
+    update_resources(&mut tx, &resources).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Submits a job asking for `cpus` CPUs and `gpus` GPUs.
+async fn submit(pool: &PgPool, tmp: &Path, cpus: u32, gpus: u32) -> JobId {
+    queued_job(pool, tmp, |job| {
+        job.req_cpus = cpus;
+        job.req_gpus = gpus;
+    })
+    .await
+    .id
+}
+
+async fn row(pool: &PgPool, id: &JobId) -> JobRow {
+    get_job(pool, id).await.unwrap().unwrap()
+}
+
+/// Waits until job `id` has left the queue.
+async fn wait_started(pool: &PgPool, id: &JobId) -> JobRow {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let row = row(pool, id).await;
+        if row.status != JobStatus::Queued {
+            return row;
+        }
+        assert!(Instant::now() < deadline, "job {id} never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn cancel_queued(pool: &PgPool) {
+    let mut tx = pool.begin().await.unwrap();
+    for job in queued_jobs(&mut *tx).await.unwrap() {
+        mark_cancelled_queued(&mut tx, &job.id, Timestamp::now())
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+/// The fake supervisors of started jobs; each gets SIGTERM when dropped, also when a test fails.
+#[derive(Default)]
+struct Fakes(Vec<(JobId, Live)>);
+
+impl Fakes {
+    /// Adds the fakes of `ids` once they are ready.
+    async fn add(&mut self, tmp: &Path, ids: &[JobId]) {
+        for id in ids {
+            let live = Live::wait(&fake_dir(tmp), id.as_str()).await;
+            self.0.push((id.clone(), live));
+        }
+    }
+
+    /// The fakes of `ids`.
+    async fn of(tmp: &Path, ids: &[JobId]) -> Self {
+        let mut fakes = Self::default();
+        fakes.add(tmp, ids).await;
+        fakes
+    }
+
+    /// Sends SIGTERM to each and waits for its job to end; the engine must run.
+    async fn end(self, pool: &PgPool) {
+        for (id, live) in self.0 {
+            live.terminate();
+            wait_finished(pool, &id).await;
+        }
+    }
+}
+
+/// Cancels the queued jobs, then runs the engine until the jobs of `fakes` have ended.
+async fn wind_down(pool: &PgPool, engine: Engine, handle: &EngineHandle, fakes: Fakes) {
+    cancel_queued(pool).await;
+    let run = tokio::spawn(engine.run());
+    fakes.end(pool).await;
+    stop(handle, run).await;
+}
+
+/// `at` truncated to the microseconds the database keeps.
+fn micros(at: Timestamp) -> Timestamp {
+    at.round(
+        TimestampRound::new()
+            .smallest(Unit::Microsecond)
+            .mode(RoundMode::Trunc),
+    )
+    .unwrap()
+}
+
+/// Warnings about skipping job `id`.
+fn skip_warnings(logs: &Logs, id: &JobId) -> Vec<String> {
+    let prefix = format!("Skipping job {id}");
+    logs.at(Level::WARN)
+        .into_iter()
+        .filter(|message| message.starts_with(&prefix))
+        .collect()
+}
+
+/// Number of scheduling passes logged.
+fn passes(logs: &Logs) -> usize {
+    logs.at(Level::DEBUG)
+        .iter()
+        .filter(|message| *message == "scheduling pass")
+        .count()
+}
+
+// Planning and starting
+
+#[sqlx::test(migrations = false)]
+async fn queued_job_is_started(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let id = submit(&pool, tmp.path(), 2, 1).await;
+    let before = micros(Timestamp::now());
+
+    engine.tick().await.unwrap();
+
+    let fakes = Fakes::of(tmp.path(), &engine.watched()).await;
+    let job = row(&pool, &id).await;
+    assert_eq!(job.status, JobStatus::Running);
+    assert_eq!(job.assigned_cpus, [0, 1]);
+    assert_eq!(job.assigned_gpus, [0]);
+    let started_at = job.started_at.expect("started_at is set");
+    assert!(before <= started_at && started_at <= Timestamp::now());
+    assert_eq!(engine.watched(), slice::from_ref(&id));
+    wind_down(&pool, engine, &handle, fakes).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn second_job_gets_other_ids(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let first = submit(&pool, tmp.path(), 2, 1).await;
+    engine.tick().await.unwrap();
+    let second = submit(&pool, tmp.path(), 2, 1).await;
+
+    engine.tick().await.unwrap();
+
+    let fakes = Fakes::of(tmp.path(), &engine.watched()).await;
+    let (first, second) = (row(&pool, &first).await, row(&pool, &second).await);
+    assert_eq!(
+        (first.status, first.assigned_cpus, first.assigned_gpus),
+        (JobStatus::Running, vec![0, 1], vec![0])
+    );
+    assert_eq!(
+        (second.status, second.assigned_cpus, second.assigned_gpus),
+        (JobStatus::Running, vec![2, 3], vec![1])
+    );
+    let mut both = vec![first.id, second.id];
+    both.sort_unstable();
+    assert_eq!(engine.watched(), both);
+    wind_down(&pool, engine, &handle, fakes).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn max_workers_is_respected(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let mut deps = deps(&pool, tmp.path(), Behavior::UntilTerm);
+    deps.max_workers = 1;
+    let (mut engine, handle) = engine_with(deps);
+    let ids = [
+        submit(&pool, tmp.path(), 1, 0).await,
+        submit(&pool, tmp.path(), 1, 0).await,
+    ];
+
+    engine.tick().await.unwrap();
+    engine.tick().await.unwrap();
+
+    let fakes = Fakes::of(tmp.path(), &engine.watched()).await;
+    let mut statuses = Vec::new();
+    for id in &ids {
+        statuses.push(row(&pool, id).await.status);
+    }
+    assert_eq!(statuses, [JobStatus::Running, JobStatus::Queued]);
+    assert_eq!(engine.watched(), slice::from_ref(&ids[0]));
+    wind_down(&pool, engine, &handle, fakes).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn unsatisfiable_job_is_skipped_once(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let (mut engine, _handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let id = submit(&pool, tmp.path(), 100, 0).await;
+    let logs = Logs::default();
+
+    for _ in 0..3 {
+        engine
+            .tick()
+            .with_subscriber(logs.dispatch())
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        skip_warnings(&logs, &id),
+        [format!(
+            "Skipping job {id} (user={} name=train): it requests cpus=100 gpus=0 mem=512MB, \
+             which the current resource configuration can never satisfy (largest block of \
+             consecutive GPU IDs: 2). It stays queued until the configuration changes.",
+            current_user()
+        )]
+    );
+
+    configure(&pool, 4, &[0, 2], 8192).await;
+    for _ in 0..2 {
+        engine
+            .tick()
+            .with_subscriber(logs.dispatch())
+            .await
+            .unwrap();
+    }
+
+    let warnings = skip_warnings(&logs, &id);
+    assert_eq!(warnings.len(), 2, "{warnings:#?}");
+    assert!(
+        warnings[1].contains("largest block of consecutive GPU IDs: 1"),
+        "{}",
+        warnings[1]
+    );
+    assert_eq!(row(&pool, &id).await.status, JobStatus::Queued);
+    assert_eq!(engine.watched(), Vec::<JobId>::new());
+}
+
+#[sqlx::test(migrations = false)]
+async fn shrunk_resources_do_not_panic(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    // Holds CPUs 0-1 and GPUs 1 and 3; GPU 1 leaves the managed set below.
+    let holder = running_job(&pool, tmp.path(), |_| {}).await;
+    configure(&pool, 4, &[0], 8192).await;
+    let id = submit(&pool, tmp.path(), 1, 1).await;
+
+    engine.tick().await.unwrap();
+
+    let fakes = Fakes::of(tmp.path(), &engine.watched()).await;
+    let job = row(&pool, &id).await;
+    assert_eq!(job.status, JobStatus::Running);
+    assert_eq!(job.assigned_gpus, [0]);
+    assert_eq!(job.assigned_cpus, [2]);
+    assert_eq!(row(&pool, &holder.id).await.status, JobStatus::Running);
+    wind_down(&pool, engine, &handle, fakes).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn failed_launch_does_not_stop_the_others(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let unknown_user = queued_job(&pool, tmp.path(), |job| {
+        job.username = "no-such-user-for-qjob-tests".into();
+        job.req_gpus = 1;
+        job.priority = 90;
+    })
+    .await
+    .id;
+    let good = queued_job(&pool, tmp.path(), |job| {
+        job.req_gpus = 1;
+        job.priority = 10;
+    })
+    .await
+    .id;
+
+    engine.tick().await.unwrap();
+
+    let fakes = Fakes::of(tmp.path(), &engine.watched()).await;
+    let failed = row(&pool, &unknown_user).await;
+    assert_eq!(failed.status, JobStatus::Failed);
+    assert_eq!(failed.fail_reason, Some(FailReason::Spawn));
+    // Its block stayed reserved for the rest of the pass.
+    assert_eq!(failed.assigned_gpus, [0]);
+    let started = row(&pool, &good).await;
+    assert_eq!(started.status, JobStatus::Running);
+    assert_eq!(started.assigned_gpus, [1]);
+    assert_eq!(engine.watched(), slice::from_ref(&good));
+    wind_down(&pool, engine, &handle, fakes).await;
+}
+
+// The event loop
+
+#[sqlx::test(migrations = false)]
+async fn wake_event_runs_a_tick(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let (engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let run = tokio::spawn(engine.run());
+    let id = submit(&pool, tmp.path(), 2, 1).await;
+
+    handle.wake();
+
+    let job = wait_started(&pool, &id).await;
+    let fakes = Fakes::of(tmp.path(), slice::from_ref(&id)).await;
+    assert_eq!(job.status, JobStatus::Running);
+    assert_eq!(job.assigned_gpus, [0]);
+    fakes.end(&pool).await;
+    stop(&handle, run).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn supervisor_exit_frees_resources(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let first = submit(&pool, tmp.path(), 4, 2).await;
+    let second = submit(&pool, tmp.path(), 1, 1).await;
+    engine.tick().await.unwrap();
+    let fakes = Fakes::of(tmp.path(), &engine.watched()).await;
+    assert_eq!(row(&pool, &first).await.status, JobStatus::Running);
+    assert_eq!(row(&pool, &second).await.status, JobStatus::Queued);
+    let run = tokio::spawn(engine.run());
+
+    fakes.end(&pool).await;
+
+    let job = wait_started(&pool, &second).await;
+    let fakes = Fakes::of(tmp.path(), slice::from_ref(&second)).await;
+    assert_eq!(job.status, JobStatus::Running);
+    assert_eq!((job.assigned_cpus, job.assigned_gpus), (vec![0], vec![0]));
+    fakes.end(&pool).await;
+    stop(&handle, run).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn queued_wakes_cost_one_pass(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let cancelled = submit(&pool, tmp.path(), 1, 0).await;
+    engine.tick().await.unwrap();
+    let mut fakes = Fakes::of(tmp.path(), slice::from_ref(&cancelled)).await;
+    let waiting = submit(&pool, tmp.path(), 1, 0).await;
+    let logs = Logs::default();
+
+    // All queued before the engine reads the first one; Shutdown comes last.
+    let (reply, answered) = oneshot::channel();
+    handle.wake();
+    handle.wake();
+    handle.cancel(cancelled.clone());
+    handle.wake();
+    handle.wake();
+    handle.send(Event::Shutdown(reply));
+    let run = tokio::spawn(engine.run().with_subscriber(logs.dispatch()));
+    tokio::time::timeout(LIMIT, answered)
+        .await
+        .expect("the engine did not stop")
+        .unwrap();
+    tokio::time::timeout(LIMIT, run).await.unwrap().unwrap();
+
+    assert_eq!(row(&pool, &waiting).await.status, JobStatus::Running);
+    fakes.add(tmp.path(), slice::from_ref(&waiting)).await;
+    assert_eq!(passes(&logs), 1);
+    let [(_, cancelled), (_, waiting)] = fakes.0.as_slice() else {
+        panic!("two fakes expected");
+    };
+    // The cancellation queued among the wakes was still delivered.
+    cancelled.exited().await;
+    // The engine has stopped: nothing records the end of the other job.
+    waiting.terminate();
+    waiting.exited().await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn timer_ticks_until_shutdown(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let interval = Duration::from_millis(300);
+    let mut deps = deps(&pool, tmp.path(), Behavior::UntilTerm);
+    deps.poll_interval = interval;
+    let (engine, handle) = engine_with(deps);
+    let first = submit(&pool, tmp.path(), 1, 0).await;
+
+    let started = Instant::now();
+    let run = tokio::spawn(engine.run());
+    wait_started(&pool, &first).await;
+    let elapsed = started.elapsed();
+    let mut fakes = Fakes::of(tmp.path(), slice::from_ref(&first)).await;
+    assert!(elapsed >= interval, "{elapsed:?}");
+    // Nothing sends a wake-up: only the next periodic pass can start it.
+    let second = submit(&pool, tmp.path(), 1, 0).await;
+    wait_started(&pool, &second).await;
+    fakes.add(tmp.path(), slice::from_ref(&second)).await;
+
+    fakes.end(&pool).await;
+    stop(&handle, run).await;
+}

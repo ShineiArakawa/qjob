@@ -27,10 +27,12 @@ pub(super) const EMPTY_WAIT: Duration = Duration::from_secs(2);
 impl Engine {
     /// Matches the database's running and cancelling jobs with their supervisors (design §7.6).
     ///
-    /// A live supervisor is watched again, and sent SIGTERM again if its job is cancelling; the
-    /// other jobs are collected. Jobs already watched are left alone, so a pass may run at any
-    /// time. Job directories and job cgroups of jobs that are not active are then removed, and
-    /// exited supervisors that no thread waited for are reaped.
+    /// First, supervisors started here whose watcher could not start are watched again, or
+    /// reaped if they have exited; their jobs are not judged by `supervisor.json`, which such
+    /// a supervisor may not have written yet. A live supervisor is watched again, and sent
+    /// SIGTERM again if its job is cancelling; the other jobs are collected. Jobs already
+    /// watched are left alone, so a pass may run at any time. Job directories and job cgroups
+    /// of jobs that are not active are then removed.
     ///
     /// The waits for killed cgroups to empty share one two-second deadline per pass; after it, a
     /// group is checked once and, if still populated, left for the next pass. Removing a group
@@ -40,13 +42,17 @@ impl Engine {
     ///
     /// Fails when the active jobs cannot be read; problems with single jobs are logged.
     pub async fn reconcile(&mut self) -> anyhow::Result<()> {
-        self.reap_strays();
+        let adopted = self.adopt_strays();
         let active = active_jobs(&self.deps.pool)
             .await
             .context("reading the active jobs")?;
         let deadline = Instant::now() + EMPTY_WAIT;
         for job in &active {
-            if !self.watched.contains_key(&job.id) {
+            if adopted.contains(&job.id) {
+                if job.status == JobStatus::Cancelling {
+                    self.cancel(&job.id);
+                }
+            } else if !self.watched.contains_key(&job.id) && !self.strays.contains_key(&job.id) {
                 self.reconcile_job(job, deadline).await;
             }
         }
@@ -54,6 +60,7 @@ impl Engine {
             .into_iter()
             .map(|job| job.id)
             .chain(self.watched.keys().cloned())
+            .chain(self.strays.keys().cloned())
             .collect();
         let jobs = self.deps.state_dir.join("jobs");
         let cgroup = self.deps.cgroup.as_ref().map(|root| root.path.clone());
@@ -62,6 +69,34 @@ impl Engine {
         })
         .await
         .context("removing leftovers")
+    }
+
+    /// Watches the unwatched supervisors again and reaps those that have exited; returns the
+    /// jobs watched again.
+    ///
+    /// A stray is unreaped, so its PID still names it and a pidfd opened now is its own.
+    fn adopt_strays(&mut self) -> HashSet<JobId> {
+        let mut adopted = HashSet::new();
+        for (id, mut child) in std::mem::take(&mut self.strays) {
+            match child.try_wait() {
+                Ok(None) => match pidfd_open(child.id()) {
+                    Ok(pidfd) => {
+                        self.watch(&id, pidfd, Some(child));
+                        if self.watched.contains_key(&id) {
+                            info!(job = %id, "watching the supervisor again");
+                            adopted.insert(id);
+                        }
+                    }
+                    Err(error) => {
+                        warn!(job = %id, "cannot watch the supervisor yet: {error}");
+                        self.strays.insert(id, child);
+                    }
+                },
+                Ok(Some(status)) => info!(job = %id, %status, "an unwatched supervisor exited"),
+                Err(error) => warn!(job = %id, "cannot reap the supervisor: {error}"),
+            }
+        }
+        adopted
     }
 
     async fn reconcile_job(&mut self, job: &JobRow, deadline: Instant) {
@@ -331,13 +366,21 @@ fn job_dirs(jobs: &Path) -> Vec<JobId> {
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsFd;
-    use std::os::unix::process::CommandExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Child, Command, Stdio};
 
+    use jiff::Timestamp;
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use qjob_core::job::FailReason;
+    use qjob_core::topology::Topology;
+    use qjob_db::{NewJob, get_job, insert_job, mark_cancelling, mark_running};
+    use qjob_spawn::pidfd_send_signal;
     use qjob_supervisor::cgroup::Controllers;
+    use sqlx::PgPool;
 
+    use super::super::{EngineDeps, EngineHandle, Watch};
     use super::*;
+    use crate::jobenv::JobEnv;
 
     /// A `sleep 300` in a process group of its own; killed and reaped when dropped.
     struct Sleeper(Child);
@@ -440,6 +483,129 @@ mod tests {
         let pid = process.0.id();
         let expected = Pid::from_raw(i32::try_from(pid).unwrap());
         assert_eq!(group_target(pid), Some(expected));
+    }
+
+    /// Sends SIGKILL to a process this test started when dropped.
+    struct KillOnDrop(OwnedFd);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = pidfd_send_signal(self.0.as_fd(), nix::libc::SIGKILL);
+        }
+    }
+
+    /// A `sleep 300` in a process group of its own, and its guard.
+    fn sleeper() -> (Child, KillOnDrop) {
+        let child = Command::new("sleep")
+            .arg("300")
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pidfd = pidfd_open(child.id()).unwrap();
+        (child, KillOnDrop(pidfd))
+    }
+
+    /// An engine over `pool` with the state directory `state`; it never starts a supervisor.
+    fn engine_over(pool: &PgPool, state: &Path) -> Engine {
+        let (handle, rx) = EngineHandle::channel();
+        let deps = EngineDeps {
+            pool: pool.clone(),
+            state_dir: state.to_owned(),
+            cgroup: None,
+            supervisor_cmd: Vec::new(),
+            host_topology: Topology::flat(1, &[]),
+            env: JobEnv::new(None, false),
+            drop_privileges: false,
+            max_workers: 1,
+            poll_interval: Duration::from_secs(30),
+        };
+        Engine::new(deps, handle, rx)
+    }
+
+    /// Inserts a job and marks it `status` (running or cancelling).
+    async fn active_job(pool: &PgPool, status: JobStatus) -> JobId {
+        let job = NewJob {
+            id: JobId::generate(),
+            username: "nobody".into(),
+            name: None,
+            script_path: "/bin/true".into(),
+            workdir: None,
+            req_cpus: 1,
+            req_gpus: 0,
+            req_mem_mb: 1,
+            walltime_sec: None,
+            priority: 50,
+            log_stdout: None,
+            log_stderr: None,
+        };
+        insert_job(pool, &job).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            mark_running(&mut tx, &job.id, &[0], &[], Timestamp::now())
+                .await
+                .unwrap()
+        );
+        if status == JobStatus::Cancelling {
+            assert!(mark_cancelling(&mut tx, &job.id).await.unwrap());
+        }
+        tx.commit().await.unwrap();
+        job.id
+    }
+
+    /// Takes the supervisor of `id` out of the watched table and reaps it once it has exited.
+    fn reap_watched(engine: &mut Engine, id: &JobId) -> std::process::ExitStatus {
+        let Some(Watch::Running(supervisor)) = engine.watched.remove(id) else {
+            panic!("{id} is not watched");
+        };
+        let mut fds = [PollFd::new(supervisor.pidfd.as_fd(), PollFlags::POLLIN)];
+        let ready = poll(&mut fds, PollTimeout::from(10_000u16)).unwrap();
+        assert_eq!(ready, 1, "the supervisor of {id} is still running");
+        supervisor.child.unwrap().wait().unwrap()
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn strays_are_settled_before_supervisor_records(pool: PgPool) {
+        qjob_db::migrate(&pool).await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = engine_over(&pool, tmp.path());
+        // None of the three supervisors has written supervisor.json.
+        let running = active_job(&pool, JobStatus::Running).await;
+        let cancelling = active_job(&pool, JobStatus::Cancelling).await;
+        let exited = active_job(&pool, JobStatus::Running).await;
+        let (child, running_guard) = sleeper();
+        engine.strays.insert(running.clone(), child);
+        let (child, _cancelling_guard) = sleeper();
+        engine.strays.insert(cancelling.clone(), child);
+        let child = Command::new("true").spawn().unwrap();
+        let pidfd = pidfd_open(child.id()).unwrap();
+        poll(
+            &mut [PollFd::new(pidfd.as_fd(), PollFlags::POLLIN)],
+            PollTimeout::from(10_000u16),
+        )
+        .unwrap();
+        engine.strays.insert(exited.clone(), child);
+
+        engine.reconcile().await.unwrap();
+
+        let row = async |id: &JobId| get_job(&pool, id).await.unwrap().unwrap();
+        assert_eq!(row(&running).await.status, JobStatus::Running);
+        assert_eq!(row(&cancelling).await.status, JobStatus::Cancelling);
+        let lost = row(&exited).await;
+        assert_eq!(
+            (lost.status, lost.fail_reason),
+            (JobStatus::Failed, Some(FailReason::Lost))
+        );
+        assert!(engine.strays.is_empty());
+        let mut adopted = vec![running.clone(), cancelling.clone()];
+        adopted.sort_unstable();
+        assert_eq!(engine.watched(), adopted);
+        // The cancelling job's supervisor got SIGTERM; the running one was left alone.
+        let ended = reap_watched(&mut engine, &cancelling);
+        assert_eq!(ended.signal(), Some(nix::libc::SIGTERM));
+        drop(running_guard);
+        let ended = reap_watched(&mut engine, &running);
+        assert_eq!(ended.signal(), Some(nix::libc::SIGKILL));
     }
 
     #[test]

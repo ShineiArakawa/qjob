@@ -3,6 +3,7 @@
 
 pub mod engine_setup;
 pub mod fake_supervisor;
+pub mod logs;
 
 use std::sync::Arc;
 

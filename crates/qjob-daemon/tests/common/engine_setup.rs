@@ -67,8 +67,8 @@ pub fn engine(pool: &PgPool, tmp: &Path, behavior: Behavior) -> (Engine, EngineH
     engine_with(deps(pool, tmp, behavior))
 }
 
-/// Inserts a job for the current user with `job.sh` in `tmp`, running on [`CPUS`] and [`GPUS`].
-pub async fn running_job(pool: &PgPool, tmp: &Path, edit: impl FnOnce(&mut NewJob)) -> JobRow {
+/// Inserts a queued job for the current user with `job.sh` in `tmp`: 2 CPUs, 2 GPUs, 512 MB.
+pub async fn queued_job(pool: &PgPool, tmp: &Path, edit: impl FnOnce(&mut NewJob)) -> JobRow {
     let script = tmp.join("job.sh");
     fs::write(&script, "exit 0\n").unwrap();
     let mut job = NewJob {
@@ -86,7 +86,12 @@ pub async fn running_job(pool: &PgPool, tmp: &Path, edit: impl FnOnce(&mut NewJo
         log_stderr: None,
     };
     edit(&mut job);
-    let id = insert_job(pool, &job).await.unwrap().id;
+    insert_job(pool, &job).await.unwrap()
+}
+
+/// [`queued_job`], then marked running on [`CPUS`] and [`GPUS`].
+pub async fn running_job(pool: &PgPool, tmp: &Path, edit: impl FnOnce(&mut NewJob)) -> JobRow {
+    let id = queued_job(pool, tmp, edit).await.id;
     let mut tx = pool.begin().await.unwrap();
     assert!(
         mark_running(&mut tx, &id, &CPUS, &GPUS, Timestamp::now())
@@ -141,5 +146,8 @@ pub async fn stop(handle: &EngineHandle, run: JoinHandle<()>) {
     tokio::time::timeout(LIMIT, handle.shutdown())
         .await
         .expect("the engine did not stop");
-    run.await.unwrap();
+    tokio::time::timeout(LIMIT, run)
+        .await
+        .expect("the engine kept running after it answered")
+        .unwrap();
 }

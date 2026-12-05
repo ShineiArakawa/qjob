@@ -1,0 +1,211 @@
+//! Starting queued jobs (design §7.3).
+
+use std::collections::HashSet;
+
+use anyhow::Context;
+use jiff::Timestamp;
+use qjob_core::gpu_blocks::max_contiguous_run;
+use qjob_core::job::{JobId, JobStatus};
+use qjob_core::schedule::{AGING_FACTOR, Limits, PlanInput, QueuedJob, RunningJob, plan};
+use qjob_db::{
+    JobRow, ResourceRow, active_jobs, get_job, lock_resources, mark_running, queued_jobs,
+};
+use tracing::{debug, warn};
+
+use super::Engine;
+
+/// Queued jobs already warned about as unsatisfiable, under one resource configuration.
+#[derive(Debug, Default)]
+pub(super) struct Unsatisfiable {
+    /// `updated_at` of the configuration the set belongs to.
+    config: Option<Timestamp>,
+    warned: HashSet<JobId>,
+}
+
+impl Unsatisfiable {
+    /// Records `now`, the jobs the configuration of `updated_at` cannot satisfy, and returns
+    /// those not warned about yet.
+    ///
+    /// A new configuration forgets every warning; a job no longer in `now` is forgotten too.
+    fn update<'a>(&mut self, updated_at: Timestamp, now: &'a [JobId]) -> Vec<&'a JobId> {
+        if self.config != Some(updated_at) {
+            self.config = Some(updated_at);
+            self.warned.clear();
+        }
+        let fresh = now.iter().filter(|id| !self.warned.contains(id)).collect();
+        self.warned = now.iter().cloned().collect();
+        fresh
+    }
+}
+
+impl Engine {
+    /// Runs one scheduling pass: starts the queued jobs that fit now.
+    ///
+    /// The plan is made and recorded in one transaction that holds the resource row; the
+    /// jobs are launched after the commit. A job the configuration can never satisfy is
+    /// warned about once, until the configuration changes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the plan cannot be read or recorded; a job that cannot be launched is logged.
+    pub async fn tick(&mut self) -> anyhow::Result<()> {
+        let now = Timestamp::now();
+        let mut tx = self.deps.pool.begin().await.context("planning")?;
+        let resources = lock_resources(&mut tx)
+            .await
+            .context("reading the resources")?;
+        let active = active_jobs(&mut *tx)
+            .await
+            .context("reading the active jobs")?;
+        let queued = queued_jobs(&mut *tx).await.context("reading the queue")?;
+
+        let limits = Limits {
+            total_cpus: resources.total_cpus,
+            gpu_ids: resources.gpu_ids.clone(),
+            total_mem_mb: resources.total_mem_mb,
+            max_walltime_sec: resources.max_walltime_sec,
+        };
+        let topology = self
+            .deps
+            .host_topology
+            .managed(limits.total_cpus, &limits.gpu_ids);
+        let running: Vec<RunningJob> = active.iter().map(running_job).collect();
+        let waiting: Vec<QueuedJob> = queued.iter().map(queued_job).collect();
+        let plan = plan(&PlanInput {
+            now,
+            limits: &limits,
+            topology: &topology,
+            running: &running,
+            queued: &waiting,
+            max_workers: self.deps.max_workers,
+            aging_factor: AGING_FACTOR,
+        });
+        self.warn_unsatisfiable(&resources, &queued, &plan.unsatisfiable);
+
+        let mut started = Vec::with_capacity(plan.starts.len());
+        for start in plan.starts {
+            let marked = mark_running(&mut tx, &start.id, &start.cpus, &start.gpus, now)
+                .await
+                .with_context(|| format!("marking job {} running", start.id))?;
+            if marked {
+                started.push(start.id);
+            } else {
+                debug!(job = %start.id, "the job left the queue before it could start");
+            }
+        }
+        tx.commit().await.context("recording the started jobs")?;
+        debug!(started = started.len(), "scheduling pass");
+
+        for id in &started {
+            self.launch_started(id).await;
+        }
+        Ok(())
+    }
+
+    /// Launches a job this pass marked running; failures are logged.
+    async fn launch_started(&mut self, id: &JobId) {
+        let job = match get_job(&self.deps.pool, id).await {
+            Ok(Some(job)) if job.status.is_active() => job,
+            Ok(Some(job)) => {
+                debug!(job = %id, status = job.status.as_str(), "not starting an ended job");
+                return;
+            }
+            Ok(None) => {
+                warn!(job = %id, "the job vanished before it could start");
+                return;
+            }
+            Err(error) => {
+                warn!(job = %id, "cannot read the job to start it: {error}");
+                return;
+            }
+        };
+        if let Err(error) = self.launch(&job).await {
+            warn!(job = %id, "{error:#}");
+        }
+    }
+
+    fn warn_unsatisfiable(&mut self, resources: &ResourceRow, queued: &[JobRow], ids: &[JobId]) {
+        let fresh = self.unsatisfiable.update(resources.updated_at, ids);
+        if fresh.is_empty() {
+            return;
+        }
+        let largest = max_contiguous_run(resources.gpu_ids.iter().copied());
+        let rows = fresh
+            .into_iter()
+            .filter_map(|id| queued.iter().find(|job| job.id == *id));
+        for job in rows {
+            warn!(
+                "Skipping job {} (user={} name={}): it requests cpus={} gpus={} mem={}MB, which \
+                 the current resource configuration can never satisfy (largest block of \
+                 consecutive GPU IDs: {largest}). It stays queued until the configuration \
+                 changes.",
+                job.id,
+                job.username,
+                job.name.as_deref().unwrap_or("None"),
+                job.req_cpus,
+                job.req_gpus,
+                job.req_mem_mb,
+            );
+        }
+    }
+}
+
+fn running_job(job: &JobRow) -> RunningJob {
+    RunningJob {
+        id: job.id.clone(),
+        cpus: job.assigned_cpus.clone(),
+        gpus: job.assigned_gpus.clone(),
+        mem_mb: job.req_mem_mb,
+        walltime_sec: job.walltime_sec,
+        started_at: job.started_at,
+        cancelling: job.status == JobStatus::Cancelling,
+    }
+}
+
+fn queued_job(job: &JobRow) -> QueuedJob {
+    QueuedJob {
+        id: job.id.clone(),
+        cpus: job.req_cpus,
+        gpus: job.req_gpus,
+        mem_mb: job.req_mem_mb,
+        walltime_sec: job.walltime_sec,
+        priority: job.priority,
+        submitted_at: job.submitted_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONE: [&JobId; 0] = [];
+
+    fn ids(names: &[&str]) -> Vec<JobId> {
+        names.iter().map(|name| name.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn each_job_is_reported_once_per_configuration() {
+        let config = Timestamp::UNIX_EPOCH;
+        let changed = config + jiff::SignedDuration::from_secs(1);
+        let both = ids(&["aaaaaaaaaaaa", "bbbbbbbbbbbb"]);
+        let mut reports = Unsatisfiable::default();
+
+        assert_eq!(reports.update(config, &both[..1]), [&both[0]]);
+        assert_eq!(reports.update(config, &both), [&both[1]]);
+        assert_eq!(reports.update(config, &both), NONE);
+        assert_eq!(reports.update(changed, &both), [&both[0], &both[1]]);
+        assert_eq!(reports.update(changed, &both), NONE);
+    }
+
+    #[test]
+    fn a_job_no_longer_reported_is_forgotten() {
+        let config = Timestamp::UNIX_EPOCH;
+        let job = ids(&["aaaaaaaaaaaa"]);
+        let mut reports = Unsatisfiable::default();
+
+        assert_eq!(reports.update(config, &job), [&job[0]]);
+        assert_eq!(reports.update(config, &[]), NONE);
+        assert_eq!(reports.update(config, &job), [&job[0]]);
+    }
+}

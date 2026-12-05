@@ -7,8 +7,9 @@
 mod finalize;
 mod launch;
 mod reconcile;
+mod tick;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
@@ -25,6 +26,7 @@ use qjob_spawn::pidfd_send_signal;
 use qjob_supervisor::cgroup::Controllers;
 use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tracing::{debug, error, info, warn};
 
 pub use finalize::{Outcome, decide};
@@ -118,7 +120,7 @@ pub struct EngineDeps {
     pub drop_privileges: bool,
     /// Most jobs running at once.
     pub max_workers: usize,
-    /// Period of the self-sent [`Event::Tick`].
+    /// Period of the engine's own [`Event::Tick`]; must not be zero.
     pub poll_interval: Duration,
 }
 
@@ -147,8 +149,9 @@ pub struct Engine {
     handle: EngineHandle,
     rx: mpsc::UnboundedReceiver<Event>,
     watched: HashMap<JobId, Watch>,
-    /// Supervisors started here that no thread waits for; reaped once they exit.
-    strays: Vec<Child>,
+    /// Supervisors started here that no thread waits for, by job.
+    strays: HashMap<JobId, Child>,
+    unsatisfiable: tick::Unsatisfiable,
 }
 
 impl Engine {
@@ -160,14 +163,32 @@ impl Engine {
             handle,
             rx,
             watched: HashMap::new(),
-            strays: Vec::new(),
+            strays: HashMap::new(),
+            unsatisfiable: tick::Unsatisfiable::default(),
         }
     }
 
     /// Handles events one at a time until [`Event::Shutdown`]; running supervisors are left alone.
+    ///
+    /// Sends itself [`Event::Tick`] every `poll_interval`, the first a full interval after the
+    /// start. A scheduling pass covers every [`Event::Wake`] queued before it, so those are
+    /// dropped; the other events keep their order. Failures are logged and the loop goes on.
     pub async fn run(mut self) {
-        while let Some(event) = self.rx.recv().await {
+        let period = self.deps.poll_interval;
+        let mut ticks = interval_at(Instant::now() + period, period);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut backlog = VecDeque::new();
+        while let Some(event) = self.next_event(&mut backlog, &mut ticks).await {
             match event {
+                Event::Wake => self.schedule(&mut backlog).await,
+                Event::Tick => {
+                    self.retry_pending().await;
+                    if let Err(error) = self.reconcile().await {
+                        warn!("cannot reconcile the jobs: {error:#}");
+                    }
+                    self.schedule(&mut backlog).await;
+                }
+                Event::Cancel(id) => self.cancel(&id),
                 Event::SupervisorExited(id) => {
                     if !self.watched.contains_key(&id) {
                         debug!(job = %id, "exit of an unwatched supervisor ignored");
@@ -175,20 +196,40 @@ impl Engine {
                         warn!(job = %id, "cannot record the end of the job: {error:#}");
                     }
                 }
-                Event::Cancel(id) => self.cancel(&id),
-                Event::Tick => {
-                    self.retry_pending().await;
-                    if let Err(error) = self.reconcile().await {
-                        warn!("cannot reconcile the jobs: {error:#}");
-                    }
-                }
                 Event::Shutdown(reply) => {
                     let _ = reply.send(());
                     return;
                 }
-                // Scheduling comes with Task 18.
-                Event::Wake => {}
             }
+        }
+    }
+
+    /// The backlog's first event, else the next one queued or due on `ticks`; `None` once the
+    /// queue has closed.
+    async fn next_event(
+        &mut self,
+        backlog: &mut VecDeque<Event>,
+        ticks: &mut Interval,
+    ) -> Option<Event> {
+        if let Some(event) = backlog.pop_front() {
+            return Some(event);
+        }
+        tokio::select! {
+            event = self.rx.recv() => event,
+            _ = ticks.tick() => Some(Event::Tick),
+        }
+    }
+
+    /// Runs a scheduling pass, after moving the events queued so far to `backlog` minus the
+    /// wake-ups the pass covers.
+    async fn schedule(&mut self, backlog: &mut VecDeque<Event>) {
+        while let Ok(event) = self.rx.try_recv() {
+            if !matches!(event, Event::Wake) {
+                backlog.push_back(event);
+            }
+        }
+        if let Err(error) = self.tick().await {
+            warn!("cannot schedule the queue: {error:#}");
         }
     }
 
@@ -266,15 +307,11 @@ impl Engine {
             Err(error) => {
                 error!(job = %id, "cannot watch the supervisor, trying again later: {error}");
                 self.watched.remove(id);
-                self.strays.extend(supervisor.child);
+                if let Some(child) = supervisor.child {
+                    self.strays.insert(id.clone(), child);
+                }
             }
         }
-    }
-
-    /// Reaps the unwatched supervisors that have exited.
-    fn reap_strays(&mut self) {
-        self.strays
-            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
     }
 }
 

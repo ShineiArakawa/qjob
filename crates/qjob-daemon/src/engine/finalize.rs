@@ -86,7 +86,9 @@ impl Engine {
                 }
                 Err(error) => {
                     warn!(job = %id, "cannot tell whether the supervisor runs: {error}");
-                    self.strays.extend(supervisor.child);
+                    if let Some(child) = supervisor.child {
+                        self.strays.insert(id.clone(), child);
+                    }
                     return Ok(());
                 }
             }
