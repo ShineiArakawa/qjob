@@ -11,7 +11,7 @@
 //! test calls before its engine exists, both call it.
 
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -27,7 +27,14 @@ use tracing_subscriber::registry::LookupSpan;
 /// Name of the span that marks a test's events, and of its key field.
 const SPAN: &str = "test_logs";
 
-type Records = Mutex<Vec<(Level, String)>>;
+/// What one test logged.
+#[derive(Default)]
+struct Records {
+    /// Level and message of each event.
+    events: Mutex<Vec<(Level, String)>>,
+    /// Every field of every event and of every span opened inside the test span.
+    written: Mutex<String>,
+}
 
 /// The records of every [`Logs`] still alive, by key.
 static SINKS: Mutex<Option<HashMap<u64, Weak<Records>>>> = Mutex::new(None);
@@ -77,12 +84,18 @@ impl Logs {
     /// The messages logged at `level`, oldest first.
     pub fn at(&self, level: Level) -> Vec<String> {
         self.records
+            .events
             .lock()
             .unwrap()
             .iter()
             .filter(|(at, _)| *at == level)
             .map(|(_, message)| message.clone())
             .collect()
+    }
+
+    /// Every field of the events and of the spans inside [`Logs::span`], as `name=value` lines.
+    pub fn written(&self) -> String {
+        self.records.written.lock().unwrap().clone()
     }
 }
 
@@ -114,6 +127,14 @@ where
 
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         if attrs.metadata().name() != SPAN {
+            let sink = ctx.span_scope(id).and_then(|mut scope| {
+                scope.find_map(|span| span.extensions().get::<Sink>().map(|sink| sink.0.clone()))
+            });
+            if let Some(records) = sink {
+                let mut fields = Fields::default();
+                attrs.record(&mut fields);
+                records.written.lock().unwrap().push_str(&fields.0);
+            }
             return;
         }
         let mut key = Key::default();
@@ -139,10 +160,24 @@ where
         };
         let mut message = Message::default();
         event.record(&mut message);
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        records.written.lock().unwrap().push_str(&fields.0);
         records
+            .events
             .lock()
             .unwrap()
             .push((*event.metadata().level(), message.0));
+    }
+}
+
+/// Every field, as `name=value` lines.
+#[derive(Default)]
+struct Fields(String);
+
+impl Visit for Fields {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        let _ = writeln!(self.0, "{}={value:?}", field.name());
     }
 }
 

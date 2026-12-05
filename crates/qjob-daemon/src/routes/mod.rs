@@ -13,6 +13,7 @@ use axum::Router;
 use axum::http::StatusCode;
 use problem_details::ProblemDetails;
 use qjob_api::problem::Problem;
+use tower_http::trace::TraceLayer;
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 use utoipa_axum::router::OpenApiRouter;
@@ -67,11 +68,15 @@ fn api() -> OpenApiRouter<AppState> {
 }
 
 /// The API with `/openapi.json` and `/docs`; unknown paths and methods get problem responses.
+///
+/// Requests are logged at DEBUG (server errors at ERROR), without headers, so that no token is
+/// logged.
 pub fn router(state: AppState) -> Router {
     let (api, doc) = api().split_for_parts();
     api.merge(docs::router(doc))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
+        .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 

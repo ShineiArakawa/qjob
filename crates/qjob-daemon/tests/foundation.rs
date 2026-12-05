@@ -8,6 +8,7 @@ use axum::http::header::{ALLOW, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use axum::http::{Method, Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
+use common::logs::Logs;
 use common::{TestApp, assert_problem, default_host, expect_problem, parse_json, send};
 use qjob_daemon::auth::{AdminPolicy, AdminUser, CurrentUser};
 use qjob_daemon::error::ApiError;
@@ -15,6 +16,7 @@ use qjob_daemon::extract::{Json, Path, Query};
 use qjob_daemon::state::AppState;
 use serde_json::json;
 use sqlx::PgPool;
+use tracing::{Instrument, Level};
 
 const INVALID_TOKEN: &str = "Invalid or missing token.";
 
@@ -26,6 +28,30 @@ async fn health_returns_ok(pool: PgPool) {
     let (status, _, body) = app.call(Method::GET, "/health", None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
+}
+
+#[sqlx::test(migrations = false)]
+async fn requests_are_logged_at_debug_without_their_headers(pool: PgPool) {
+    let logs = Logs::default();
+    let mut app = TestApp::new(pool).await;
+    let token = app.alice.clone();
+
+    let (status, _, _) = app
+        .call(Method::GET, "/jobs", Some(&token), None)
+        .instrument(logs.span())
+        .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let debug = logs.at(Level::DEBUG);
+    for message in ["started processing request", "finished processing request"] {
+        assert!(debug.iter().any(|m| m == message), "{debug:#?}");
+    }
+    for level in [Level::INFO, Level::WARN, Level::ERROR] {
+        assert_eq!(logs.at(level), Vec::<String>::new(), "{level}");
+    }
+    let written = logs.written();
+    assert!(written.contains("uri=/jobs"), "{written}");
+    assert!(!written.contains(&token), "{written}");
 }
 
 // Authentication
