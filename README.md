@@ -2,6 +2,9 @@
 
 日本語: [README.ja.md](README.ja.md)
 
+> [!NOTE]
+> The `main` branch now holds qjob 2.x, which is written in Rust. The earlier Python implementation (qjob 1.x) has moved to the [`release/python`](https://github.com/ShineiArakawa/qjob/tree/release/python) branch. To move a server from the Python version to this one, see [Migrating from the Python version](docs/migrating-from-python.md).
+
 qjob is a lightweight job scheduler for a single GPU server that several people share. You write an ordinary shell script, state what it needs (CPUs, GPUs, memory, time) in `#QJOB` comment lines, and submit it. qjob keeps the jobs in a queue and starts each one when the resources it asked for are free, so that users do not collide on the same GPUs.
 
 It is meant for the shared server of a research lab, where a full HPC scheduler such as Slurm is more than is needed.
@@ -154,7 +157,4 @@ The detailed documentation is in [`docs/`](docs/index.md):
 | [Operational notes and limitations](docs/limitations.md) | What qjob does not do |
 | [Migrating from the Python version](docs/migrating-from-python.md) | Moving a server from qjob 1.x |
 
-Also in this repository:
-
-- [`skills/qjob/`](skills/qjob): a skill that teaches [Claude Code](https://claude.com/claude-code) to run long or GPU work through qjob. Copy the directory to `~/.claude/skills/qjob` to use it.
-- The earlier Python version (qjob 1.x) is on the [`release/python`](https://github.com/ShineiArakawa/qjob/tree/release/python) branch.
+The repository also contains [`skills/qjob/`](skills/qjob), a skill that teaches [Claude Code](https://claude.com/claude-code) to run long or GPU work through qjob. Copy the directory to `~/.claude/skills/qjob` to use it.

@@ -2,6 +2,9 @@
 
 English: [README.md](README.md)
 
+> [!NOTE]
+> `main` ブランチは、Rust で書かれた qjob 2.x になりました。従来の Python 実装(qjob 1.x)は [`release/python`](https://github.com/ShineiArakawa/qjob/tree/release/python) ブランチに移りました。Python 版のサーバーをこの版へ移す手順は、[Python 版からの移行](docs/migrating-from-python.ja.md)を参照してください。
+
 qjob は、複数人で共有する 1 台の GPU サーバーのための、軽量なジョブスケジューラです。利用者は普通のシェルスクリプトを書き、必要な資源(CPU、GPU、メモリ、時間)を `#QJOB` で始まるコメント行に書いて投入します。qjob はジョブをキューに入れ、要求された資源が空いたときに起動します。そのため、利用者どうしで同じ GPU を取り合うことがなくなります。
 
 想定しているのは、研究室の共有サーバーです。Slurm のような本格的な HPC スケジューラを入れるほどではない、という環境に向いています。
@@ -154,7 +157,4 @@ qjob reservation list
 | [運用上の注意と制限](docs/limitations.ja.md) | qjob が行わないこと |
 | [Python 版からの移行](docs/migrating-from-python.ja.md) | qjob 1.x のサーバーを移行する手順 |
 
-このリポジトリには、ほかに次のものがあります。
-
-- [`skills/qjob/`](skills/qjob): 長時間の処理や GPU を使う処理を qjob 経由で実行するよう [Claude Code](https://claude.com/claude-code) に教えるスキルです。使うには、このディレクトリを `~/.claude/skills/qjob` にコピーします。
-- 以前の Python 版(qjob 1.x)は、[`release/python`](https://github.com/ShineiArakawa/qjob/tree/release/python) ブランチにあります。
+このリポジトリには、[`skills/qjob/`](skills/qjob) も入っています。長時間の処理や GPU を使う処理を qjob 経由で実行するよう [Claude Code](https://claude.com/claude-code) に教えるスキルです。使うには、このディレクトリを `~/.claude/skills/qjob` にコピーします。
