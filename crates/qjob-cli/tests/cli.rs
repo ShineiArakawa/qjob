@@ -3,7 +3,8 @@
 //! Every run starts from an empty environment and names its API address, token file, home
 //! directory and env file, so nothing can reach the default address or a `.env` of the checkout.
 
-use std::net::TcpListener;
+use std::io::ErrorKind;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
@@ -76,10 +77,17 @@ impl Sandbox {
 /// Log content with the job's own color sequences.
 const ANSI_LOG: &str = "\x1b[31mred\x1b[0m\n";
 
-/// A URL on which nothing listens.
+/// A URL on which nothing listens, refused until the test process ends.
+///
+/// The port stays bound by a socket that never listens and is never closed: a connection to it
+/// is refused, and no other test can bind it, as it could a port that was only released.
 fn closed_url() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("http://{}", listener.local_addr().unwrap())
+    // Without `SO_REUSEADDR`, which only listeners ask for.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    std::mem::forget(socket);
+    url
 }
 
 fn stdout(output: &Output) -> String {
@@ -499,6 +507,21 @@ fn service_commands_document_themselves() {
 
 // ----------------------------------------------------------------------------
 // Settings
+
+/// The closed address refuses connections, and even a listener that asks to reuse the address
+/// cannot take its port.
+#[test]
+fn the_closed_address_stays_refused() {
+    let url = closed_url();
+    let addr = url.strip_prefix("http://").unwrap();
+    let connect = || TcpStream::connect(addr).unwrap_err().kind();
+    assert_eq!(connect(), ErrorKind::ConnectionRefused);
+    assert_eq!(
+        TcpListener::bind(addr).unwrap_err().kind(),
+        ErrorKind::AddrInUse
+    );
+    assert_eq!(connect(), ErrorKind::ConnectionRefused);
+}
 
 #[test]
 fn status_without_a_daemon_names_the_url() {
