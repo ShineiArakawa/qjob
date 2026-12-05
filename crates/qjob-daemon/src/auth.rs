@@ -1,0 +1,253 @@
+//! Bearer-token authentication and the admin rule.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use axum::extract::FromRequestParts;
+use axum::http::HeaderMap;
+use axum::http::header::AUTHORIZATION;
+use axum::http::request::Parts;
+use nix::unistd::{Group, User};
+use sha2::{Digest, Sha256};
+
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// OS group whose members are admins.
+pub const ADMIN_GROUP: &str = "qjob_admin";
+
+const INVALID_TOKEN: &str = "Invalid or missing token.";
+const ADMIN_REQUIRED: &str = "Admin privileges required.";
+
+/// SHA-256 of the token in lowercase hex, the form stored in the database.
+#[must_use]
+pub fn hash_token(token: &str) -> String {
+    hex(&Sha256::digest(token.as_bytes()))
+}
+
+/// A new token: 32 random bytes in lowercase hex.
+///
+/// # Panics
+///
+/// Panics if the operating system cannot provide random bytes.
+#[must_use]
+pub fn generate_token() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("OS randomness is unavailable");
+    hex(&bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(2 * bytes.len()), |mut hex, byte| {
+            write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+            hex
+        })
+}
+
+/// Who counts as an admin.
+#[derive(Clone, Debug)]
+pub struct AdminPolicy {
+    users: Vec<String>,
+    group: String,
+}
+
+impl AdminPolicy {
+    /// Admins are the comma-separated `admin_users` (default `root`) and the [`ADMIN_GROUP`].
+    #[must_use]
+    pub fn new(admin_users: Option<&str>) -> Self {
+        let users = admin_users
+            .unwrap_or("root")
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Self {
+            users,
+            group: ADMIN_GROUP.to_owned(),
+        }
+    }
+
+    /// Whether `username` is listed or belongs to the admin group.
+    ///
+    /// Group membership is looked up on each call and may block on NSS.
+    #[must_use]
+    pub fn is_admin(&self, username: &str) -> bool {
+        self.users.iter().any(|name| name == username) || self.in_group(username)
+    }
+
+    fn in_group(&self, username: &str) -> bool {
+        match Group::from_name(&self.group) {
+            Ok(group) => group.is_some_and(|group| group_admits(&group, username)),
+            Err(err) => {
+                tracing::warn!(group = %self.group, %err, "cannot look up the admin group");
+                false
+            }
+        }
+    }
+}
+
+/// Whether `group` lists `username` as a member or is the user's primary group.
+fn group_admits(group: &Group, username: &str) -> bool {
+    if group.mem.iter().any(|member| member == username) {
+        return true;
+    }
+    match User::from_name(username) {
+        Ok(user) => user.is_some_and(|user| user.gid == group.gid),
+        Err(err) => {
+            tracing::warn!(user = username, %err, "cannot look up a user");
+            false
+        }
+    }
+}
+
+/// The token of `Authorization: Bearer <token>`; the scheme is case-insensitive.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = headers.get(AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    let valid =
+        scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && !token.starts_with(' ');
+    valid.then_some(token)
+}
+
+fn invalid_token() -> ApiError {
+    ApiError::Unauthorized(INVALID_TOKEN.to_owned())
+}
+
+/// The user who owns the request's bearer token; rejects with 401 otherwise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurrentUser {
+    /// OS username the token was issued to.
+    pub name: String,
+    /// Whether the user is an admin.
+    pub admin: bool,
+}
+
+impl FromRequestParts<AppState> for CurrentUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let token = bearer_token(&parts.headers).ok_or_else(invalid_token)?;
+        let name = qjob_db::user_for_token_hash(&state.pool, &hash_token(token))
+            .await?
+            .ok_or_else(invalid_token)?;
+        let policy = Arc::clone(&state.admin);
+        let user = name.clone();
+        let admin = tokio::task::spawn_blocking(move || policy.is_admin(&user))
+            .await
+            .map_err(anyhow::Error::from)?;
+        Ok(Self { name, admin })
+    }
+}
+
+/// A [`CurrentUser`] who is an admin; rejects others with 403.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminUser(pub CurrentUser);
+
+impl FromRequestParts<AppState> for AdminUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let user = CurrentUser::from_request_parts(parts, state).await?;
+        if user.admin {
+            Ok(Self(user))
+        } else {
+            Err(ApiError::Forbidden(ADMIN_REQUIRED.to_owned()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use axum::http::HeaderValue;
+    use nix::unistd::{Gid, getuid};
+
+    use super::*;
+
+    fn current_user() -> User {
+        User::from_uid(getuid())
+            .unwrap()
+            .expect("the test user has a passwd entry")
+    }
+
+    #[test]
+    fn hash_is_lowercase_sha256_hex() {
+        assert_eq!(
+            hash_token("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn generated_tokens_are_64_hex_digits_and_differ() {
+        let token = generate_token();
+        assert_eq!(token.len(), 64);
+        assert!(
+            token
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_ne!(token, generate_token());
+    }
+
+    #[test]
+    fn bearer_token_parsing() {
+        let parse = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+            bearer_token(&headers).map(str::to_owned)
+        };
+        assert_eq!(parse("Bearer abc").as_deref(), Some("abc"));
+        assert_eq!(parse("bEaReR abc").as_deref(), Some("abc"));
+        for value in [
+            "Bearer",
+            "Bearer ",
+            "Bearer  abc",
+            "Basic abc",
+            "abc",
+            "Bearer\tabc",
+        ] {
+            assert_eq!(parse(value), None, "{value:?}");
+        }
+        assert_eq!(bearer_token(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn group_admits_listed_members_and_primary_group() {
+        let me = current_user();
+        let group = |gid: Gid, mem: &[&str]| Group {
+            name: ADMIN_GROUP.to_owned(),
+            passwd: CString::default(),
+            gid,
+            mem: mem.iter().map(|&m| m.to_owned()).collect(),
+        };
+        let other_gid = Gid::from_raw(me.gid.as_raw().wrapping_add(1));
+        assert!(group_admits(&group(other_gid, &["carol"]), "carol"));
+        assert!(!group_admits(&group(other_gid, &["carol"]), &me.name));
+        assert!(group_admits(&group(me.gid, &[]), &me.name));
+        assert!(!group_admits(&group(me.gid, &[]), "qjob-test-no-such-user"));
+    }
+
+    #[test]
+    fn is_admin_through_the_os_group() {
+        let me = current_user();
+        let primary = Group::from_gid(me.gid)
+            .unwrap()
+            .expect("primary group exists");
+        let policy = AdminPolicy {
+            users: Vec::new(),
+            group: primary.name,
+        };
+        assert!(policy.is_admin(&me.name));
+        assert!(!policy.is_admin("qjob-test-no-such-user"));
+
+        let missing = AdminPolicy {
+            users: Vec::new(),
+            group: "qjob-test-no-such-group".to_owned(),
+        };
+        assert!(!missing.is_admin(&me.name));
+    }
+}

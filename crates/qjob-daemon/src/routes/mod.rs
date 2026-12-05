@@ -1,0 +1,72 @@
+//! HTTP routes and their `OpenAPI` document.
+
+mod docs;
+mod health;
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::response::Response;
+use qjob_api::problem::Problem;
+use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
+use utoipa::{Modify, OpenApi};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
+
+use crate::error::{ApiError, problem};
+use crate::state::AppState;
+
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "qjob",
+        version = env!("CARGO_PKG_VERSION"),
+        description = "A lightweight job scheduler designed for single-node lab-scale GPU servers.",
+    ),
+    modifiers(&BearerAuth),
+    security(("bearer" = [])),
+    components(schemas(Problem)),
+)]
+struct ApiDoc;
+
+/// Declares the `bearer` scheme, which every operation requires unless it overrides `security`.
+struct BearerAuth;
+
+impl Modify for BearerAuth {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        openapi
+            .components
+            .get_or_insert_default()
+            .add_security_scheme(
+                "bearer",
+                SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)),
+            );
+    }
+}
+
+/// The documented routes; each one registered here appears in the `OpenAPI` document.
+fn api() -> OpenApiRouter<AppState> {
+    let mut doc = ApiDoc::openapi();
+    // The derive reads Cargo's empty `CARGO_PKG_LICENSE` as a license named "".
+    doc.info.license = None;
+    OpenApiRouter::with_openapi(doc).routes(routes!(health::health))
+}
+
+/// The API with `/openapi.json` and `/docs`; unknown paths and methods get problem responses.
+pub fn router(state: AppState) -> Router {
+    let (api, doc) = api().split_for_parts();
+    api.merge(docs::router(doc))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .with_state(state)
+}
+
+async fn not_found() -> ApiError {
+    ApiError::NotFound("Not Found".to_owned())
+}
+
+async fn method_not_allowed() -> Response {
+    problem(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "Method Not Allowed".to_owned(),
+    )
+}

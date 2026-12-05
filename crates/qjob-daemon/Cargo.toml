@@ -5,5 +5,28 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+getrandom.workspace = true
+nix.workspace = true
+qjob-api.workspace = true
+qjob-core.workspace = true
+qjob-db.workspace = true
+qjob-supervisor.workspace = true
+serde.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+utoipa.workspace = true
+utoipa-axum.workspace = true
+utoipa-scalar.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tower.workspace = true
+
 [lints]
 workspace = true

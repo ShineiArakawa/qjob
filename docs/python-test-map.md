@@ -210,6 +210,7 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_runner.py::TestRunJobEndToEnd::test_env_vars_available_in_script` | `qjob-cli/tests/supervise.rs::success` | The script sees the environment given in `spec.json`; building it (`QJOB_JOB_ID` and the rest) is a later task (Task 14) |
 | `tests/test_runner.py::TestRunJobEndToEnd::test_job_runs_in_configured_workdir` | `qjob-cli/tests/supervise.rs::runs_in_workdir` | The working directory differs from the script's directory |
 | `tests/test_runner.py::TestRunJobEndToEnd::test_shutdown_active_jobs_terminates_running_process` | `qjob-cli/tests/supervise.rs::terminated_from_outside` | Daemon shutdown leaves jobs running (§7.1); the test asserts that SIGTERM to the supervisor stops the job with reason `terminated` |
+| `tests/test_api.py::TestHealth::test_returns_ok` | `qjob-daemon/tests/foundation.rs::health_returns_ok` |  |
 
 ## Python test counts
 

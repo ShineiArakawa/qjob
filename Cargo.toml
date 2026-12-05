@@ -8,11 +8,14 @@ edition = "2024"
 rust-version = "1.100"
 
 [workspace.dependencies]
+qjob-api = { path = "crates/qjob-api" }
 qjob-core = { path = "crates/qjob-core" }
+qjob-db = { path = "crates/qjob-db" }
 qjob-spawn = { path = "crates/qjob-spawn" }
 qjob-supervisor = { path = "crates/qjob-supervisor" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "signal", "process", "fs", "sync"] }
 axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["trace"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
