@@ -84,7 +84,7 @@ pub struct ReservationResponse {
     pub name: String,
     /// Owning user.
     pub owner: String,
-    /// Users who may run jobs in it, the owner excluded.
+    /// Users who may run jobs in it, the owner included, ascending.
     pub members: Vec<String>,
     /// Reserved GPU IDs, ascending.
     pub gpu_ids: Vec<u32>,

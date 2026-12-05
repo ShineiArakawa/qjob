@@ -209,6 +209,13 @@ fn ids(range: Range<u32>) -> Value {
     json!(range.collect::<Vec<u32>>())
 }
 
+/// The users as `members` lists them: ascending.
+fn members(users: &[&User]) -> Value {
+    let mut names: Vec<&str> = users.iter().map(|user| user.name.as_str()).collect();
+    names.sort_unstable();
+    json!(names)
+}
+
 fn drain_events(app: &mut TestApp) {
     while app.events.try_recv().is_ok() {}
 }
@@ -230,7 +237,7 @@ async fn admin_creates_an_active_reservation_with_defaults(pool: PgPool) {
     .await;
     assert_eq!(body["name"], owner.name.as_str(), "named after its owner");
     assert_eq!(body["owner"], owner.name.as_str());
-    assert_eq!(body["members"], json!([]), "the owner is not listed again");
+    assert_eq!(body["members"], members(&[&owner]), "the owner is a member");
     assert_eq!(body["gpu_ids"], json!([2, 3]));
     assert_eq!(body["cpu_ids"], ids(16..32));
     assert_eq!(body["mem_mb"], 32_000);
@@ -296,7 +303,7 @@ async fn a_members_own_job_does_not_push_the_block_away(pool: PgPool) {
     .await;
     assert_eq!(body["gpu_ids"], json!([0, 1]));
     assert_eq!(body["status"], "active", "a member's job does not block");
-    assert_eq!(body["members"], json!([member.name]));
+    assert_eq!(body["members"], members(&[&owner, &member]));
     assert_eq!(
         (&body["used_gpus"], &body["used_cpus"], &body["used_mem_mb"]),
         (&json!(1), &json!(2), &json!(0)),
@@ -720,7 +727,7 @@ async fn users_create_their_own_in_self_mode(pool: PgPool) {
     .await;
     assert_eq!(body["owner"], user.name.as_str());
     assert_eq!(body["name"], user.name.as_str());
-    assert_eq!(body["members"], json!([member.name]));
+    assert_eq!(body["members"], members(&[&user, &member]));
     assert_eq!(body["status"], "active");
     assert_eq!(body["duration_sec"], Value::Null);
     let expires = at(&body["expires_at"]);
@@ -1166,7 +1173,7 @@ async fn a_member_leaves_in_self_mode_but_the_owner_cannot(pool: PgPool) {
 
     let leave = json!({ "remove_members": [member.name] });
     let body = changed(&mut app, &member.token, &owner.name, leave).await;
-    assert_eq!(body["members"], json!([]));
+    assert_eq!(body["members"], members(&[&owner]));
     assert_eq!(
         list_reservations(&app.pool).await.unwrap()[0].members,
         [owner.name.as_str()]

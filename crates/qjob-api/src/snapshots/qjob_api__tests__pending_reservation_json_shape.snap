@@ -6,6 +6,7 @@ expression: reservation
   "name": "night",
   "owner": "alice",
   "members": [
+    "alice",
     "bob"
   ],
   "gpu_ids": [

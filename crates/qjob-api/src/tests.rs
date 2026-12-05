@@ -228,7 +228,7 @@ fn pending_reservation_json_shape() {
     let reservation = ReservationResponse {
         name: "night".into(),
         owner: "alice".into(),
-        members: vec!["bob".into()],
+        members: vec!["alice".into(), "bob".into()],
         gpu_ids: vec![2, 3],
         cpu_ids: vec![8, 9, 10, 11],
         mem_mb: 65536,

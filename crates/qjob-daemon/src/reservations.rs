@@ -198,12 +198,7 @@ pub(crate) fn reservation_response(
     ReservationResponse {
         name: row.name.clone(),
         owner: row.owner.clone(),
-        members: row
-            .members
-            .iter()
-            .filter(|member| **member != row.owner)
-            .cloned()
-            .collect(),
+        members: row.members.clone(),
         gpu_ids: row.gpu_ids.clone(),
         cpu_ids: row.cpu_ids.clone(),
         mem_mb: row.mem_mb,
