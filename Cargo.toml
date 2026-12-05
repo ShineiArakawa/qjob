@@ -11,6 +11,7 @@ rust-version = "1.100"
 qjob-api = { path = "crates/qjob-api" }
 qjob-client = { path = "crates/qjob-client" }
 qjob-core = { path = "crates/qjob-core" }
+qjob-daemon = { path = "crates/qjob-daemon" }
 qjob-db = { path = "crates/qjob-db" }
 qjob-spawn = { path = "crates/qjob-spawn" }
 qjob-supervisor = { path = "crates/qjob-supervisor" }

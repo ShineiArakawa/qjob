@@ -8,5 +8,6 @@ use crate::cli::InternalCommand;
 pub fn run(command: InternalCommand) -> ExitCode {
     match command {
         InternalCommand::Supervise { job_dir } => qjob_supervisor::run(&job_dir),
+        InternalCommand::Hold => qjob_daemon::hold(),
     }
 }

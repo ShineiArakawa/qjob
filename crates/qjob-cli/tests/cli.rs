@@ -37,21 +37,21 @@ impl Sandbox {
 
     /// `qjob --env-file <missing> <args>` talking to `api_url`.
     fn run(&self, api_url: &str, args: &[&str]) -> Output {
-        self.run_with_env_file(&self.path("no-such-env-file"), Some(api_url), args)
+        self.run_with_env_file(&self.path("no-such-env-file"), api_url, args)
     }
 
-    fn run_with_env_file(&self, env_file: &Path, api_url: Option<&str>, args: &[&str]) -> Output {
+    fn run_with_env_file(&self, env_file: &Path, api_url: &str, args: &[&str]) -> Output {
         self.command(env_file, api_url, true, args)
             .output()
             .unwrap()
     }
 
     /// The command with an empty environment plus HOME, USER, the token file (when
-    /// `token_in_env`) and the API URL (when given).
+    /// `token_in_env`) and the API URL (always: nothing may fall back to the default address).
     fn command(
         &self,
         env_file: &Path,
-        api_url: Option<&str>,
+        api_url: &str,
         token_in_env: bool,
         args: &[&str],
     ) -> Command {
@@ -67,9 +67,7 @@ impl Sandbox {
         if token_in_env {
             command.env("QJOB_TOKEN_PATH", self.path("token"));
         }
-        if let Some(url) = api_url {
-            command.env("QJOB_API_URL", url);
-        }
+        command.env("QJOB_API_URL", api_url);
         command
     }
 }
@@ -251,7 +249,7 @@ fn unknown_command_is_a_usage_error() {
 #[test]
 fn unfinished_commands_fail_loudly() {
     let sandbox = Sandbox::new();
-    for args in [&["dash"][..], &["admin", "up"], &["completions", "bash"]] {
+    for args in [&["dash"][..], &["completions", "bash"]] {
         let output = sandbox.run(&closed_url(), args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(
@@ -292,7 +290,7 @@ fn a_setting_given_only_in_the_env_file_is_used() {
     )
     .unwrap();
     let output = sandbox
-        .command(&sandbox.path("env"), Some(&api.url), false, &["status"])
+        .command(&sandbox.path("env"), &api.url, false, &["status"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
@@ -311,7 +309,7 @@ fn a_setting_in_both_places_comes_from_the_process_environment() {
     )
     .unwrap();
     // The process environment names the sandbox's own token file ("test-token").
-    let output = sandbox.run_with_env_file(&sandbox.path("env"), Some(&api.url), &["status"]);
+    let output = sandbox.run_with_env_file(&sandbox.path("env"), &api.url, &["status"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(*api.auth.lock().unwrap(), ["Bearer test-token"]);
 }
@@ -324,7 +322,7 @@ fn internal_commands_do_not_read_the_env_file() {
     let output = sandbox
         .command(
             &sandbox.path("env"),
-            Some(&closed_url()),
+            &closed_url(),
             true,
             &["internal", "supervise", missing.to_str().unwrap()],
         )
@@ -370,7 +368,7 @@ fn output_does_not_depend_on_the_time_zone() {
     let run = |zone: &str| {
         let mut command = sandbox.command(
             &sandbox.path("no-such-env-file"),
-            Some(&api.url),
+            &api.url,
             true,
             &["status", "abc"],
         );
@@ -389,7 +387,7 @@ fn the_process_environment_beats_the_env_file() {
     let sandbox = Sandbox::new();
     let (from_file, from_process) = (closed_url(), closed_url());
     std::fs::write(sandbox.path("env"), format!("QJOB_API_URL={from_file}\n")).unwrap();
-    let output = sandbox.run_with_env_file(&sandbox.path("env"), Some(&from_process), &["status"]);
+    let output = sandbox.run_with_env_file(&sandbox.path("env"), &from_process, &["status"]);
     let message = stderr(&output);
     assert!(message.contains(&from_process), "{message}");
     assert!(!message.contains(&from_file), "{message}");
@@ -399,7 +397,7 @@ fn the_process_environment_beats_the_env_file() {
 fn a_broken_env_file_is_an_error() {
     let sandbox = Sandbox::new();
     std::fs::write(sandbox.path("env"), "not a setting\n").unwrap();
-    let output = sandbox.run_with_env_file(&sandbox.path("env"), Some(&closed_url()), &["status"]);
+    let output = sandbox.run_with_env_file(&sandbox.path("env"), &closed_url(), &["status"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr(&output).starts_with("Error: Cannot parse "),

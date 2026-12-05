@@ -2,10 +2,9 @@
 //!
 //! Help texts are explicit attributes: clap would strip the final period of a doc comment.
 
-use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Jobs listed by `status` when `--limit` is not given.
 pub const DEFAULT_STATUS_LIMIT: i64 = 20;
@@ -216,12 +215,234 @@ pub struct DashArgs {
     pub refresh: f64,
 }
 
-/// Administrative commands; the real set arrives with the admin task.
+/// Administrative commands.
 #[derive(Debug, Subcommand)]
 pub enum AdminCommand {
-    /// Any subcommand; not implemented yet.
-    #[command(external_subcommand)]
-    Unimplemented(Vec<OsString>),
+    /// Apply the database migrations.
+    #[command(
+        about = "Apply the database migrations.",
+        long_about = "Apply the database migrations.\n\n\
+                      Shows the database and the pending migrations, asks for confirmation \
+                      and applies them while holding the scheduler lock, so it refuses to run \
+                      while a scheduler is up. With --check nothing is changed and no lock is taken."
+    )]
+    Migrate(MigrateArgs),
+    /// Create an API token directly in the database.
+    #[command(
+        name = "create-token",
+        about = "Create an API token directly in the database (no HTTP required).",
+        long_about = "Create an API token directly in the database (no HTTP required).\n\n\
+                      Use this command to bootstrap the admin token before the server is running, \
+                      or when the API server is unavailable. The token is saved to the target \
+                      user's ~/.config/qjob/token (or to QJOB_TOKEN_PATH when set) and also \
+                      printed to stdout."
+    )]
+    CreateToken {
+        /// OS user to create a token for.
+        #[arg(value_name = "USERNAME", help = "OS username to create a token for.")]
+        username: String,
+    },
+    /// Create an API token via the API server.
+    #[command(
+        name = "init-token",
+        about = "Create an API token via the API server (admin privileges required).",
+        long_about = "Create an API token via the API server (admin privileges required).\n\n\
+                      When --username is omitted the token is for the current OS user and is \
+                      saved to the token file (~/.config/qjob/token) automatically. When \
+                      --username names another user the token is printed \u{2014} distribute it \
+                      to that user manually."
+    )]
+    InitToken {
+        /// OS user to create a token for.
+        #[arg(
+            short,
+            long,
+            help = "OS username to create a token for (default: current user)."
+        )]
+        username: Option<String>,
+    },
+    /// Update the resource limits.
+    #[command(
+        name = "set-resources",
+        about = "Update the available resource limits."
+    )]
+    SetResources(SetResourcesArgs),
+    /// List the jobs of all users.
+    #[command(
+        name = "list-jobs",
+        about = "List all jobs from all users (admin view)."
+    )]
+    ListJobs {
+        /// Only jobs in this state.
+        #[arg(
+            short = 's',
+            long = "status",
+            allow_hyphen_values = true,
+            help = "Filter by status."
+        )]
+        status: Option<String>,
+    },
+    /// Run the qjob daemon: API server and scheduler.
+    #[command(
+        about = "Run the qjob daemon (API server and scheduler).",
+        long_about = "Run the qjob daemon (API server and scheduler).\n\n\
+                      Only one daemon may run per database. Stop it with SIGTERM or Ctrl+C; \
+                      running jobs are not touched."
+    )]
+    Daemon(DaemonArgs),
+}
+
+/// Arguments of `qjob admin migrate`.
+#[derive(Debug, Args)]
+pub struct MigrateArgs {
+    /// Report only.
+    #[arg(
+        long,
+        help = "Only report the connection, the privilege and the pending migrations."
+    )]
+    pub check: bool,
+    /// Skip the confirmation.
+    #[arg(short, long, help = "Apply without asking for confirmation.")]
+    pub yes: bool,
+}
+
+/// A switch given as `on` or `off`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum OnOff {
+    /// Enabled.
+    On,
+    /// Disabled.
+    Off,
+}
+
+/// Arguments of `qjob admin set-resources`.
+#[derive(Debug, Args)]
+pub struct SetResourcesArgs {
+    /// Total CPU cores.
+    #[arg(long, help = "Total number of CPU cores.")]
+    pub cpus: Option<u32>,
+    /// Total GPUs.
+    #[arg(long, help = "Total number of GPU devices.")]
+    pub gpus: Option<u32>,
+    /// Managed GPU IDs.
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Comma-separated managed GPU device IDs, e.g. 0,2,5."
+    )]
+    pub gpu_ids: Option<String>,
+    /// Total memory.
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Total memory (e.g. 64G, 512M, 65536)."
+    )]
+    pub mem: Option<String>,
+    /// Walltime ceiling.
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Maximum allowed walltime per job (HH:MM:SS or MM:SS)."
+    )]
+    pub max_walltime: Option<String>,
+    /// Memory enforcement switch.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "on|off",
+        help = "Enforce the memory limit of jobs (on) or not (off)."
+    )]
+    pub enforce_mem: Option<OnOff>,
+}
+
+/// Log levels of the daemon, as Python's server accepted them.
+const LOG_LEVELS: [&str; 4] = ["debug", "info", "warning", "error"];
+
+/// Arguments of `qjob admin daemon`; options left out fall back to the environment, then to defaults.
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    /// Listen address.
+    #[arg(
+        short = 'H',
+        long,
+        default_value = "127.0.0.1",
+        help = "Network interface to bind."
+    )]
+    pub host: String,
+    /// Listen port.
+    #[arg(short, long, default_value_t = 8000, help = "TCP port to listen on.")]
+    pub port: u16,
+    /// Log level.
+    #[arg(
+        long,
+        default_value = "info",
+        value_parser = clap::builder::PossibleValuesParser::new(LOG_LEVELS),
+        help = "Log level: debug/info/warning/error."
+    )]
+    pub log_level: String,
+    /// Seconds between scheduling passes.
+    #[arg(
+        long,
+        default_value_t = 30.0,
+        allow_negative_numbers = true,
+        value_parser = parse_poll_interval,
+        help = "Seconds between scheduling passes."
+    )]
+    pub poll_interval: f64,
+    /// Most jobs running at once.
+    #[arg(
+        long,
+        default_value_t = 64,
+        value_parser = parse_max_workers,
+        help = "Maximum number of concurrently running jobs."
+    )]
+    pub max_workers: usize,
+    /// Directory of the per-job state.
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Directory for the job state [env: QJOB_STATE_DIR; default: /var/lib/qjob for root, else $XDG_STATE_HOME/qjob]."
+    )]
+    pub state_dir: Option<PathBuf>,
+    /// Delegated cgroup for jobs.
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Delegated cgroup v2 directory in which jobs run [env: QJOB_JOB_CGROUP]."
+    )]
+    pub job_cgroup: Option<PathBuf>,
+    /// TLS certificate.
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "PEM certificate chain; serves HTTPS together with --tls-key [env: QJOB_TLS_CERT]."
+    )]
+    pub tls_cert: Option<PathBuf>,
+    /// TLS private key.
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "PEM private key for --tls-cert [env: QJOB_TLS_KEY]."
+    )]
+    pub tls_key: Option<PathBuf>,
+}
+
+/// Accepts a finite number of seconds greater than zero.
+fn parse_poll_interval(text: &str) -> Result<f64, String> {
+    match text.trim().parse::<f64>() {
+        Ok(seconds) if seconds.is_finite() && seconds > 0.0 => Ok(seconds),
+        Ok(_) => Err("must be greater than 0".into()),
+        Err(_) => Err("not a number of seconds".into()),
+    }
+}
+
+/// Accepts a whole number of workers, at least one.
+fn parse_max_workers(text: &str) -> Result<usize, String> {
+    match text.trim().parse::<usize>() {
+        Ok(0) => Err("must be at least 1".into()),
+        Ok(workers) => Ok(workers),
+        Err(_) => Err("not a whole number".into()),
+    }
 }
 
 /// Commands that qjob runs itself.
@@ -232,6 +453,8 @@ pub enum InternalCommand {
         /// The job's state directory, holding `spec.json`.
         job_dir: PathBuf,
     },
+    /// Keep the jobs unit alive.
+    Hold,
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! The commands and what they share.
 
+pub mod admin;
 pub mod cancel;
 pub mod internal;
 pub mod log;
@@ -14,7 +15,7 @@ use std::process::ExitCode;
 
 use qjob_client::{Client, ClientConfig, ClientError};
 
-use crate::cli::{AdminCommand, Command};
+use crate::cli::Command;
 use crate::env::Env;
 
 /// Why a command failed.
@@ -46,14 +47,14 @@ pub fn run(command: Command, env: &Env) -> ExitCode {
         Command::Resources => resources::run(env),
         Command::Dash(_) => not_implemented("dash"),
         Command::Completions { .. } => not_implemented("completions"),
-        Command::Admin(AdminCommand::Unimplemented(args)) => {
-            let name = args
-                .first()
-                .map_or_else(String::new, |a| format!(" {}", a.to_string_lossy()));
-            not_implemented(&format!("admin{name}"))
-        }
+        Command::Admin(command) => return admin::run(command, env),
         Command::Internal(_) => unreachable!("internal commands are dispatched first"),
     };
+    report(outcome)
+}
+
+/// Prints the failure, if it is not reported yet, and returns the exit code.
+pub fn report(outcome: Outcome) -> ExitCode {
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Message(message)) => {

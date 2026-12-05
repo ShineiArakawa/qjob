@@ -16,6 +16,7 @@ use qjob_supervisor::protocol::{
     JobResult, JobSpec, RESULT_FILE, SPEC_FILE, SUPERVISOR_FILE, SupervisorRecord, read_json,
     write_json,
 };
+use sqlx::PgPool;
 
 /// Job ID used by every test job.
 pub const JOB_ID: &str = "a1b2c3d4e5f6";
@@ -228,4 +229,19 @@ fn first_allowed_cpu() -> u32 {
         .unwrap()
         .try_into()
         .unwrap()
+}
+
+/// The URL of the database `#[sqlx::test]` created, with the password `s3cret` inserted.
+///
+/// The test cluster ignores the password; tests use it to check that nothing prints it.
+#[allow(clippy::unused_async)] // async to match the other database helpers
+pub async fn fresh_db(pool: &PgPool) -> String {
+    let options = pool.connect_options();
+    format!(
+        "postgresql+psycopg://{}:s3cret@{}:{}/{}",
+        options.get_username(),
+        options.get_host(),
+        options.get_port(),
+        options.get_database().unwrap_or_default()
+    )
 }
