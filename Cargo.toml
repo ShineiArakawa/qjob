@@ -29,7 +29,6 @@ jiff-sqlx = { version = "1.0", features = ["postgres"] }
 nix = { version = "0.32", features = ["fs", "poll", "process", "signal", "sched", "user", "resource"] }
 rustix = { version = "1.1", features = ["process"] }
 sd-notify = "0.5"
-rustls-platform-verifier = "0.7"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 clap_complete = "4.6"

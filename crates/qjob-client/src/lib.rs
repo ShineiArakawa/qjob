@@ -10,7 +10,6 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use qjob_api::auth::{TokenCreateRequest, TokenResponse};
@@ -20,16 +19,13 @@ use qjob_api::job::{
 };
 use qjob_api::resource::{ResourceResponse, ResourceUpdateRequest};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url, redirect};
-use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::PemObject;
-use rustls_platform_verifier::Verifier;
 use serde::de::DeserializeOwned;
 
 pub use error::ClientError;
 
 /// API address used when `QJOB_API_URL` is not set.
 pub const DEFAULT_API_URL: &str = "http://127.0.0.1:8000";
-/// Time allowed for one request, connecting included.
+/// Time allowed for each phase of a request: connecting, waiting for the answer, each read.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// Page size of [`Client::all_jobs`].
 pub const PAGE_SIZE: u32 = 1000;
@@ -86,6 +82,7 @@ impl ClientConfig {
         let api_url = text("QJOB_API_URL").unwrap_or_else(|| DEFAULT_API_URL.to_owned());
         let api_url = api_url.trim_end_matches('/').to_owned();
         let token_path = lookup("QJOB_TOKEN_PATH")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| home.map(|h| h.join(".config").join("qjob").join("token")))
             .ok_or_else(|| {
@@ -129,6 +126,7 @@ pub struct Client {
     http: reqwest::Client,
     base: String,
     auth: Auth,
+    timeout: Duration,
 }
 
 impl fmt::Debug for Client {
@@ -153,13 +151,30 @@ impl Client {
     /// [`ClientError::Config`] for a URL that is not `http(s)`, a CA file that cannot be read
     /// or holds no certificate, or a token that cannot be a header value.
     pub fn new(config: ClientConfig) -> Result<Self, ClientError> {
+        Self::with_timeout(config, TIMEOUT)
+    }
+
+    /// [`Client::new`] with another time limit per phase; for tests.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::new`].
+    #[doc(hidden)]
+    pub fn with_timeout(config: ClientConfig, timeout: Duration) -> Result<Self, ClientError> {
         let base = config.api_url.trim_end_matches('/').to_owned();
         match Url::parse(&base) {
+            Ok(url) if !url.username().is_empty() || url.password().is_some() => {
+                return Err(ClientError::Config(
+                    "The API URL (QJOB_API_URL) must not contain a user name or password; \
+                     put the token in the token file."
+                        .to_owned(),
+                ));
+            }
             Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() => {}
             _ => {
-                return Err(ClientError::Config(format!(
-                    "The API URL {base:?} is not an http:// or https:// URL."
-                )));
+                return Err(ClientError::Config(
+                    "The API URL (QJOB_API_URL) is not an http:// or https:// URL.".to_owned(),
+                ));
             }
         }
         let auth = match (config.token, &config.token_path) {
@@ -179,8 +194,13 @@ impl Client {
             )),
             (None, None) => Auth::Anonymous,
         };
-        let http = http_client(config.ca_cert.as_deref())?;
-        Ok(Self { http, base, auth })
+        let http = http_client(config.ca_cert.as_deref(), timeout)?;
+        Ok(Self {
+            http,
+            base,
+            auth,
+            timeout,
+        })
     }
 
     /// Checks that the daemon answers; needs no token.
@@ -383,7 +403,10 @@ impl Client {
 
     /// Sends the request; a non-2xx answer becomes [`ClientError::Api`].
     async fn send(&self, request: RequestBuilder) -> Result<Response, ClientError> {
-        let response = request.send().await.map_err(|e| self.connect_error(&e))?;
+        let response = tokio::time::timeout(self.timeout, request.send())
+            .await
+            .map_err(|_| self.timed_out())?
+            .map_err(|e| self.connect_error(&e))?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -393,6 +416,13 @@ impl Client {
             status: status.as_u16(),
             detail: error_detail(status, &body),
         })
+    }
+
+    fn timed_out(&self) -> ClientError {
+        ClientError::Connect {
+            url: self.base.clone(),
+            reason: "the request timed out".to_owned(),
+        }
     }
 
     fn connect_error(&self, error: &reqwest::Error) -> ClientError {
@@ -453,39 +483,27 @@ fn encode_segment(segment: &str) -> String {
     out
 }
 
-/// A reqwest client over rustls with an explicit aws-lc-rs provider; the roots are the
-/// system's plus the private CA.
-fn http_client(ca_cert: Option<&Path>) -> Result<reqwest::Client, ClientError> {
-    let tls_error = |e: &dyn fmt::Display| ClientError::Config(format!("Cannot set up TLS: {e}"));
-    let extra = ca_cert.map(read_ca).transpose()?.unwrap_or_default();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let verifier =
-        Verifier::new_with_extra_roots(extra, Arc::clone(&provider)).map_err(|e| tls_error(&e))?;
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| tls_error(&e))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .timeout(TIMEOUT)
-        .redirect(redirect::Policy::none())
+/// A reqwest client; `ca_cert` is trusted in addition to the system roots.
+fn http_client(ca_cert: Option<&Path>, timeout: Duration) -> Result<reqwest::Client, ClientError> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .read_timeout(timeout)
+        .redirect(redirect::Policy::none());
+    if let Some(path) = ca_cert {
+        builder = builder.tls_certs_merge(read_ca(path)?);
+    }
+    builder
         .build()
-        .map_err(|e| tls_error(&e))
+        .map_err(|e| ClientError::Config(format!("Cannot set up TLS: {e}")))
 }
 
-fn read_ca(path: &Path) -> Result<Vec<CertificateDer<'static>>, ClientError> {
+fn read_ca(path: &Path) -> Result<Vec<reqwest::Certificate>, ClientError> {
     let shown = path.display();
-    let certs = CertificateDer::pem_file_iter(path)
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .map_err(|e| match e {
-            rustls::pki_types::pem::Error::Io(e) => {
-                ClientError::Config(format!("Cannot read the CA certificate {shown}: {e}"))
-            }
-            _ => ClientError::Config(format!("The CA certificate {shown} is not valid PEM.")),
-        })?;
+    let pem = fs::read(path)
+        .map_err(|e| ClientError::Config(format!("Cannot read the CA certificate {shown}: {e}")))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| {
+        ClientError::Config(format!("The CA certificate {shown} is not valid PEM."))
+    })?;
     if certs.is_empty() {
         return Err(ClientError::Config(format!(
             "The CA certificate {shown} holds no certificate."

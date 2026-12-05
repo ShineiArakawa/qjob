@@ -871,3 +871,92 @@ fn an_unusable_ca_file_is_a_config_error_naming_it() {
         );
     }
 }
+
+// Review fixes
+
+#[test]
+fn credentials_in_the_url_are_rejected_without_echo() {
+    for url in [
+        "https://user:pw@host",
+        "https://user@host",
+        "https://:pw@host",
+    ] {
+        let error = Client::new(config(url)).unwrap_err();
+        assert!(matches!(error, ClientError::Config(_)), "{url}: {error:?}");
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(
+                !text.contains("pw") && !text.contains("user:") && !text.contains("user@"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_bad_url_is_not_echoed() {
+    let error = Client::new(config("ftp://secret-host/x")).unwrap_err();
+    assert!(!error.to_string().contains("secret-host"), "{error}");
+    assert!(error.to_string().contains("QJOB_API_URL"), "{error}");
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_times_out_as_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let held = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            sockets.push(socket);
+        }
+    });
+    let client = Client::with_timeout(config(&url), std::time::Duration::from_millis(150)).unwrap();
+
+    let started = std::time::Instant::now();
+    let error = client.resources().await.unwrap_err();
+
+    assert!(matches!(error, ClientError::Connect { .. }), "{error:?}");
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    held.abort();
+}
+
+#[test]
+fn an_empty_token_path_is_treated_as_unset() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/qjob");
+    fs::create_dir_all(&dir).unwrap();
+    write_token(&dir, "t");
+
+    let config = ClientConfig::from_lookup(
+        env(&[("QJOB_TOKEN_PATH", "")]),
+        Some(home.path().to_owned()),
+    )
+    .unwrap();
+
+    assert_eq!(config.token.as_deref(), Some("t"));
+}
+
+#[tokio::test]
+async fn unauthorized_carries_the_problem_detail() {
+    let server = Server::start(|_| problem(StatusCode::UNAUTHORIZED, "Invalid token.")).await;
+
+    let error = server.client().resources().await.unwrap_err();
+
+    assert!(
+        matches!(&error, ClientError::Api { status: 401, detail } if detail == "Invalid token."),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn resources_decode_the_fields() {
+    let server = Server::start(|_| json_response(StatusCode::OK, &resources())).await;
+
+    let got = server.client().resources().await.unwrap();
+
+    assert_eq!(
+        (got.total_cpus, got.total_gpus, got.total_mem_mb),
+        (8, 4, 65536)
+    );
+    assert_eq!(got.gpu_ids, [0, 1, 2, 3]);
+}

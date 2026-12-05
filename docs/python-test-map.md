@@ -335,7 +335,7 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_api.py::TestServiceHttpClient::test_list_jobs_sorts_by_priority` | `qjob-client/tests/client.rs::list_query_carries_every_filter_as_the_daemon_parses_it` | The client sends `sort`; ordering itself is tested in the daemon |
 | `tests/test_api.py::TestServiceHttpClient::test_get_job_returns_none_for_404` | `qjob-client/tests/client.rs::not_found_is_none` | Also covers `cancel` |
 | `tests/test_api.py::TestServiceHttpClient::test_cancel_job_raises_permission_error` | `qjob-client/tests/client.rs::other_error_statuses_of_job_and_cancel_are_errors` | Python raised `PermissionError`; Rust returns `ClientError::Api { status: 403, .. }` |
-| `tests/test_api.py::TestServiceHttpClient::test_get_resources_returns_resource_info` | `qjob-client/tests/client.rs::bearer_token_is_sent` | `GET /resources` decoded into `ResourceResponse` |
+| `tests/test_api.py::TestServiceHttpClient::test_get_resources_returns_resource_info` | `qjob-client/tests/client.rs::resources_decode_the_fields` | Canned response; the decoded fields are asserted |
 | `tests/test_api.py::TestServiceHttpClient::test_get_resources_parses_free_gpu_fields` | `qjob-client/tests/client.rs::resources_parse_the_free_gpu_fields` | Canned response instead of a real database |
 
 ## Python test counts
