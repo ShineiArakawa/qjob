@@ -2,7 +2,8 @@
 # Run the cgroup tests inside a transient unit of the user's service manager.
 #
 # A non-root process can move others into a delegated cgroup only from below the same manager
-# (design, appendix A), so the tests cannot run from a login shell. The tests name their jobs
+# (design, appendix A), so the tests cannot run from a login shell; a plain `cargo test` ignores
+# them, and this script runs them with --ignored, without the root-only ones. They name their jobs
 # units after this run's tag; on exit, even an interrupted one, the runner unit and those jobs
 # units are stopped. DATABASE_URL defaults to the development database.
 set -euo pipefail
@@ -45,5 +46,6 @@ done
 # In the background, so that a signal to this script runs the trap at once.
 systemd-run --user --wait --collect --pipe --quiet --same-dir --unit "$RUNNER" \
     -p Delegate=yes -p RuntimeMaxSec=600 "${forward[@]}" \
-    cargo test -p qjob --test cgroup -- --test-threads 1 &
+    cargo test -p qjob --test cgroup -- --ignored --skip cpuset_is_applied \
+    --skip job_runs_as_its_owner --test-threads 1 &
 wait "$!"

@@ -315,12 +315,31 @@ impl TestDaemon {
         child.wait().unwrap();
         let deadline = Instant::now() + WAIT;
         while lock_sessions(&self.pool).await > 0 {
-            assert!(
-                Instant::now() < deadline,
-                "the lock session outlived the daemon"
-            );
+            if Instant::now() >= deadline {
+                self.fail("the lock session outlived the killed daemon");
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Polls `check` every 20 ms until it holds; fails after `timeout`, naming `what`.
+    pub async fn wait_for(&self, what: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !check() {
+            if Instant::now() >= deadline {
+                self.fail(&format!("timed out after {timeout:?} waiting for {what}"));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits until the job process `record` names and the rest of its process group are gone.
+    pub async fn wait_job_gone(&self, record: &SupervisorRecord) {
+        let (pid, start_time) = (record.job_pid.unwrap(), record.job_start_time.unwrap());
+        self.wait_for("the job's processes to go", KILL_WAIT, || {
+            !is_running(pid, start_time) && group_members(pid).is_empty()
+        })
+        .await;
     }
 
     /// Starts the daemon again on the same database, state directory and port, after stopping
@@ -465,9 +484,14 @@ impl TestDaemon {
         self.state_dir.join("daemon.log")
     }
 
+    /// Everything the daemon wrote, across restarts.
+    pub fn daemon_log(&self) -> String {
+        fs::read_to_string(self.log_path()).unwrap_or_default()
+    }
+
     /// The last lines the daemon wrote.
     pub fn log_tail(&self) -> String {
-        let text = fs::read_to_string(self.log_path()).unwrap_or_default();
+        let text = self.daemon_log();
         let lines: Vec<&str> = text.lines().collect();
         lines[lines.len().saturating_sub(LOG_TAIL)..].join("\n")
     }
@@ -530,21 +554,8 @@ pub fn group_members(pgid: u32) -> Vec<u32> {
         .collect()
 }
 
-/// Waits until the job process `record` names and the rest of its process group are gone.
-pub async fn wait_job_gone(record: &SupervisorRecord) {
-    let (pid, start_time) = (record.job_pid.unwrap(), record.job_start_time.unwrap());
-    let deadline = Instant::now() + KILL_WAIT;
-    while is_running(pid, start_time) || !group_members(pid).is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "processes of the job are still there: {:?}",
-            group_members(pid)
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-/// A pidfd for `pid` if it is the live process started at `start_time` in this boot.
+/// A pidfd for `pid` if it is the live process that started at `start_time` in the boot `boot`
+/// (as a record names them) and the host is still in that boot.
 ///
 /// The pidfd is opened before the check, so a PID reused in between cannot pass.
 fn open_process(pid: u32, start_time: u64, boot: &str) -> Option<OwnedFd> {
@@ -555,9 +566,9 @@ fn open_process(pid: u32, start_time: u64, boot: &str) -> Option<OwnedFd> {
     (boot_id().ok()? == boot && is_running(pid, start_time)).then_some(pidfd)
 }
 
-/// Sends `signal` to `pid` if it is the live process started at `start_time`; `false` if not.
-pub fn signal_process(pid: u32, start_time: u64, signal: Signal) -> bool {
-    open_process(pid, start_time, &boot_id().unwrap())
+/// Sends `signal` to the supervisor of `record` if it still runs; `false` if not.
+pub fn signal_supervisor(record: &SupervisorRecord, signal: Signal) -> bool {
+    open_process(record.pid, record.start_time, &record.boot_id)
         .is_some_and(|pidfd| pidfd_send_signal(pidfd.as_fd(), signal as i32).is_ok())
 }
 
@@ -594,9 +605,8 @@ fn written_record(dir: &Path) -> Option<SupervisorRecord> {
 ///
 /// The supervisors get SIGTERM, on which they stop their jobs; supervisors still there after
 /// [`SUPERVISOR_STOP`] get SIGKILL, and so do the process groups of jobs still running.
-/// Only processes whose PID and start time match their record are signalled.
+/// Only processes whose boot ID, PID and start time match their record are signalled.
 fn stop_jobs(jobs: &Path) {
-    let Ok(boot) = boot_id() else { return };
     let dirs: Vec<PathBuf> = fs::read_dir(jobs).map_or_else(
         |_| Vec::new(),
         |entries| {
@@ -610,7 +620,7 @@ fn stop_jobs(jobs: &Path) {
     let supervisors: Vec<OwnedFd> = dirs
         .iter()
         .filter_map(|dir| written_record(dir))
-        .filter_map(|record| open_process(record.pid, record.start_time, &boot))
+        .filter_map(|record| open_process(record.pid, record.start_time, &record.boot_id))
         .collect();
     for pidfd in &supervisors {
         let _ = pidfd_send_signal(pidfd.as_fd(), Signal::SIGTERM as i32);
@@ -624,6 +634,7 @@ fn stop_jobs(jobs: &Path) {
     }
     for dir in &dirs {
         let Ok(Some(SupervisorRecord {
+            boot_id: boot,
             job_pid: Some(pid),
             job_start_time: Some(start_time),
             ..

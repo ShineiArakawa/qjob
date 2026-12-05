@@ -9,9 +9,7 @@ use std::path::Path;
 use std::process::{Child, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use common::daemon::{
-    TestDaemon, WAIT, current_user, daemon_command, free_port, lock_sessions, wait_job_gone,
-};
+use common::daemon::{TestDaemon, WAIT, current_user, daemon_command, free_port, lock_sessions};
 use common::fresh_db;
 use nix::sys::signal::Signal;
 use qjob_core::job::{FailReason, JobStatus};
@@ -52,21 +50,28 @@ impl Other {
     }
 
     /// Waits up to `timeout` for the exit; returns the exit code and everything printed.
+    ///
+    /// On timeout the daemon is killed and the test fails with what it printed.
     async fn finish(mut self, timeout: Duration) -> (Option<i32>, String) {
         let deadline = Instant::now() + timeout;
-        let child = self.0.as_mut().unwrap();
-        while child.try_wait().unwrap().is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "the daemon still runs after {timeout:?}"
-            );
+        let mut child = self.0.take().unwrap();
+        let ended = loop {
+            if child.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                break false;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let output = self.0.take().unwrap().wait_with_output().unwrap();
-        (
-            output.status.code(),
-            format!("{}{}", stdout(&output), stderr(&output)),
-        )
+        };
+        let output = child.wait_with_output().unwrap();
+        let printed = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(
+            ended,
+            "the daemon still ran after {timeout:?}; it printed:\n{printed}"
+        );
+        (output.status.code(), printed)
     }
 }
 
@@ -127,7 +132,7 @@ async fn cancel_running(pool: PgPool) {
     daemon
         .wait_status(&job.id, JobStatus::Cancelled, WAIT)
         .await;
-    wait_job_gone(&record).await;
+    daemon.wait_job_gone(&record).await;
 }
 
 #[sqlx::test(migrations = false)]
@@ -191,6 +196,7 @@ async fn database_unreachable_at_start() {
         .await;
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(!matches!(code, Some(0) | None), "{code:?}: {output}");
+    assert!(output.contains(&format!("127.0.0.1:{closed}")), "{output}");
     assert!(!output.contains("s3cret"), "{output}");
 }
 
@@ -261,16 +267,17 @@ fn next_message(socket: &UnixDatagram, deadline: Instant) -> Option<String> {
     Some(String::from_utf8_lossy(&buffer[..length]).into_owned())
 }
 
-/// Reads messages until one has the line `wanted`; returns all read so far.
-fn receive_until(socket: &UnixDatagram, wanted: &str, seen: &mut Vec<String>) {
+/// Reads messages from `daemon` until one has the line `wanted`, adding them to `seen`.
+fn receive_until(daemon: &TestDaemon, socket: &UnixDatagram, wanted: &str, seen: &mut Vec<String>) {
     let deadline = Instant::now() + WAIT;
     while !seen
         .last()
         .is_some_and(|m| m.lines().any(|line| line == wanted))
     {
-        let message = next_message(socket, deadline)
-            .unwrap_or_else(|| panic!("no {wanted} within {WAIT:?}; got {seen:?}"));
-        seen.push(message);
+        match next_message(socket, deadline) {
+            Some(message) => seen.push(message),
+            None => daemon.fail(&format!("no {wanted} within {WAIT:?}; got {seen:?}")),
+        }
     }
 }
 
@@ -281,7 +288,7 @@ async fn daemon_notifies_systemd(pool: PgPool) {
     let socket = UnixDatagram::bind(&path).unwrap();
     let mut daemon = TestDaemon::launch(&pool, &[], None, &[("NOTIFY_SOCKET", path.into())]).await;
     let mut seen = Vec::new();
-    receive_until(&socket, "READY=1", &mut seen);
+    receive_until(&daemon, &socket, "READY=1", &mut seen);
     daemon
         .client()
         .health()
@@ -290,7 +297,7 @@ async fn daemon_notifies_systemd(pool: PgPool) {
     assert_eq!(seen.len(), 1, "{seen:?}");
     daemon.wait_healthy().await;
     daemon.signal(Signal::SIGTERM);
-    receive_until(&socket, "STOPPING=1", &mut seen);
+    receive_until(&daemon, &socket, "STOPPING=1", &mut seen);
     assert_eq!(daemon.wait_exit(WAIT).await.code(), Some(0));
     let ready = seen.iter().filter(|m| m.contains("READY=1")).count();
     assert_eq!(ready, 1, "{seen:?}");

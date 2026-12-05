@@ -3,10 +3,10 @@
 //! Each test creates a jobs unit `qjob-test-jobs-<run>-<random>` that runs `qjob internal
 //! hold`, as `qjob-jobs.service` does, and starts the daemon with `--job-cgroup` on the unit's
 //! cgroup and memory limits on. A process may move others into that cgroup only from below the
-//! same service manager, so these tests run inside a unit of the user's manager: run them
-//! through `scripts/test-cgroup.sh`, which sets `QJOB_TEST_CGROUP` to the run's tag and stops
-//! the run's units if the run is cut short. Without it they pass at once. The root-only tests
-//! use the system manager instead and are run by hand.
+//! same service manager, so these tests run inside a unit of the user's manager. A plain
+//! `cargo test` ignores them; `scripts/test-cgroup.sh` runs them with `--ignored`, sets
+//! `QJOB_TEST_CGROUP` to the run's tag and stops the run's units if the run is cut short. The
+//! root-only tests use the system manager instead and are run by hand.
 
 mod common;
 
@@ -23,14 +23,10 @@ use qjob_daemon::auth::generate_token;
 use qjob_supervisor::cgroup::format_cpu_list;
 use sqlx::PgPool;
 
-/// The run's tag from `QJOB_TEST_CGROUP`; without it the tests that need the user's service
-/// manager may not run, and say so.
-fn run_tag() -> Option<String> {
-    let tag = std::env::var("QJOB_TEST_CGROUP").ok();
-    if tag.is_none() {
-        eprintln!("skipped: QJOB_TEST_CGROUP is not set; run scripts/test-cgroup.sh");
-    }
-    tag
+/// The run's tag, from `QJOB_TEST_CGROUP`.
+fn run_tag() -> String {
+    std::env::var("QJOB_TEST_CGROUP")
+        .expect("QJOB_TEST_CGROUP is not set: run these tests through scripts/test-cgroup.sh")
 }
 
 /// `--user` unless running as root, which uses the system manager.
@@ -115,6 +111,11 @@ impl Drop for JobsUnit {
     }
 }
 
+/// The command line of process `pid`, NUL-separated; empty once it has gone.
+fn cmdline(pid: &str) -> Vec<u8> {
+    fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default()
+}
+
 /// The PIDs in a `cgroup.procs` file.
 fn procs(path: &Path) -> Vec<u32> {
     fs::read_to_string(path)
@@ -135,37 +136,59 @@ async fn daemon(pool: &PgPool, unit: &JobsUnit) -> TestDaemon {
         })
         .await;
     assert!(daemon.client().resources().await.unwrap().mem_enforced);
+    let delegated = fs::read_to_string(unit.cgroup.join("cgroup.controllers")).unwrap();
+    let has_cpuset = delegated.split_whitespace().any(|name| name == "cpuset");
+    let warning = format!(
+        "the cpuset controller is not available in {cgroup}: CPU sets cannot be enforced by \
+         the cgroup; jobs are only pinned by CPU affinity"
+    );
+    let warned = daemon.daemon_log().contains(&warning);
+    assert_eq!(warned, !has_cpuset, "{delegated}{}", daemon.log_tail());
     daemon
 }
 
 #[test]
+#[ignore = "run scripts/test-cgroup.sh"]
 fn holder_moves_into_subgroup() {
-    let Some(tag) = run_tag() else { return };
-    let unit = JobsUnit::start(&tag);
+    let unit = JobsUnit::start(&run_tag());
     let holder = procs(&unit.cgroup.join("holder/cgroup.procs"));
     assert_eq!(holder, [unit.show("MainPID").parse::<u32>().unwrap()]);
     assert_eq!(procs(&unit.cgroup.join("cgroup.procs")), Vec::<u32>::new());
 }
 
 #[sqlx::test(migrations = false)]
+#[ignore = "run scripts/test-cgroup.sh"]
 async fn memory_limit_kills_the_job(pool: PgPool) {
-    let Some(tag) = run_tag() else { return };
-    let unit = JobsUnit::start(&tag);
+    let unit = JobsUnit::start(&run_tag());
     let daemon = daemon(&pool, &unit).await;
-    let hog = "python3 -c 'x = bytearray(300 << 20); import time; time.sleep(30)'";
+    // The sleep and the shell would outlive the OOM kill of python without `memory.oom.group`.
+    let hog = "sleep 30 & echo $! > hog-sleep.pid
+python3 -c 'x = bytearray(300 << 20); import time; time.sleep(30)'
+wait";
     let hog = daemon.submit(hog, &["--mem", "64M"]).await;
     let calm = daemon.submit("sleep 5; echo ok", &["--mem", "64M"]).await;
     let failed = daemon.wait_status(&hog.id, JobStatus::Failed, WAIT).await;
     assert_eq!(failed.fail_reason, Some(FailReason::Oom), "{failed:?}");
+    let ran = failed
+        .finished_at
+        .unwrap()
+        .duration_since(failed.started_at.unwrap());
+    assert!(
+        ran.as_secs() < 20,
+        "the whole job was not killed at once: {ran:?}"
+    );
+    let sleep = fs::read_to_string(daemon.work_dir().join("hog-sleep.pid")).unwrap();
+    assert_ne!(cmdline(sleep.trim()), b"sleep\x0030\x00", "{sleep}");
     let done = daemon.wait_status(&calm.id, JobStatus::Done, WAIT).await;
     assert_eq!(done.exit_code, Some(0));
+    assert!(done.started_at.unwrap() < failed.finished_at.unwrap());
     assert_eq!(daemon.log(&calm.id).await, "ok\n");
 }
 
 #[sqlx::test(migrations = false)]
+#[ignore = "run scripts/test-cgroup.sh"]
 async fn peak_memory_is_recorded(pool: PgPool) {
-    let Some(tag) = run_tag() else { return };
-    let unit = JobsUnit::start(&tag);
+    let unit = JobsUnit::start(&run_tag());
     let daemon = daemon(&pool, &unit).await;
     let script = "python3 -c 'x = bytearray(100 << 20); import time; time.sleep(8)'";
     let job = daemon.submit(script, &["--mem", "512M"]).await;
@@ -175,49 +198,64 @@ async fn peak_memory_is_recorded(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+#[ignore = "run scripts/test-cgroup.sh"]
 async fn page_cache_does_not_inflate_the_peak(pool: PgPool) {
-    let Some(tag) = run_tag() else { return };
-    let unit = JobsUnit::start(&tag);
+    let unit = JobsUnit::start(&run_tag());
     let daemon = daemon(&pool, &unit).await;
-    // Reads files under /usr until 1 GB has gone through, then prints how much it read.
+    // Writes 1 GiB around the page cache (O_DIRECT, on the work directory's disk file system),
+    // so no one has it cached, and reads it back: the cache this fills is charged to the job.
+    // Prints the job cgroup's own `memory.peak`, which counts that cache.
     let script = r#"
-total=0
-while IFS= read -r -d '' file; do
-    cat "$file" > /dev/null 2>&1 || continue
-    total=$((total + $(stat -c %s "$file")))
-    [ "$total" -ge $((1 << 30)) ] && break
-done < <(find /usr -xdev -type f -size +1M -readable -print0 2>/dev/null)
-echo "$total""#;
+dd if=/dev/zero of=page-cache.data bs=1M count=1024 oflag=direct status=none
+cat page-cache.data > /dev/null
+rm page-cache.data
+cat "/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.peak""#;
     let job = daemon.submit(script, &["--mem", "256M"]).await;
     let done = daemon.wait_status(&job.id, JobStatus::Done, WAIT).await;
-    let read: u64 = daemon.log(&job.id).await.trim().parse().unwrap();
-    assert!(read >= 1 << 30, "read only {read} bytes");
+    let cgroup_peak: u64 = daemon.log(&job.id).await.trim().parse().unwrap();
+    assert!(
+        cgroup_peak >= 200 << 20,
+        "memory.peak is only {cgroup_peak}"
+    );
     let peak = done.peak_mem_mb.unwrap();
     assert!(peak < 128, "{peak} MB");
 }
 
 #[sqlx::test(migrations = false)]
+#[ignore = "run scripts/test-cgroup.sh"]
 async fn escaped_processes_are_killed(pool: PgPool) {
-    let Some(tag) = run_tag() else { return };
-    let unit = JobsUnit::start(&tag);
+    let unit = JobsUnit::start(&run_tag());
     let daemon = daemon(&pool, &unit).await;
-    let job = daemon
-        .submit("setsid sleep 300 & echo $! > pid; exit 0", &[])
-        .await;
-    daemon.wait_status(&job.id, JobStatus::Done, WAIT).await;
-    let pid = fs::read_to_string(daemon.work_dir().join("pid")).unwrap();
-    let cmdline = fs::read(format!("/proc/{}/cmdline", pid.trim())).unwrap_or_default();
+    // Fails unless the sleep has left the job's process group and session before the job ends.
+    let script = r#"
+setsid sleep 300 &
+pid=$!
+echo "$pid" > escaped.pid
+for _ in $(seq 100); do
+    [ "$(tr '\0' ' ' < /proc/$pid/cmdline)" = "sleep 300 " ] && break
+    sleep 0.05
+done
+[ "$(tr '\0' ' ' < /proc/$pid/cmdline)" = "sleep 300 " ] || exit 3
+# Fields 5 and 6 of stat: process group and session.
+[ "$(awk '{print $5}' /proc/$pid/stat)" != "$(awk '{print $5}' /proc/$$/stat)" ] || exit 4
+[ "$(awk '{print $6}' /proc/$pid/stat)" != "$(awk '{print $6}' /proc/$$/stat)" ] || exit 5
+exit 0"#;
+    let job = daemon.submit(script, &[]).await;
+    let done = daemon.wait_status(&job.id, JobStatus::Done, WAIT).await;
+    assert_eq!(done.exit_code, Some(0));
+    let pid = fs::read_to_string(daemon.work_dir().join("escaped.pid")).unwrap();
     assert_ne!(
-        cmdline, b"sleep\x00300\x00",
+        cmdline(pid.trim()),
+        b"sleep\x00300\x00",
         "the escaped process {pid} is still there"
     );
     assert!(!unit.cgroup.join(format!("job-{}", job.id)).exists());
 }
 
 #[sqlx::test(migrations = false)]
+#[ignore = "run scripts/test-cgroup.sh"]
 async fn limits_survive_daemon_restart(pool: PgPool) {
-    let Some(tag) = run_tag() else { return };
-    let unit = JobsUnit::start(&tag);
+    let unit = JobsUnit::start(&run_tag());
     let mut daemon = daemon(&pool, &unit).await;
     let job = daemon.submit("sleep 30", &[]).await;
     daemon.wait_status(&job.id, JobStatus::Running, WAIT).await;
@@ -235,9 +273,9 @@ async fn limits_survive_daemon_restart(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+#[ignore = "run scripts/test-cgroup.sh"]
 async fn stopping_the_jobs_unit_terminates_jobs(pool: PgPool) {
-    let Some(tag) = run_tag() else { return };
-    let unit = JobsUnit::start(&tag);
+    let unit = JobsUnit::start(&run_tag());
     let mut daemon = daemon(&pool, &unit).await;
     let job = daemon.submit("sleep 60", &[]).await;
     daemon.wait_status(&job.id, JobStatus::Running, WAIT).await;
@@ -245,6 +283,12 @@ async fn stopping_the_jobs_unit_terminates_jobs(pool: PgPool) {
     unit.stop();
     let status = daemon.wait_exit(WAIT).await;
     assert!(!status.success(), "{status}");
+    let reason = format!("the job cgroup {} is gone", unit.cgroup.display());
+    assert!(
+        daemon.daemon_log().contains(&reason),
+        "{}",
+        daemon.log_tail()
+    );
     let again = JobsUnit::start_named(&unit.name);
     assert_eq!(again.cgroup, unit.cgroup);
     daemon.restart().await;
