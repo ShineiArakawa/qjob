@@ -1,19 +1,36 @@
-//! Token issuing.
+//! Token issuing and the caller's identity.
 
 use axum::extract::State;
 use axum::http::HeaderName;
 use axum::http::StatusCode;
 use axum::http::header::CACHE_CONTROL;
-use qjob_api::auth::{TokenCreateRequest, TokenResponse};
+use qjob_api::auth::{TokenCreateRequest, TokenResponse, WhoAmIResponse};
 use qjob_api::problem::Problem;
 use qjob_core::units::py_repr;
 use qjob_db::insert_token;
 
 use super::support::{account_uid, blocking};
-use crate::auth::{AdminUser, generate_token, hash_token};
+use crate::auth::{AdminUser, CurrentUser, generate_token, hash_token};
 use crate::error::ApiError;
 use crate::extract::Json;
 use crate::state::AppState;
+
+/// Identify the caller
+///
+/// The user the caller's token belongs to. Clients ask this instead of trusting their own
+/// environment, which may name someone else.
+#[utoipa::path(
+    get,
+    path = "/auth/whoami",
+    tag = "auth",
+    responses((status = OK, description = "The caller.", body = WhoAmIResponse)),
+)]
+pub(super) async fn whoami(user: CurrentUser) -> Json<WhoAmIResponse> {
+    Json(WhoAmIResponse {
+        username: user.name,
+        admin: user.admin,
+    })
+}
 
 /// Create an API token
 ///

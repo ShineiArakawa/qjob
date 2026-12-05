@@ -1,6 +1,5 @@
 //! Job submission, listing, lookup, cancellation and log tails.
 
-use std::io::Read;
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::extract::State;
@@ -11,13 +10,13 @@ use qjob_api::job::{
     MAX_JOB_LIST_LIMIT, MAX_LOG_MAX_BYTES,
 };
 use qjob_api::problem::Problem;
-use qjob_core::directive::{DirectiveError, parse_text, script_not_found, script_read_error};
+use qjob_core::directive::{DirectiveError, Directives, parse_text};
 use qjob_core::gpu_blocks::max_contiguous_run;
 use qjob_core::job::{JobId, JobStatus};
 use qjob_core::units::{DB_INT_MAX, py_repr};
 use qjob_db::{
-    JobFilter, JobRow, JobSort, NewJob, get_job, get_resources, insert_job, list_jobs, lock_job,
-    mark_cancelled_queued, mark_cancelling,
+    JobFilter, JobRow, JobSort, NewJob, ResourceRow, get_job, get_resources, insert_job, list_jobs,
+    lock_job, mark_cancelled_queued, mark_cancelling,
 };
 use sqlx::PgPool;
 
@@ -25,8 +24,9 @@ use super::support::{account_uid, blocking};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
 use crate::extract::{Json, Path, Query};
+use crate::inspect::{InspectError, Inspection, Inspector, Script, WorkdirFault};
 use crate::jobenv::lookup_user;
-use crate::logs::{LogError, open_guarded, read_tail};
+use crate::logs::{LogError, read_tail};
 use crate::state::AppState;
 
 /// Primary-key collisions tolerated before giving up; a fresh ID is drawn each time.
@@ -37,54 +37,10 @@ fn not_found(id: &str) -> ApiError {
     ApiError::NotFound(format!("Job {} not found.", py_repr(id)))
 }
 
-/// Most of a script that is read; `#QJOB` lines sit in its leading block.
-const SCRIPT_HEAD_BYTES: u64 = 1 << 20;
-
-fn not_regular(path: &FsPath) -> DirectiveError {
-    DirectiveError::NotFound(format!("Script is not a regular file: {}", path.display()))
-}
-
-/// Reads the head of the script at `path` as the daemon, which may be root.
-///
-/// The open never blocks and only a regular file is read, so a FIFO or a device cannot pin a
-/// thread or fill memory. Symbolic links are followed. Errors read like `parse_script`'s.
-fn read_script_head(path: &FsPath) -> Result<String, DirectiveError> {
-    let mut file = match open_guarded(path, true) {
-        Ok(file) => file,
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(nix::libc::ENOENT | nix::libc::ENOTDIR)
-            ) =>
-        {
-            return Err(script_not_found(path));
-        }
-        // Opening a socket fails with ENXIO; it is a non-regular file like a FIFO.
-        Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => {
-            return Err(not_regular(path));
-        }
-        Err(e) => return Err(script_read_error(path, &e)),
-    };
-    let meta = file.metadata().map_err(|e| script_read_error(path, &e))?;
-    if meta.is_dir() {
-        let is_dir = std::io::Error::from_raw_os_error(nix::libc::EISDIR);
-        return Err(script_read_error(path, &is_dir));
-    }
-    if !meta.is_file() {
-        return Err(not_regular(path));
-    }
-    let mut head = Vec::new();
-    file.by_ref()
-        .take(SCRIPT_HEAD_BYTES)
-        .read_to_end(&mut head)
-        .map_err(|e| script_read_error(path, &e))?;
-    Ok(String::from_utf8_lossy(&head).into_owned())
-}
-
 /// Submit a job
 ///
-/// Reads the script on the server, parses its `#QJOB` lines, applies `overrides` on top and
-/// queues the job as the caller.
+/// Reads the script on the server as the caller, parses its `#QJOB` lines, applies `overrides`
+/// on top and queues the job as the caller.
 #[utoipa::path(
     post,
     path = "/jobs",
@@ -92,7 +48,10 @@ fn read_script_head(path: &FsPath) -> Result<String, DirectiveError> {
     request_body = JobSubmitRequest,
     responses(
         (status = CREATED, description = "The job was queued.", body = JobResponse),
-        (status = NOT_FOUND, description = "The script or the working directory does not exist.",
+        (status = FORBIDDEN, description = "The caller has no OS account.",
+         body = Problem, content_type = "application/problem+json"),
+        (status = NOT_FOUND, description = "The script or the working directory does not exist, \
+         or the caller may not reach it.",
          body = Problem, content_type = "application/problem+json"),
         (status = UNPROCESSABLE_ENTITY,
          description = "A directive is malformed or the request exceeds the configured resources.",
@@ -104,32 +63,94 @@ pub(super) async fn submit_job(
     user: CurrentUser,
     Json(request): Json<JobSubmitRequest>,
 ) -> Result<(StatusCode, Json<JobResponse>), ApiError> {
-    let script = PathBuf::from(&request.script_path);
-    let overrides = request.overrides;
-    let (mut directives, script) = blocking(move || {
-        let text = read_script_head(&script)?;
-        let directives = parse_text(&text, &overrides)?;
-        let resolved = script.canonicalize().unwrap_or(script);
-        Ok((directives, resolved))
-    })
-    .await?
-    .map_err(|e: DirectiveError| match e {
+    let given_workdir = request.workdir;
+    let inspection = inspect(
+        state.inspector.clone(),
+        user.name.clone(),
+        PathBuf::from(&request.script_path),
+        given_workdir.clone(),
+    )
+    .await?;
+    let Script { head, resolved } = inspection.script.map_err(ApiError::NotFound)?;
+    let script = PathBuf::from(resolved);
+    let mut directives = parse_text(&head, &request.overrides).map_err(|e| match e {
         DirectiveError::NotFound(detail) => ApiError::NotFound(detail),
         DirectiveError::Invalid(detail) => ApiError::Unprocessable(detail),
     })?;
 
-    // Names are printed in other users' terminals.
-    if let Some(name) = directives
-        .name
-        .as_deref()
-        .filter(|n| n.contains(char::is_control))
-    {
-        return Err(ApiError::Unprocessable(format!(
-            "Job name {} contains a control character.",
-            py_repr(name)
-        )));
+    if let Some(name) = directives.name.as_deref() {
+        refuse_control_characters("Job name", name)?;
     }
+    refuse_control_characters("Script path", &script.to_string_lossy())?;
     let resources = get_resources(&state.pool).await?;
+    fit_to_resources(&mut directives, &resources)?;
+
+    let workdir = match (inspection.workdir, given_workdir) {
+        (Some(Ok(dir)), _) => dir,
+        (Some(Err(fault)), Some(given)) => {
+            return Err(match fault {
+                WorkdirFault::NotFound => {
+                    ApiError::NotFound(format!("Working directory not found: {given}"))
+                }
+                WorkdirFault::NotADirectory => ApiError::Unprocessable(format!(
+                    "Working directory is not a directory: {given}"
+                )),
+            });
+        }
+        // Without a working directory, the job runs where its script is.
+        _ => script
+            .parent()
+            .unwrap_or_else(|| FsPath::new("/"))
+            .to_string_lossy()
+            .into_owned(),
+    };
+    refuse_control_characters("Working directory", &workdir)?;
+    let name = directives.name.take().or_else(|| petname::petname(2, "-"));
+    let new = NewJob {
+        id: JobId::generate(),
+        username: user.name,
+        name,
+        script_path: script.to_string_lossy().into_owned(),
+        workdir: Some(workdir),
+        req_cpus: directives.cpus,
+        req_gpus: directives.gpus,
+        req_mem_mb: directives.mem_mb,
+        walltime_sec: directives.walltime_sec,
+        priority: directives.priority,
+        log_stdout: None,
+        log_stderr: None,
+    };
+    let row = insert_with_fresh_id(&state.pool, new).await?;
+    state.engine.wake();
+    Ok((StatusCode::CREATED, Json(job_response(&row))))
+}
+
+/// Looks at the script and the working directory as `user` sees them; `~` in the working
+/// directory is the home of `user`.
+async fn inspect(
+    inspector: Inspector,
+    user: String,
+    script: PathBuf,
+    workdir: Option<String>,
+) -> Result<Inspection, ApiError> {
+    blocking(move || {
+        let workdir = workdir.map(|given| expand_home(&given, &user));
+        inspector.inspect(&user, &script, workdir.as_deref())
+    })
+    .await?
+    .map_err(|error| match error {
+        InspectError::NoAccount(name) => {
+            ApiError::Forbidden(format!("User {} has no OS account.", py_repr(&name)))
+        }
+        InspectError::Failed(error) => {
+            ApiError::Internal(error.context("looking at the submitted files"))
+        }
+    })
+}
+
+/// Refuses a request beyond the configured resources; a job without a walltime gets the
+/// configured maximum.
+fn fit_to_resources(directives: &mut Directives, resources: &ResourceRow) -> Result<(), ApiError> {
     let too_big = |detail: String| Err(ApiError::Unprocessable(detail));
     if directives.cpus < 1 || directives.cpus > resources.total_cpus {
         return too_big(format!(
@@ -173,26 +194,19 @@ pub(super) async fn submit_job(
         }
         Some(_) => {}
     }
+    Ok(())
+}
 
-    let workdir = resolve_workdir(request.workdir, script.clone(), user.name.clone()).await?;
-    let name = directives.name.take().or_else(|| petname::petname(2, "-"));
-    let new = NewJob {
-        id: JobId::generate(),
-        username: user.name,
-        name,
-        script_path: script.to_string_lossy().into_owned(),
-        workdir: Some(workdir),
-        req_cpus: directives.cpus,
-        req_gpus: directives.gpus,
-        req_mem_mb: directives.mem_mb,
-        walltime_sec: directives.walltime_sec,
-        priority: directives.priority,
-        log_stdout: None,
-        log_stderr: None,
-    };
-    let row = insert_with_fresh_id(&state.pool, new).await?;
-    state.engine.wake();
-    Ok((StatusCode::CREATED, Json(job_response(&row))))
+/// Refuses `text` with a control character: names and paths are printed in other users'
+/// terminals, where an escape sequence or a line break could forge output.
+fn refuse_control_characters(what: &str, text: &str) -> Result<(), ApiError> {
+    if text.contains(char::is_control) {
+        return Err(ApiError::Unprocessable(format!(
+            "{what} {} contains a control character.",
+            py_repr(text)
+        )));
+    }
+    Ok(())
 }
 
 /// Inserts the job, drawing a new ID when the generated one is already taken.
@@ -208,36 +222,6 @@ async fn insert_with_fresh_id(pool: &PgPool, mut job: NewJob) -> Result<JobRow, 
         }
     }
     unreachable!("the last attempt returns")
-}
-
-/// The absolute working directory of a job.
-///
-/// Without `workdir` it is the script's parent. A leading `~` is the submitting user's home
-/// (`~name` that of `name`); a path that does not exist is 404, one that is no directory 422.
-async fn resolve_workdir(
-    workdir: Option<String>,
-    script: PathBuf,
-    user: String,
-) -> Result<String, ApiError> {
-    blocking(move || {
-        let Some(given) = workdir else {
-            let parent = script.parent().unwrap_or_else(|| FsPath::new("/"));
-            return Ok(parent.to_string_lossy().into_owned());
-        };
-        let path = expand_home(&given, &user);
-        let Ok(resolved) = path.canonicalize() else {
-            return Err(ApiError::NotFound(format!(
-                "Working directory not found: {given}"
-            )));
-        };
-        if !resolved.is_dir() {
-            return Err(ApiError::Unprocessable(format!(
-                "Working directory is not a directory: {given}"
-            )));
-        }
-        Ok(resolved.to_string_lossy().into_owned())
-    })
-    .await?
 }
 
 /// Expands a leading `~` or `~name`; the path is left alone when the user is unknown.
@@ -296,7 +280,8 @@ fn parse_sort(value: &str) -> Result<JobSort, ApiError> {
 
 /// List jobs
 ///
-/// Non-admins see their own jobs, or everyone's with `all_users`. Admins may filter by `user`.
+/// The caller's own jobs, the jobs of `user` when one is named, or everyone's with `all_users`.
+/// Whose jobs the caller's own are is decided here, from the token.
 #[utoipa::path(
     get,
     path = "/jobs",
@@ -324,12 +309,10 @@ pub(super) async fn list(
         .map_err(|_| ApiError::Unprocessable("offset is too large.".to_owned()))?;
     let sort = parse_sort(&query.sort)?;
     let states = query.state.as_deref().map(parse_states).transpose()?;
-    let filter_user = if user.admin {
-        query.user
-    } else if query.all_users {
-        None
-    } else {
-        Some(user.name)
+    let filter_user = match query.user {
+        Some(named) => Some(named),
+        None if query.all_users => None,
+        None => Some(user.name),
     };
     let filter = JobFilter {
         user: filter_user,
@@ -559,6 +542,7 @@ fn job_response(row: &JobRow) -> JobResponse {
         assigned_gpus: row.assigned_gpus.clone(),
         fail_reason: row.fail_reason,
         peak_mem_mb: row.peak_mem_mb,
+        script_path: Some(row.script_path.clone()),
         reservation: None,
         wait_reason: None,
     }

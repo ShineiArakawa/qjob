@@ -15,6 +15,7 @@ use qjob_api::problem::Problem;
 use qjob_core::topology::Topology;
 use qjob_daemon::auth::{AdminPolicy, generate_token, hash_token};
 use qjob_daemon::engine::{EngineHandle, Event};
+use qjob_daemon::inspect::Inspector;
 use qjob_daemon::routes::router;
 use qjob_daemon::state::{AppState, HostInfo};
 use sqlx::PgPool;
@@ -50,10 +51,24 @@ impl TestApp {
         Self::with_router(pool, host, router).await
     }
 
+    /// Builds the app with another way to look at a submission's files.
+    pub async fn with_inspector(pool: PgPool, inspector: Inspector) -> Self {
+        Self::with_state(pool, default_host(), inspector, router).await
+    }
+
     /// Builds the app around a router made from the state, e.g. a test-only one.
     pub async fn with_router(
         pool: PgPool,
         host: HostInfo,
+        make_router: impl FnOnce(AppState) -> Router,
+    ) -> Self {
+        Self::with_state(pool, host, Inspector::InProcess, make_router).await
+    }
+
+    async fn with_state(
+        pool: PgPool,
+        host: HostInfo,
+        inspector: Inspector,
         make_router: impl FnOnce(AppState) -> Router,
     ) -> Self {
         qjob_db::migrate(&pool).await.unwrap();
@@ -63,6 +78,8 @@ impl TestApp {
             engine,
             admin: Arc::new(AdminPolicy::new(Some("boss"))),
             host: Arc::new(host),
+            inspector,
+            peer_check: false,
         };
         let alice = issue_token(&pool, "alice").await;
         let bob = issue_token(&pool, "bob").await;

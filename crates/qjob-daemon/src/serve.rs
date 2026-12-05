@@ -15,6 +15,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use axum::Router;
 use axum_server::Handle;
+use axum_server::accept::LocalAddrAcceptor;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use qjob_db::{
     DbError, SchedulerLock, SchemaStatus, count_jobs, describe_target, get_resources, schema_status,
@@ -34,8 +35,10 @@ use tracing::{error, info, warn};
 use crate::auth::AdminPolicy;
 use crate::config::{DaemonConfig, TlsFiles};
 use crate::engine::{CgroupRoot, Engine, EngineDeps, EngineHandle, MIN_POLL_INTERVAL};
+use crate::inspect::Inspector;
 use crate::jobenv::JobEnv;
 use crate::logind::remove_ipc_enabled;
+use crate::peer;
 use crate::routes;
 use crate::state::{AppState, HostInfo};
 use crate::topology;
@@ -377,6 +380,17 @@ async fn start(
         Some(files) => Some(RustlsConfig::from_config(Arc::new(load_tls(files)?))),
         None => None,
     };
+    if config.peer_check {
+        // Found out now: later, every request with a token would fail instead.
+        peer::probe().map_err(|error| {
+            DaemonError::Config(format!(
+                "The kernel does not tell who owns a socket ({error}), which QJOB_PEER_CHECK \
+                 needs. Set QJOB_PEER_CHECK=off to accept a token from any user of this host."
+            ))
+        })?;
+    } else {
+        warn!("QJOB_PEER_CHECK is off: a token is accepted from any user of this host");
+    }
     if remove_ipc_enabled().await == Some(true) {
         warn!(
             "systemd-logind has RemoveIPC=yes: it deletes a user's /dev/shm files and System V \
@@ -412,6 +426,16 @@ async fn start(
         engine: engine.clone(),
         admin: Arc::new(AdminPolicy::new(config.admin_users.as_deref())),
         host: Arc::new(host),
+        // Only a daemon that runs jobs as their users sees more than they do.
+        inspector: if drop_privileges {
+            Inspector::Helper {
+                command: config.inspector_cmd.clone(),
+                drop_privileges,
+            }
+        } else {
+            Inspector::InProcess
+        },
+        peer_check: config.peer_check,
     });
     let server = Handle::new();
     let server_task = spawn_server(listener, tls, app, server.clone());
@@ -441,10 +465,15 @@ fn spawn_server(
     handle: Handle<SocketAddr>,
 ) -> JoinHandle<io::Result<()>> {
     let server = axum_server::Server::<SocketAddr>::from_listener(listener).handle(handle);
-    let service = app.into_make_service();
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    // Both ends of each connection reach the handlers, which ask the kernel who the client is.
+    let addresses = LocalAddrAcceptor::new();
     match tls {
-        Some(tls) => tokio::spawn(server.acceptor(RustlsAcceptor::new(tls)).serve(service)),
-        None => tokio::spawn(server.serve(service)),
+        Some(tls) => {
+            let acceptor = RustlsAcceptor::new(tls).acceptor(addresses);
+            tokio::spawn(server.acceptor(acceptor).serve(service))
+        }
+        None => tokio::spawn(server.acceptor(addresses).serve(service)),
     }
 }
 

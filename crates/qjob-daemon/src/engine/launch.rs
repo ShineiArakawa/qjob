@@ -183,7 +183,6 @@ impl Engine {
             }),
             term_grace_sec: TERM_GRACE_SEC,
         };
-        // Here, not when writing: a path resolved at launch may not be UTF-8.
         let json = serde_json::to_vec(&spec)
             .context("encoding the job's spec")
             .map_err(StartError::Job)?;
@@ -252,18 +251,17 @@ fn daemon_env() -> impl Iterator<Item = (String, String)> {
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 }
 
-/// The submitted working directory, or else the directory of the resolved script.
+/// The submitted working directory, or else the directory of the script.
+///
+/// Nothing is resolved here: the daemon may be root, and both paths were resolved as the job's
+/// user when the job was submitted.
 fn workdir(job: &JobRow) -> PathBuf {
     if let Some(dir) = job.workdir.as_deref().filter(|dir| !dir.is_empty()) {
         return dir.into();
     }
-    let script = Path::new(&job.script_path);
-    let resolved = script.canonicalize();
-    let parent = resolved.as_deref().unwrap_or(script).parent();
-    parent.map_or_else(
-        || PathBuf::from("/"),
-        |dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()),
-    )
+    Path::new(&job.script_path)
+        .parent()
+        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
 }
 
 /// The log files named in the row, or else the ones next to the script.

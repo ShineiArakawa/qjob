@@ -101,6 +101,9 @@ pub struct JobResponse {
     /// Peak memory in megabytes; null when it could not be sampled.
     #[serde(default)]
     pub peak_mem_mb: Option<u32>,
+    /// Absolute path of the job script; null from servers that do not send it.
+    #[serde(default)]
+    pub script_path: Option<String>,
     /// Reservation the job waits for or runs in; null for the shared pool.
     #[serde(default)]
     pub reservation: Option<String>,
@@ -126,10 +129,10 @@ pub struct JobListResponse {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct JobListQuery {
-    /// Only jobs of this user.
+    /// Only jobs of this user; without it, the caller's own.
     #[serde(default)]
     pub user: Option<String>,
-    /// Include jobs of all users.
+    /// Include jobs of all users, unless `user` names one.
     #[serde(default)]
     pub all_users: bool,
     /// Comma-separated statuses to include.

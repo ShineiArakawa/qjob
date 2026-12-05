@@ -2,10 +2,7 @@
 
 mod common;
 
-use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::time::{Duration, Instant};
@@ -514,19 +511,13 @@ async fn failed_supervisor_start_returns_the_pass_to_the_queue(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn a_job_whose_spec_cannot_be_written_fails_alone(pool: PgPool) {
+async fn a_job_that_cannot_start_fails_alone(pool: PgPool) {
     qjob_db::migrate(&pool).await.unwrap();
     let tmp = tempfile::tempdir().unwrap();
     configure(&pool, 4, &[], 8192).await;
     let (engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
-    // Replaced after the submission by a link to a name that is not UTF-8, so the log paths,
-    // which are resolved at launch, are not either.
-    let target = tmp.path().join(OsStr::from_bytes(b"\xff.sh"));
-    fs::write(&target, "exit 0\n").unwrap();
-    let link = tmp.path().join("run.sh");
-    symlink(&target, &link).unwrap();
     let broken = queued_job(&pool, tmp.path(), |job| {
-        job.script_path = link.to_str().unwrap().into();
+        job.username = "no-such-user-for-qjob-tests".into();
         job.req_cpus = 4;
         job.req_gpus = 0;
         job.priority = 90;

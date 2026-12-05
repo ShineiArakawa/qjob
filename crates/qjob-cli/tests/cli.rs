@@ -163,7 +163,27 @@ async fn answer(
         .push(format!("{method} {uri} {body}"));
     let segments: Vec<&str> = uri.path().trim_matches('/').split('/').collect();
     let (status, value) = match (method.as_str(), segments.as_slice()) {
+        // The token says who asks: the sandbox's own is alice's.
+        ("GET", ["auth", "whoami"]) => match authorization {
+            "Bearer old-daemon-token" => (404, json!({"detail": "Not Found"})),
+            "Bearer carol-token" => (200, json!({"username": "carol", "admin": true})),
+            _ => (200, json!({"username": "alice", "admin": false})),
+        },
         ("POST", ["jobs"]) => (200, job("a1b2c3d4e5f6", "queued")),
+        // More than was asked for, as a daemon that does not know the `user` filter sends.
+        ("GET", ["jobs"]) if uri.query().is_some_and(|q| q.contains("user=carol")) => {
+            let mut jobs = vec![
+                job("a1b2c3d4e5f6", "queued"),
+                job("b2c3d4e5f6a1", "running"),
+                job("c3d4e5f6a1b2", "done"),
+            ];
+            jobs[0]["user"] = "carol".into();
+            jobs[2]["user"] = "carol".into();
+            (
+                200,
+                json!({"jobs": jobs, "total": 3, "limit": 1000, "offset": 0}),
+            )
+        }
         ("GET", ["jobs"]) => {
             let jobs = vec![
                 job("a1b2c3d4e5f6", "queued"),
@@ -289,7 +309,7 @@ fn dash_needs_a_terminal() {
 }
 
 #[test]
-fn completions_print_a_script_without_reading_the_env_file() {
+fn completions_print_a_hook_without_reading_the_env_file() {
     let sandbox = Sandbox::new();
     let broken = sandbox.path("broken.env");
     std::fs::write(&broken, "this is not valid\n").unwrap();
@@ -303,15 +323,131 @@ fn completions_print_a_script_without_reading_the_env_file() {
         );
         let script = stdout(&output);
         assert!(
-            script.contains("submit") && !script.contains("internal"),
-            "{shell}"
+            script.contains("QJOB_COMPLETE") && script.contains(env!("CARGO_BIN_EXE_qjob")),
+            "{shell}: {script}"
         );
-        if shell == "bash" {
-            assert!(script.contains("--version"), "{script}");
-        }
     }
     let output = sandbox.run(&closed_url(), &["completions", "powershell"]);
     assert_eq!(output.status.code(), Some(2));
+}
+
+/// `qjob` asked, as the fish hook asks it, for the candidates of the last of `words`.
+///
+/// The environment has the user, home and token file but no API URL.
+fn completion(sandbox: &Sandbox, words: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qjob"));
+    command
+        .env_clear()
+        .env("HOME", sandbox.dir.path())
+        .env("USER", "alice")
+        .env("QJOB_TOKEN_PATH", sandbox.path("token"))
+        .env("QJOB_COMPLETE", "fish")
+        .current_dir(sandbox.dir.path())
+        .arg("--")
+        .args(words);
+    command
+}
+
+#[test]
+fn tab_offers_the_ids_of_own_jobs_with_their_name_and_state() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = completion(&sandbox, &["qjob", "status", ""])
+        .env("QJOB_API_URL", &api.url)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    // Newest first, as the daemon sends them; the options of `status` follow.
+    assert!(
+        out.starts_with("a1b2c3d4e5f6\ttrain (queued)\nb2c3d4e5f6a1\ttrain (running)\n--"),
+        "{out}"
+    );
+    let output = completion(&sandbox, &["qjob", "log", "-e", "b2"])
+        .env("QJOB_API_URL", &api.url)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&output), "b2c3d4e5f6a1\ttrain (running)\n");
+    assert_eq!(
+        api.requests(),
+        ["GET /jobs?limit=1000&offset=0&sort=submitted&user=alice "; 2]
+    );
+}
+
+#[test]
+fn tab_offers_only_queued_and_running_jobs_to_cancel() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = completion(&sandbox, &["qjob", "cancel", "a1b2c3d4e5f6", ""])
+        .env("QJOB_API_URL", &api.url)
+        .output()
+        .unwrap();
+    assert!(
+        stdout(&output).contains("b2c3d4e5f6a1\t"),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(
+        api.requests(),
+        ["GET /jobs?limit=1000&offset=0&sort=submitted&user=alice&state=queued%2Crunning "]
+    );
+}
+
+#[test]
+fn tab_reads_the_env_file_named_on_the_line() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let env_file = sandbox.path("api.env");
+    std::fs::write(&env_file, format!("QJOB_API_URL={}\n", api.url)).unwrap();
+    let words = [
+        "qjob",
+        "--env-file",
+        env_file.to_str().unwrap(),
+        "status",
+        "a1",
+    ];
+    let output = completion(&sandbox, &words).output().unwrap();
+    assert_eq!(stdout(&output), "a1b2c3d4e5f6\ttrain (queued)\n");
+}
+
+#[test]
+fn tab_without_a_daemon_offers_nothing_and_says_nothing() {
+    let sandbox = Sandbox::new();
+    let output = completion(&sandbox, &["qjob", "status", "a"])
+        .env("QJOB_API_URL", closed_url())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        (stdout(&output), stderr(&output)),
+        (String::new(), String::new())
+    );
+}
+
+/// The hook that `qjob completions bash` prints, run by bash itself.
+#[test]
+fn bash_hook_completes_job_ids() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let script = r#"
+        source <("$QJOB" completions bash)
+        COMP_WORDS=(qjob status b2); COMP_CWORD=2
+        _clap_complete_qjob qjob b2 status
+        printf '%s\n' "${COMPREPLY[@]}"
+    "#;
+    let output = Command::new("bash")
+        .env_clear()
+        .env("HOME", sandbox.dir.path())
+        .env("USER", "alice")
+        .env("QJOB_TOKEN_PATH", sandbox.path("token"))
+        .env("QJOB_API_URL", &api.url)
+        .env("QJOB", env!("CARGO_BIN_EXE_qjob"))
+        .current_dir(sandbox.dir.path())
+        .args(["--norc", "--noprofile", "-c", script])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "b2c3d4e5f6a1\n");
 }
 
 /// Only `--help` is ever run for the commands that change the system.
@@ -689,8 +825,9 @@ fn submit_warns_about_a_working_directory_in_a_temporary_directory() {
     assert_eq!(api.requests().len(), 1);
 }
 
+/// Whose jobs the user's own are is the daemon's answer: `$USER` is not sent.
 #[test]
-fn status_lists_jobs_of_the_current_user() {
+fn status_asks_for_ones_own_jobs_without_naming_a_user() {
     let sandbox = Sandbox::new();
     let api = Api::start();
     let output = sandbox.run(&api.url, &["status"]);
@@ -704,7 +841,19 @@ fn status_lists_jobs_of_the_current_user() {
     assert!(!out.contains("..."), "{out}");
     assert_eq!(
         api.requests(),
-        ["GET /jobs?limit=21&offset=0&sort=submitted&user=alice "]
+        ["GET /jobs?limit=21&offset=0&sort=submitted "]
+    );
+}
+
+#[test]
+fn status_names_the_user_given_with_the_option() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["status", "--user", "bob"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        api.requests(),
+        ["GET /jobs?limit=21&offset=0&sort=submitted&user=bob "]
     );
 }
 
@@ -780,21 +929,41 @@ fn cancel_checks_every_id_before_cancelling() {
     );
 }
 
+/// `--all` is the caller's own jobs: the daemon says who the caller is (here carol, while
+/// `$USER` is alice), and a job of someone else is left alone even when the daemon lists it.
 #[test]
-fn cancel_all_takes_the_users_queued_and_running_jobs() {
+fn cancel_all_takes_only_the_jobs_of_who_the_daemon_says_asks() {
     let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("token"), "carol-token\n").unwrap();
     let api = Api::start();
     let output = sandbox.run(&api.url, &["cancel", "--all"]);
     assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "Cancelled job a1b2c3d4e5f6\n");
     assert_eq!(
-        stdout(&output),
-        "Cancelled job a1b2c3d4e5f6\nCancelled job b2c3d4e5f6a1\n"
+        api.requests(),
+        [
+            "GET /auth/whoami ",
+            "GET /jobs?limit=1000&offset=0&sort=submitted&user=carol ",
+            "GET /jobs/a1b2c3d4e5f6 ",
+            "DELETE /jobs/a1b2c3d4e5f6 ",
+        ]
     );
-    assert!(
-        api.requests()[0].contains("user=alice"),
-        "{:?}",
-        api.requests()
+}
+
+/// Without the daemon's word on who asks, `--all` could reach other users' jobs.
+#[test]
+fn cancel_all_refuses_a_daemon_that_cannot_tell_who_asks() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("token"), "old-daemon-token\n").unwrap();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["cancel", "--all"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "error: The daemon cannot tell who you are, so --all is not safe: it is older than \
+         this qjob. Restart it, or name the job IDs.\n"
     );
+    assert_eq!(api.requests(), ["GET /auth/whoami "]);
 }
 
 #[test]

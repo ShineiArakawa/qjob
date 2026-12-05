@@ -13,6 +13,7 @@ use common::{TestApp, assert_problem, issue_token};
 use jiff::Timestamp;
 use qjob_core::job::{FailReason, JobId, JobStatus};
 use qjob_daemon::engine::Event;
+use qjob_daemon::inspect::Inspector;
 use qjob_daemon::logs::{LogError, read_tail};
 use qjob_db::{
     Finalization, JobRow, NewJob, finalize_job, get_job, insert_job, lock_resources, mark_running,
@@ -298,6 +299,60 @@ async fn submit_name_with_a_control_character_returns_422(pool: PgPool) {
     assert_eq!(body["name"], "plain");
 }
 
+/// Paths are printed in other users' terminals, like names.
+#[sqlx::test(migrations = false)]
+async fn submit_script_path_with_a_control_character_returns_422(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let odd = base.join("red\u{1b}[31m");
+    fs::create_dir(&odd).unwrap();
+    let path = odd.join("job.sh");
+    fs::write(&path, "python x.py\n").unwrap();
+    // A harmless name that resolves to the odd one is refused as well.
+    let link = base.join("plain.sh");
+    symlink(&path, &link).unwrap();
+
+    for given in [&path, &link] {
+        let (status, headers, body) = submit(&mut app, json!({ "script_path": given })).await;
+        assert_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!(
+                r"Script path '{}/red\x1b[31m/job.sh' contains a control character.",
+                base.display()
+            ),
+        );
+    }
+    assert_no_event(&mut app);
+    let (_, _, body) = alice_get(&mut app, "/jobs").await;
+    assert_eq!(body["total"], 0, "{body}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_workdir_with_a_control_character_returns_422(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let odd = base.join("two\nlines");
+    fs::create_dir(&odd).unwrap();
+    let body = json!({ "script_path": script(&dir, "python x.py\n"), "workdir": odd });
+    let (status, headers, body) = submit(&mut app, body).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        &format!(
+            r"Working directory '{}/two\nlines' contains a control character.",
+            base.display()
+        ),
+    );
+    assert_no_event(&mut app);
+}
+
 #[sqlx::test(migrations = false)]
 async fn submit_gpus_exceeding_the_contiguous_block_returns_422(pool: PgPool) {
     set_resources(&pool, 4, &[0, 2, 5], 1024, None).await;
@@ -511,6 +566,114 @@ async fn submit_without_a_name_gets_two_words(pool: PgPool) {
     assert!(words.iter().all(|w| !w.is_empty()));
 }
 
+/// A helper command standing in for `qjob internal inspect`: it prints the file `answer` of
+/// `dir`, which is `answer` for now.
+fn helper(dir: &TempDir, answer: &str) -> Vec<std::ffi::OsString> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = dir.path().join("answer");
+    fs::write(&file, answer).unwrap();
+    let path = dir.path().join("helper");
+    fs::write(&path, format!("#!/bin/sh\n/bin/cat '{}'\n", file.display())).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    vec![path.into_os_string()]
+}
+
+async fn app_with_helper(pool: PgPool, dir: &TempDir, answer: &str) -> TestApp {
+    let inspector = Inspector::Helper {
+        command: helper(dir, answer),
+        drop_privileges: false,
+    };
+    TestApp::with_inspector(pool, inspector).await
+}
+
+/// A daemon that switches users sees the files only through its helper.
+#[sqlx::test(migrations = false)]
+async fn submit_takes_the_helper_answer(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    let answer = r##"{"script":{"Ok":{"head":"#QJOB --name from-helper\n","resolved":"/seen/job.sh"}},"workdir":null}"##;
+    let mut app = app_with_helper(pool, &dir, answer).await;
+    // The path exists for no one; only the helper's answer counts.
+    let (status, _, body) = submit(&mut app, json!({ "script_path": "/nonexistent/job.sh" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["name"], "from-helper");
+    assert_eq!(body["script_path"], "/seen/job.sh");
+    assert_eq!(body["workdir"], "/seen");
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_reports_the_helper_faults(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    let cases = [
+        (
+            r#"{"script":{"Err":"Script not found: /s"},"workdir":{"Ok":"/w"}}"#,
+            StatusCode::NOT_FOUND,
+            "Script not found: /s",
+        ),
+        (
+            r#"{"script":{"Ok":{"head":"","resolved":"/s"}},"workdir":{"Err":"not_found"}}"#,
+            StatusCode::NOT_FOUND,
+            "Working directory not found: ~/given",
+        ),
+        (
+            r#"{"script":{"Ok":{"head":"","resolved":"/s"}},"workdir":{"Err":"not_a_directory"}}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Working directory is not a directory: ~/given",
+        ),
+        (
+            r#"{"script":{"Ok":{"head":"","resolved":"/s\n"}},"workdir":null}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            r"Script path '/s\n' contains a control character.",
+        ),
+    ];
+    let mut app = app_with_helper(pool, &dir, "").await;
+    for (answer, expected, detail) in cases {
+        fs::write(dir.path().join("answer"), answer).unwrap();
+        let body = json!({ "script_path": "/s", "workdir": "~/given" });
+        let (status, headers, body) = submit(&mut app, body).await;
+        assert_problem(status, &headers, &body, expected, detail);
+        assert_no_event(&mut app);
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_with_a_broken_helper_is_500(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    let mut app = app_with_helper(pool, &dir, "nonsense").await;
+    let (status, headers, body) = submit(&mut app, json!({ "script_path": "/s" })).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Internal server error.",
+    );
+    assert_no_event(&mut app);
+}
+
+/// The helper runs as the submitting user, who must therefore have an account.
+#[sqlx::test(migrations = false)]
+async fn submit_as_a_user_without_an_account_is_403(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    let inspector = Inspector::Helper {
+        command: helper(&dir, "{}"),
+        drop_privileges: true,
+    };
+    let mut app = TestApp::with_inspector(pool.clone(), inspector).await;
+    let token = issue_token(&pool, "no-such-user-qjob-test").await;
+    let body = json!({ "script_path": script(&dir, "python x.py\n") });
+    let (status, headers, body) = app
+        .call(Method::POST, "/jobs", Some(&token), Some(body))
+        .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "User 'no-such-user-qjob-test' has no OS account.",
+    );
+    assert_no_event(&mut app);
+}
+
 #[sqlx::test(migrations = false)]
 async fn submit_workdir_errors(pool: PgPool) {
     let mut app = TestApp::new(pool).await;
@@ -596,6 +759,7 @@ async fn list_returns_a_submitted_job(pool: PgPool) {
     assert_eq!(body["total"], 1);
 }
 
+/// Everyone may see everyone's jobs, so anyone may ask for one user's.
 #[sqlx::test(migrations = false)]
 async fn list_filter_by_user(pool: PgPool) {
     persist(&pool, |_| {}).await;
@@ -603,24 +767,35 @@ async fn list_filter_by_user(pool: PgPool) {
     let mut app = TestApp::new(pool).await;
     let (_, _, body) = alice_get(&mut app, "/jobs?user=alice").await;
     assert_eq!(body["total"], 1);
+    assert_eq!(body["jobs"][0]["user"], "alice");
     let admin = app.admin.clone();
-    let (_, _, body) = get_as(&mut app, Method::GET, "/jobs?user=bob", &admin).await;
+    for token in [app.alice.clone(), admin] {
+        let (_, _, body) = get_as(&mut app, Method::GET, "/jobs?user=bob", &token).await;
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["jobs"][0]["user"], "bob");
+    }
+    // The named user wins over `all_users`.
+    let (_, _, body) = alice_get(&mut app, "/jobs?user=bob&all_users=true").await;
     assert_eq!(body["total"], 1);
-    assert_eq!(body["jobs"][0]["user"], "bob");
-    let (_, _, body) = get_as(&mut app, Method::GET, "/jobs", &admin).await;
-    assert_eq!(body["total"], 2);
 }
 
+/// Whose jobs "one's own" are is the server's answer, taken from the token: for an admin too.
 #[sqlx::test(migrations = false)]
 async fn list_shows_only_own_jobs_unless_all_users(pool: PgPool) {
     persist(&pool, |_| {}).await;
     persist(&pool, |j| j.username = "bob".into()).await;
+    persist(&pool, |j| j.username = "boss".into()).await;
     let mut app = TestApp::new(pool).await;
-    let (_, _, body) = alice_get(&mut app, "/jobs?user=bob").await;
-    assert_eq!(body["total"], 1);
-    assert_eq!(body["jobs"][0]["user"], "alice");
-    let (_, _, body) = alice_get(&mut app, "/jobs?all_users=true").await;
-    assert_eq!(body["total"], 2);
+    let admin = app.admin.clone();
+    for (token, name) in [(app.alice.clone(), "alice"), (admin.clone(), "boss")] {
+        let (_, _, body) = get_as(&mut app, Method::GET, "/jobs", &token).await;
+        assert_eq!(body["total"], 1, "{name}");
+        assert_eq!(body["jobs"][0]["user"], name);
+    }
+    for token in [app.alice.clone(), admin] {
+        let (_, _, body) = get_as(&mut app, Method::GET, "/jobs?all_users=true", &token).await;
+        assert_eq!(body["total"], 3);
+    }
 }
 
 #[sqlx::test(migrations = false)]
@@ -743,7 +918,13 @@ async fn list_sort_by_user(pool: PgPool) {
     set_submitted_at(&pool, &alice.id, at).await;
     let mut app = TestApp::new(pool).await;
     let admin = app.admin.clone();
-    let (_, _, body) = get_as(&mut app, Method::GET, "/jobs?sort=user", &admin).await;
+    let (_, _, body) = get_as(
+        &mut app,
+        Method::GET,
+        "/jobs?sort=user&all_users=true",
+        &admin,
+    )
+    .await;
     assert_eq!(names(&body), ["alice-job", "bob-job"]);
 }
 
@@ -1538,6 +1719,8 @@ async fn submit_follows_a_symlinked_script(pool: PgPool) {
     let (status, _, body) = submit(&mut app, json!({ "script_path": link })).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["name"], "linked");
+    let resolved = fs::canonicalize(&real).unwrap();
+    assert_eq!(body["script_path"], resolved.to_str().unwrap());
 }
 
 #[sqlx::test(migrations = false)]

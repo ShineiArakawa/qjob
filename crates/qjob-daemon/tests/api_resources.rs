@@ -660,6 +660,31 @@ async fn a_second_token_for_the_same_user_is_409(pool: PgPool) {
     );
 }
 
+/// The CLI asks who it is instead of trusting `$USER`.
+#[sqlx::test(migrations = false)]
+async fn whoami_names_the_owner_of_the_token(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let tokens = [
+        (app.alice.clone(), "alice", false),
+        (app.admin.clone(), "boss", true),
+    ];
+    for (token, username, admin) in tokens {
+        let (status, _, body) = app
+            .call(Method::GET, "/auth/whoami", Some(&token), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({ "username": username, "admin": admin }));
+    }
+    let (status, headers, body) = app.call(Method::GET, "/auth/whoami", None, None).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "Invalid or missing token.",
+    );
+}
+
 #[sqlx::test(migrations = false)]
 async fn only_admins_issue_tokens(pool: PgPool) {
     let mut app = TestApp::new(pool).await;

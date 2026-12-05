@@ -19,6 +19,8 @@ use crate::cli::{AdminCommand, Cli, Command};
 use crate::env::Env;
 
 fn main() -> ExitCode {
+    // First, before anything is printed: a Tab in the shell runs qjob with QJOB_COMPLETE set.
+    cmd::completions::answer();
     let cli = Cli::parse();
     // Internal commands run before anything else: no env file, no runtime, no threads.
     let command = match cli.command {
