@@ -158,22 +158,17 @@ pub async fn prepare(config: &DaemonConfig) -> Result<Prepared, DaemonError> {
     }
 }
 
-/// The second half: serves on `listener` until `shutdown` completes, then stops.
+/// The second half: reconciles, starts the engine and serves on `listener` until `shutdown`.
 ///
-/// Reconciles the jobs, starts the engine and wakes it, serves (TLS when `config.tls` is
-/// set) and sends `READY=1` through `notify` once the server accepts. Every `poll_interval`
-/// it checks that the lock connection answers, that the job cgroup still exists and that the
-/// server still runs, and sends `STATUS=`. A failed check, or the engine's end, stops the
-/// daemon like `shutdown` and is returned as an error. Stopping sends `STOPPING=1`, lets requests in
-/// flight finish for up to 10 seconds, stops the engine and releases the lock; supervisors
-/// and jobs are left running. An engine that does not stop within 8 seconds is left behind:
-/// jobs its current pass had marked running but not yet launched are recorded as lost by the
-/// next start.
+/// Sends `READY=1` through `notify` once serving, then `STATUS=` every `poll_interval` after
+/// checking the lock connection, the job cgroup and the server. A failed check or the engine's
+/// end stops the daemon like `shutdown`. Stopping takes at most [`STOP_TIMEOUT`] and leaves
+/// supervisors and jobs running.
 ///
 /// # Errors
 ///
 /// [`DaemonError::Config`] for unusable TLS files; [`DaemonError::Other`] when the start-up
-/// reconciliation or a check fails. The lock is released in every case.
+/// reconciliation, a check or the engine fails. The lock is released in every case.
 pub async fn serve(
     config: &DaemonConfig,
     prepared: Prepared,

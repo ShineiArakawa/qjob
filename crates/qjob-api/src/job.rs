@@ -46,7 +46,7 @@ pub struct JobSubmitRequest {
 /// Full representation of a job.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct JobResponse {
-    /// Job ID (UUID).
+    /// Job ID, 12 hexadecimal digits.
     pub id: String,
     /// Submitting user.
     pub user: String,

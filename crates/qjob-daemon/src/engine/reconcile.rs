@@ -27,17 +27,10 @@ pub(super) const EMPTY_WAIT: Duration = Duration::from_secs(2);
 impl Engine {
     /// Matches the database's running and cancelling jobs with their supervisors (design §7.6).
     ///
-    /// After the active jobs are read, supervisors started here whose watcher could not start
-    /// are watched again without consulting `supervisor.json`, which they may not have written
-    /// yet; one that has exited is reaped, and its job is judged with the others in the same
-    /// pass. For each other unwatched job, a live supervisor is watched again; otherwise the
-    /// job is collected. A cancelling job's supervisor that is watched again gets SIGTERM
-    /// again. Jobs already watched are left alone, so a pass may run at any time. Job
-    /// directories and job cgroups of jobs that are not active are then removed.
-    ///
-    /// The waits for killed cgroups to empty share one two-second deadline per pass; after it, a
-    /// group is checked once and, if still populated, left for the next pass. Removing a group
-    /// that has emptied may still retry briefly while it is busy.
+    /// An unwatched job's live supervisor is watched again (a cancelling job's gets SIGTERM
+    /// again); without one the job is collected. Watched jobs are left alone, so a pass may run
+    /// at any time. Directories and cgroups of inactive jobs are removed. Killed cgroups get two
+    /// seconds per pass to empty; one still populated waits for the next pass.
     ///
     /// # Errors
     ///
