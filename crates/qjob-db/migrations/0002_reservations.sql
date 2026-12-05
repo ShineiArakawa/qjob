@@ -25,3 +25,6 @@ CREATE TABLE qjob.reservation_members (
 
 ALTER TABLE qjob.jobs
     ADD COLUMN reservation_id bigint REFERENCES qjob.reservations ON DELETE SET NULL;
+
+-- Deleting a reservation looks up the jobs it started, for ON DELETE SET NULL.
+CREATE INDEX jobs_reservation_idx ON qjob.jobs (reservation_id) WHERE reservation_id IS NOT NULL;

@@ -1127,6 +1127,27 @@ async fn mark_running_records_the_reservation(pool: PgPool) {
     assert_eq!(shared.reservation_id, None);
 }
 
+/// A queued job belongs to no reservation yet (design §8).
+#[sqlx::test(migrations = false)]
+async fn requeue_job_forgets_the_reservation_that_started_it(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let now = ts("2026-01-02T03:04:05Z");
+    let reservation = create(&pool, &new_reservation("lab", &["alice"]), now).await;
+    let id = insert(&pool, new_job("alice")).await.id;
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        mark_running(&mut tx, &id, &[0], &[0], now, Some(reservation.id))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+
+    assert!(requeue_job(&pool, &id, None, None).await.unwrap());
+    let job = get_job(&pool, &id).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Queued);
+    assert_eq!(job.reservation_id, None);
+}
+
 #[sqlx::test(migrations = false)]
 async fn resources_default_to_admin_mode_without_limits(pool: PgPool) {
     migrate(&pool).await.unwrap();

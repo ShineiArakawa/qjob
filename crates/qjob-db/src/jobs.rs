@@ -588,7 +588,8 @@ pub async fn requeue_job<'e>(
 ) -> Result<bool, DbError> {
     let result = sqlx::query!(
         "UPDATE qjob.jobs SET status = 'queued', assigned_cpus = '{}', assigned_gpus = '{}',
-                              started_at = NULL, log_stdout = $2, log_stderr = $3
+                              started_at = NULL, reservation_id = NULL,
+                              log_stdout = $2, log_stderr = $3
          WHERE id = $1 AND status = 'running'",
         id.as_str(),
         log_stdout,
