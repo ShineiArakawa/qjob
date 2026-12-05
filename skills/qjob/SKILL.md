@@ -39,6 +39,8 @@ restarting the scheduler kills every running job. Use a skill written for 1.x th
 | `error: No API token found at <path>. …` | Ask the user to get a token from the qjob admin and save it to that path (default `~/.config/qjob/token`) with mode 600. |
 | `error: API request failed [401]: Invalid or missing token.`, or `error: Cannot connect to the qjob API at …` | Token invalid or daemon down. Tell the user. Do not work around it by launching GPU work directly, and do not start or restart the services yourself. |
 | `warning: cannot parse line N of .env; the line is ignored.` | Harmless: every `qjob` command reads `.env` in the current directory (see *Traps*). |
+| `warning: .env belongs to another user; the file is ignored …` (or `can be written by other users`) | qjob does not trust a `.env` that someone else owns or can write. Harmless unless the directory's `.env` was meant to configure qjob; then pass it with `--env-file`. |
+| `error: API request failed [403]: This token belongs to '<a>', but the request comes from a process of '<b>' on this host.` | The command runs as another OS user than the token's owner (e.g. as root, or in a container). Run `qjob` as the token's user; do not copy someone else's token. Tell the user. |
 
 `Memory limit` in `qjob resources` is `on` when `--mem` is enforced; `off`, or
 `on (not enforced: memory cgroup unavailable)`, means `--mem` is accounting only, as in 1.x.
@@ -311,7 +313,8 @@ qjob submit ~/qjob-probe/env.sh
 - **The login PATH is cached for the daemon's lifetime.** A tool installed or a
   `~/.profile` edited later is invisible to jobs; call new tools by absolute path.
 - **`.env` in the current directory is read by every `qjob` command**, for qjob's own
-  settings (`QJOB_*`); a bad line only warns. Nothing in it reaches the job.
+  settings (`QJOB_*`); a bad line only warns. Nothing in it reaches the job. A `.env`
+  that another user owns or can write is ignored with a warning.
 - **`--env` is accepted and ignored.** It neither forwards nor filters anything.
 - **The script must exist on the qjob host.** Nothing is uploaded, so a script or
   current directory that exists only in a container or on a mount the host cannot see is

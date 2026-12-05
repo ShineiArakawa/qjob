@@ -12,8 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use common::engine_setup::{JOB_PATH, LIMIT, deps, fake_dir, queued_job, wait_finished};
+use common::engine_setup::{
+    JOB_PATH, LIMIT, current_user, deps, fake_dir, queued_job, wait_finished,
+};
 use common::fake_supervisor::{Behavior, Live, release};
+use common::issue_token;
 use qjob_core::job::{JobId, JobStatus};
 use qjob_daemon::config::{DaemonConfig, TlsFiles};
 use qjob_daemon::hold::holder_target;
@@ -69,6 +72,8 @@ fn config(pool: &PgPool, tmp: &Path) -> DaemonConfig {
         job_path: Some(JOB_PATH.into()),
         env_file_vars: Vec::new(),
         supervisor_cmd: deps.supervisor_cmd,
+        inspector_cmd: Vec::new(),
+        peer_check: true,
     }
 }
 
@@ -238,6 +243,76 @@ async fn health(client: &Client, url: &str) -> Version {
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(body, serde_json::json!({ "status": "ok" }));
     version
+}
+
+// Tokens and the user at the other end of the connection
+
+/// `GET /auth/whoami` with `token`: the status and the body.
+async fn whoami(daemon: &Daemon, token: &str) -> (u16, serde_json::Value) {
+    let response = plain_client()
+        .get(daemon.url("http", "/auth/whoami"))
+        .bearer_auth(token)
+        .timeout(LIMIT)
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.json().await.unwrap())
+}
+
+/// A token taken from another user is of no use on the host itself.
+#[sqlx::test(migrations = false)]
+async fn a_token_counts_only_from_a_process_of_its_user(pool: PgPool) {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let me = current_user();
+    let mine = issue_token(&pool, &me).await;
+    let roots = issue_token(&pool, "root").await;
+    let nobodys = issue_token(&pool, "no-such-user-qjob-test").await;
+    let daemon = Daemon::start(config(&pool, tmp.path())).await;
+
+    let (status, body) = whoami(&daemon, &mine).await;
+    assert_eq!(
+        (status, body["username"].as_str()),
+        (200, Some(me.as_str()))
+    );
+
+    let (status, body) = whoami(&daemon, &roots).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        body["detail"],
+        format!(
+            "This token belongs to 'root', but the request comes from a process of '{me}' on \
+             this host."
+        )
+    );
+    let (status, body) = whoami(&daemon, &nobodys).await;
+    assert_eq!(status, 403, "{body}");
+
+    // An unknown token is still just that.
+    let (status, _) = whoami(&daemon, "not-a-token").await;
+    assert_eq!(status, 401);
+    daemon.stop().await.0.unwrap();
+}
+
+/// Behind a local proxy every request comes from the proxy's user, so the check can be off.
+#[sqlx::test(migrations = false)]
+async fn the_peer_check_can_be_switched_off(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let token = issue_token(&pool, "no-such-user-qjob-test").await;
+    let mut config = config(&pool, tmp.path());
+    config.peer_check = false;
+    let daemon = Daemon::start(config).await;
+
+    let (status, body) = whoami(&daemon, &token).await;
+    assert_eq!(
+        (status, body["username"].as_str()),
+        (200, Some("no-such-user-qjob-test"))
+    );
+    daemon.stop().await.0.unwrap();
 }
 
 // prepare

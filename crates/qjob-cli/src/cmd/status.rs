@@ -42,16 +42,9 @@ pub fn run(args: &StatusArgs, env: &Env) -> Outcome {
         return println_out(&job_detail(&job));
     }
 
-    let user = if args.all_users {
-        None
-    } else {
-        args.user
-            .clone()
-            .filter(|u| !u.is_empty())
-            .or_else(|| env.get("USER").map(|u| u.to_string_lossy().into_owned()))
-    };
+    // Without a named user, the daemon lists the jobs of the token's owner.
     let mut query = JobListQuery {
-        user,
+        user: args.user.clone().filter(|u| !u.is_empty()),
         all_users: args.all_users,
         state: plan.states.map(|s| s.join(",")),
         since: plan.since,

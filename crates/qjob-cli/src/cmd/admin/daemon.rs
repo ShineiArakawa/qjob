@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use qjob_daemon::config::TlsFiles;
+use qjob_daemon::inspect::Inspector;
 use qjob_daemon::{DaemonConfig, DaemonError, EXIT_CONFIG};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
@@ -153,8 +154,17 @@ fn build_config(
         .ok()
         .filter(|interval| !interval.is_zero())
         .ok_or("--poll-interval is out of range.")?;
-    let supervisor_cmd = DaemonConfig::default_supervisor_cmd()
-        .map_err(|e| format!("Cannot find the qjob executable: {e}"))?;
+    let peer_check = match text("QJOB_PEER_CHECK") {
+        None => true,
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" | "yes" => true,
+            "off" | "0" | "false" | "no" => false,
+            _ => return Err(format!("QJOB_PEER_CHECK must be on or off, got {value:?}.")),
+        },
+    };
+    let no_executable = |e| format!("Cannot find the qjob executable: {e}");
+    let supervisor_cmd = DaemonConfig::default_supervisor_cmd().map_err(no_executable)?;
+    let inspector_cmd = Inspector::default_command().map_err(no_executable)?;
     Ok(DaemonConfig {
         db_url,
         db_pool_size,
@@ -169,6 +179,8 @@ fn build_config(
         job_path: text("QJOB_JOB_PATH"),
         env_file_vars: Vec::new(),
         supervisor_cmd,
+        inspector_cmd,
+        peer_check,
     })
 }
 
@@ -240,6 +252,33 @@ mod tests {
         assert_eq!(config.state_dir, PathBuf::from("/home/a/.local/state/qjob"));
         assert!(config.job_cgroup.is_none() && config.tls.is_none());
         assert!(config.admin_users.is_none() && config.job_path.is_none());
+    }
+
+    #[test]
+    fn the_peer_check_is_on_unless_switched_off() {
+        let check = |value: Option<&str>| {
+            let vars: Vec<(&str, &str)> =
+                value.map(|v| ("QJOB_PEER_CHECK", v)).into_iter().collect();
+            build(
+                &args(),
+                &[&[URL], &vars[..]].concat(),
+                Some("/home/a"),
+                false,
+            )
+            .map(|config| config.peer_check)
+        };
+        assert_eq!(check(None), Ok(true));
+        assert_eq!(check(Some("")), Ok(true));
+        for on in ["on", "ON", "1", "true", "yes", " on "] {
+            assert_eq!(check(Some(on)), Ok(true), "{on}");
+        }
+        for off in ["off", "Off", "0", "false", "no"] {
+            assert_eq!(check(Some(off)), Ok(false), "{off}");
+        }
+        assert_eq!(
+            check(Some("maybe")),
+            Err("QJOB_PEER_CHECK must be on or off, got \"maybe\".".to_owned())
+        );
     }
 
     #[test]

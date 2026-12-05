@@ -28,7 +28,7 @@ problem_details = { version = "0.11", features = ["axum"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "macros", "migrate", "derive"] }
 jiff = { version = "1.1", features = ["serde"] }
 jiff-sqlx = { version = "1.0", features = ["postgres"] }
-nix = { version = "0.32", features = ["fs", "poll", "process", "signal", "sched", "user", "resource"] }
+nix = { version = "0.32", features = ["fs", "poll", "process", "signal", "sched", "user", "resource", "socket"] }
 rustix = { version = "1.1", features = ["process"] }
 sd-notify = "0.5"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json"] }

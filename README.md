@@ -301,6 +301,12 @@ chmod 600 ~/.config/qjob/token
 
 A different path can be specified with `QJOB_TOKEN_PATH`.
 
+### Tokens and the user at the other end
+
+A token alone only proves that the caller knows it. For a connection that starts on the host of the daemon, the daemon also asks the kernel which user owns the client's socket (over `NETLINK_SOCK_DIAG`, as `ss` does) and accepts the token only from a process of the token's own user. A token that another local user has got hold of is refused with a 403, and the attempt is logged with the token's user and the uid of the process. Root is no exception: root's processes are accepted with root's token only. A client on another host cannot be identified this way and is accepted on its token, so use TLS there.
+
+The check is on by default. Two setups need it off, with `QJOB_PEER_CHECK=off` in the daemon's env file: a reverse proxy on the same host (every request then comes from the proxy's user), and clients that run under another uid than the token's user, such as root inside a container that shares the host's network. The daemon logs a warning at start-up when the check is off.
+
 ### Issue a token through the API
 
 After the daemon is running, an admin can create a token for a user:
@@ -355,7 +361,7 @@ Priority labels map to the following values:
 
 qjob starts each job as `bash <script_path>`, as the submitting user (UID, GID and supplementary groups), in its own session and, with a job cgroup, in its own cgroup. The assigned CPUs are applied with `cpuset.cpus` and with CPU affinity.
 
-The working directory is the submitter's current directory as sent by the CLI. If no working directory is supplied to the API, qjob uses the script's parent directory. Standard output and standard error are written next to the script, to `<script>.<job_id>.stdout.log` and `<script>.<job_id>.stderr.log`.
+The working directory is the submitter's current directory as sent by the CLI. If no working directory is supplied to the API, qjob uses the script's parent directory. Standard output and standard error are written next to the script, to `<script>.<job_id>.stdout.log` and `<script>.<job_id>.stderr.log`, created with mode 0600.
 
 Because the script is run as `bash <script_path>` — neither a login nor an interactive shell — no `/etc/profile`, `~/.profile` or `~/.bashrc` is read by the job itself. The environment qjob builds is therefore the complete environment the script sees.
 
@@ -402,7 +408,7 @@ Timestamps are printed in UTC.
 qjob submit train.sh
 ```
 
-The CLI validates the script locally and then sends its absolute path and the current working directory to the daemon. The script must be accessible on the server where the daemon runs. The daemon resolves the path and reads the directives itself, as root.
+The CLI validates the script locally and then sends its absolute path and the current working directory to the daemon. The script must be accessible on the server where the daemon runs. The daemon resolves the paths and reads the directives again, as the submitting user: a daemon running as root starts a helper process (`qjob internal inspect`) with the submitter's UID, GID and groups for that, so a path that the submitter may not read or enter is reported as not found, exactly as the submitter would see it. The `qjob` executable must therefore be one that every user can run. A job whose script path, working directory or name contains a control character is refused (422): these are printed in other users' terminals.
 
 `qjob submit` warns, without refusing, when the script or the working directory is in a place that is cleaned up when a login session ends: `/tmp`, `/var/tmp`, `/dev/shm`, `/run`, `$TMPDIR` or `$XDG_RUNTIME_DIR`. Keep job scripts, logs and working directories in persistent directories.
 
@@ -426,7 +432,7 @@ qjob status --sort priority
 qjob status --all
 ```
 
-Without a job ID, `qjob status` lists the current user's jobs, one per line with the absolute path of the script last: by default the 20 most recently submitted, newest first. Use `-n/--limit N` to show a different number of jobs (at most 1000), `--all` to fetch all matching jobs, `--sort submitted|started|finished|priority|user` to change ordering, or `--since` to show jobs submitted after a relative duration (`30m`, `24h`, `7d`) or an ISO date or date and time. A date, or a date and time without a UTC offset, is read in the local time zone (a date stands for its midnight); one with an offset, such as `Z` or `+09:00`, is taken as given. The times in the output are UTC.
+Without a job ID, `qjob status` lists the caller's own jobs, one per line with the absolute path of the script last: by default the 20 most recently submitted, newest first. Use `-n/--limit N` to show a different number of jobs (at most 1000), `--all` to fetch all matching jobs, `--sort submitted|started|finished|priority|user` to change ordering, or `--since` to show jobs submitted after a relative duration (`30m`, `24h`, `7d`) or an ISO date or date and time. A date, or a date and time without a UTC offset, is read in the local time zone (a date stands for its midnight); one with an offset, such as `Z` or `+09:00`, is taken as given. The times in the output are UTC.
 
 `qjob status <job_id>` shows one job in detail: the requested CPUs and GPUs with the IDs that were assigned, the memory request, the walltime, the times, the exit code, the script, the working directory and the log files. A failed job also shows its `Fail reason`, and a job with a recorded peak shows `Peak memory` (see [Memory limits](#memory-limits)).
 
@@ -438,7 +444,7 @@ qjob status --all-users
 qjob status --all-users --all
 ```
 
-`--all-users` lists the jobs of every user; any user may use it. `--user USER` lists the jobs of one user, but only for administrators: for any other user the daemon ignores it and lists that user's own jobs. Non-admin users are restricted by server-side authorization policy for most operations.
+`--all-users` lists the jobs of every user and `--user USER` those of one user; any user may use both. Whose jobs "the caller's own" are is decided by the daemon, from the token: the CLI does not send `$USER`. Seeing is open to everyone; cancelling a job and reading its log are for its owner and for administrators. The CLI writes control characters in names and paths as `\xNN`.
 
 ### Cancel jobs
 
@@ -447,6 +453,8 @@ qjob cancel <job_id>
 qjob cancel <job_id_1> <job_id_2>
 qjob cancel --all
 ```
+
+`qjob cancel --all` cancels the caller's own queued and running jobs, for an administrator too. The CLI first asks the daemon who the caller is (`GET /auth/whoami`) and cancels only jobs of that user; it refuses to run against a daemon that is too old to answer.
 
 Queued jobs move directly to `cancelled`. Running jobs move to `cancelling`, and the job's supervisor sends SIGTERM to the job's process group: the script's main process and the processes it started that have not left that group. If the main process has not exited 10 seconds later, every process of the job is killed, with `cgroup.kill` (or with SIGKILL to the process group when there is no job cgroup). Whenever the main process exits, within those 10 seconds or when the job ends on its own, whatever is left of the job is killed at once (without a job cgroup, what is left in its process group). A job that exceeds its walltime is stopped the same way. A job is reported as finished only when its cgroup is empty: a job whose processes cannot die (for example processes stuck in a driver) stays `running` or `cancelling` and keeps its CPUs and GPUs until they do.
 
@@ -457,7 +465,7 @@ qjob log <job_id>
 qjob log <job_id> --stderr
 ```
 
-The API returns a bounded tail of the selected log stream. The default maximum is 1 MiB, and the server-side upper bound is 16 MiB. The daemon serves a log only when the log file belongs to the job's user; a job whose user no longer has an account gets a 403.
+The API returns a bounded tail of the selected log stream. The default maximum is 1 MiB, and the server-side upper bound is 16 MiB. Only the job's owner and administrators get a log. The daemon serves a log only when the log file belongs to the job's user; a job whose user no longer has an account gets a 403. The log files themselves are created with mode 0600, so other users cannot read them on the file system either.
 
 ### Show resources
 
@@ -492,7 +500,7 @@ The Resources pane has a `Free IDs` row that lists the GPU IDs that are free rig
 | `qjob admin create-token <username>` | Create a token directly in the database. Used for bootstrap or recovery; root is needed for another user. |
 | `qjob admin init-token [--username USER]` | Create a token through the API. Requires an admin token. |
 | `qjob admin set-resources` | Update total CPUs, GPU count or GPU IDs, memory, maximum walltime, or the memory limit switch. Requires admin privileges. |
-| `qjob admin list-jobs [--status STATE]` | List jobs across all users. Requires admin privileges. |
+| `qjob admin list-jobs [--status STATE]` | List jobs across all users. Any user may run it; it is `qjob status --all-users --all`. |
 | `qjob admin daemon` | Run the daemon directly, without systemd. Requires root for multi-user execution. |
 | `qjob completions <bash\|zsh\|fish>` | Print the shell completion hook (see [Shell completion](#shell-completion)). |
 
@@ -619,8 +627,9 @@ The CLI uses the REST API internally. All endpoints except the last three requir
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/auth/token` | Create a token for an OS user. Admin only. |
+| `GET` | `/auth/whoami` | The user the caller's token belongs to, and whether that user is an admin. |
 | `POST` | `/jobs` | Submit a job. |
-| `GET` | `/jobs` | List jobs with optional filters. |
+| `GET` | `/jobs` | List jobs with optional filters: the caller's own, those of `user`, or everyone's with `all_users=true`. |
 | `GET` | `/jobs/{job_id}` | Get a job record. |
 | `DELETE` | `/jobs/{job_id}` | Cancel a job. |
 | `GET` | `/jobs/{job_id}/log` | Read stdout or stderr log tail. |
@@ -655,10 +664,11 @@ curl -H "Authorization: Bearer $(cat ~/.config/qjob/token)" \
 | `QJOB_STATE_DIR` | State directory of the daemon (same as `--state-dir`). | `/var/lib/qjob` for root, else `$XDG_STATE_HOME/qjob` |
 | `QJOB_JOB_CGROUP` | Delegated cgroup v2 directory in which jobs run (same as `--job-cgroup`): the cgroup of the jobs unit, whose `holder/` holds `qjob internal hold`. | none |
 | `QJOB_TLS_CERT`, `QJOB_TLS_KEY` | PEM certificate chain and private key; the daemon serves HTTPS when both are set. | none |
+| `QJOB_PEER_CHECK` | `on` or `off`: whether the daemon accepts a token, on a connection from its own host, only from a process of the token's user (see [Tokens and the user at the other end](#tokens-and-the-user-at-the-other-end)). | `on` |
 
 `QJOB_DB_POOL_ENABLED` and `QJOB_DB_MAX_OVERFLOW` of the Python version are accepted and ignored: the pool is always used.
 
-The `--env-file` option (default `.env`) loads variables from a file if it exists. Variables already set in the environment win. How errors in the file are handled, and what reaches jobs, is described under [Command Line Usage](#command-line-usage) and [Runtime Environment](#runtime-environment).
+The `--env-file` option (default `.env`) loads variables from a file if it exists. Variables already set in the environment win. The default `.env` of the current directory is read only when it belongs to the invoking user or to root and nobody else can write it (its group may, when that is the user's own primary group); otherwise it is ignored with a warning. Such a file decides where the token is sent and which database an admin command uses, and the current directory may be anyone's. A file named with `--env-file` is always read. How errors in the file are handled, and what reaches jobs, is described under [Command Line Usage](#command-line-usage) and [Runtime Environment](#runtime-environment).
 
 ## Changes from the Python version
 
@@ -676,7 +686,13 @@ The `--env-file` option (default `.env`) loads variables from a file if it exist
 | GPU and CPU choice | consecutive GPU IDs, lowest CPU IDs | NUMA-aware (see above) |
 | Job processes | in the scheduler's cgroup; a restart stops them | in `qjob-jobs.service`; a daemon restart does not |
 | `submit` | | warns about scripts and directories in temporary locations |
-| Job names | any text | a name with a control character is refused (422) |
+| Job names | any text | a name with a control character is refused (422); so is a script path or a working directory with one |
+| Submitted script and working directory | read and resolved by the server, as root | read and resolved as the submitting user, by a helper process; a user without an OS account cannot submit (403) |
+| Tokens | accepted from anyone who presents them | on connections from the daemon's own host, accepted only from a process of the token's user (`QJOB_PEER_CHECK`) |
+| Job lists (`GET /jobs`) | an admin gets every user's jobs unless `user` is given; `user` is ignored for other users | the caller's own jobs for everyone; `user` works for everyone; the CLI no longer sends `$USER` |
+| `cancel --all` | the jobs of `$USER`; every user's for an admin without `$USER` | the jobs of the token's user, as `GET /auth/whoami` names them |
+| Log files | mode 0644 | mode 0600 |
+| Default `.env` | read from the current directory whoever owns it | read only when it belongs to the user or root and nobody else can write it |
 | `status <id>` | | also shows walltime, assigned CPU and GPU IDs, failure reason, peak memory and the script |
 | Job lists of `status`, `submit` and `admin list-jobs` | | a last column, `SCRIPT`, with the script's absolute path |
 | `resources` | | shows the memory limit state and a per-NUMA-node table |
@@ -685,8 +701,8 @@ The `--env-file` option (default `.env`) loads variables from a file if it exist
 | Output | uncolored messages starting with `Error:` / `Warning:`; help formatted by typer and rich | colored on a terminal with cargo's palette: the help, the `error:` / `warning:` prefixes and the status word of success messages such as `Submitted`; `NO_COLOR` and `CLICOLOR_FORCE` are respected |
 | API errors | JSON `{"detail": ...}` | RFC 9457 `application/problem+json`, with the same `detail` text and status codes, except that a missing or malformed `Authorization` header answers `Invalid or missing token.` instead of `Not authenticated` |
 | `PUT /resources` | | refuses values the database cannot store (above 2147483647), more than 1024 GPUs (`total_gpus` or the length of `gpu_ids`) and `total_cpus` above 8192 (422); a job's walltime is bounded the same way when no maximum is set |
-| API | | TLS, `/health`, `/openapi.json` (3.1), `/docs` |
-| Environment | | `QJOB_TLS_CERT`, `QJOB_TLS_KEY`, `QJOB_CA_CERT`, `QJOB_STATE_DIR`, `QJOB_JOB_CGROUP` added; `QJOB_DB_POOL_ENABLED`, `QJOB_DB_MAX_OVERFLOW` ignored; `DATABASE_URL` and the `PG*` connection variables of the daemon no longer reach jobs |
+| API | | TLS, `/health`, `/openapi.json` (3.1), `/docs`, `/auth/whoami` |
+| Environment | | `QJOB_TLS_CERT`, `QJOB_TLS_KEY`, `QJOB_CA_CERT`, `QJOB_STATE_DIR`, `QJOB_JOB_CGROUP`, `QJOB_PEER_CHECK` added; `QJOB_DB_POOL_ENABLED`, `QJOB_DB_MAX_OVERFLOW` ignored; `DATABASE_URL` and the `PG*` connection variables of the daemon no longer reach jobs |
 | Env file of the CLI | exported into the environment (`load_dotenv`) | read but not exported: `qjob` takes from it, when the real environment lacks them, only the variables it reads itself (the `QJOB_*` settings, `HOME`, the user name variables `LOGNAME`, `USER`, `LNAME` and `USERNAME`, `XDG_STATE_HOME`, and `TMPDIR`/`XDG_RUNTIME_DIR` for the warnings of `submit`); other entries have no effect on the `qjob` process, so proxy or CA variables for the client (`HTTPS_PROXY`, `SSL_CERT_FILE`, ...) must be set in the real environment. The daemon still passes its env file's entries to jobs |
 | Env file errors | a line that cannot be parsed is skipped with a warning | the same for the default `.env`; a file named with `--env-file` must parse completely (exit code 78 for `admin daemon`) |
 | Env file syntax | python-dotenv | dotenvy: `$NAME` is expanded also without braces (python-dotenv expands only `${NAME}`), and the name ends at the first character that is not a letter or digit (`$MY_VAR` is `$MY` followed by `_VAR`); an unquoted value must not contain spaces; outside single quotes a backslash must start an escape dotenvy knows. Write values that contain `$`, spaces or backslashes in single quotes: dotenvy takes them literally, and so does python-dotenv unless the value contains `${`, `\\` or `\'`. A single-quoted value must not end with a backslash (`'abc\'`): dotenvy then reads the following lines into the entry and rejects it with them, and python-dotenv cannot read it either |
@@ -724,7 +740,7 @@ Run `cargo build --release && scripts/dev-env.sh scripts/measure.sh` to repeat t
 - Job logs are written next to the submitted script. Make sure that directory is persistent and writable by the user.
 - The submitted script path must be meaningful on the server host. qjob does not upload script contents.
 - Each user currently has at most one active API token.
-- The daemon resolves a submitted script path and working directory with root's access. A submitter can therefore learn whether a path exists in a directory they cannot enter, and the directive values of a script they cannot read. The job itself runs as the submitter and fails. This is a known limitation, as in the Python version.
+- A token is tied to its user only for clients on the daemon's own host (see [Tokens and the user at the other end](#tokens-and-the-user-at-the-other-end)). There is no command to revoke a token and tokens do not expire: to revoke one, delete its row from the table `qjob.tokens`.
 
 ## Documents and checks
 

@@ -12,7 +12,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use qjob_api::auth::{TokenCreateRequest, TokenResponse};
+use qjob_api::auth::{TokenCreateRequest, TokenResponse, WhoAmIResponse};
 use qjob_api::job::{
     DEFAULT_LOG_MAX_BYTES, JobListQuery, JobListResponse, JobLogQuery, JobLogResponse, JobResponse,
     JobSubmitRequest,
@@ -352,6 +352,20 @@ impl Client {
             .request(Method::POST, "/auth/token", &[], true)?
             .json(&body);
         decode(self.send(request).await?).await
+    }
+
+    /// Asks the daemon whom it takes the caller for; `None` from a daemon too old to tell.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ClientError`] other than a 404.
+    pub async fn whoami(&self) -> Result<Option<WhoAmIResponse>, ClientError> {
+        let request = self.request(Method::GET, "/auth/whoami", &[], true)?;
+        match self.send(request).await {
+            Ok(response) => decode(response).await.map(Some),
+            Err(ClientError::Api { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// `GET` or `DELETE` of one job; a 404 is `None`.

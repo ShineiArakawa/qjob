@@ -3,6 +3,7 @@
 //! Every function returns the text without a trailing newline. The text depends neither on the
 //! terminal nor on the host's time zone: timestamps are written in UTC, as the server sends them.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use jiff::Timestamp;
@@ -16,6 +17,25 @@ const DASH: &str = "\u{2014}";
 /// Longest job name shown in the table.
 const NAME_WIDTH: usize = 20;
 
+/// `text` with each control character written as `\xNN`.
+///
+/// Names and paths come from other users. Printed as they are, an escape sequence or a line
+/// break in one could repaint the terminal or forge a row.
+fn shown(text: &str) -> Cow<'_, str> {
+    if !text.contains(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            let _ = write!(out, "\\x{:02x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Lists jobs one per line under a header.
 ///
 /// `show_user` adds the `USER` column. The script path comes last and is not padded, so a long
@@ -24,13 +44,13 @@ const NAME_WIDTH: usize = 20;
 pub fn job_table(jobs: &[JobResponse], show_user: bool) -> String {
     let id_width = jobs
         .iter()
-        .map(|j| j.id.chars().count())
+        .map(|j| shown(&j.id).chars().count())
         .max()
         .unwrap_or(0)
         .max(2);
     let user_width = jobs
         .iter()
-        .map(|j| j.user.chars().count())
+        .map(|j| shown(&j.user).chars().count())
         .max()
         .unwrap_or(0)
         .max(10);
@@ -46,16 +66,13 @@ pub fn job_table(jobs: &[JobResponse], show_user: bool) -> String {
     );
     let mut rows = Vec::with_capacity(jobs.len());
     for job in jobs {
-        let name: String = job
-            .name
-            .as_deref()
-            .unwrap_or("")
+        let name: String = shown(job.name.as_deref().unwrap_or(""))
             .chars()
             .take(NAME_WIDTH)
             .collect();
-        let mut line = format!("{:<id_width$}  ", job.id);
+        let mut line = format!("{:<id_width$}  ", shown(&job.id));
         if show_user {
-            let _ = write!(line, "{:<user_width$}  ", job.user);
+            let _ = write!(line, "{:<user_width$}  ", shown(&job.user));
         }
         let _ = write!(
             line,
@@ -64,7 +81,7 @@ pub fn job_table(jobs: &[JobResponse], show_user: bool) -> String {
             job.req_cpus,
             job.req_gpus,
             job.priority,
-            or_dash(job.script_path.as_deref())
+            shown(or_dash(job.script_path.as_deref()))
         );
         rows.push(line);
     }
@@ -88,9 +105,9 @@ pub fn job_table(jobs: &[JobResponse], show_user: bool) -> String {
 #[must_use]
 pub fn job_detail(job: &JobResponse) -> String {
     let mut rows: Vec<(&str, String)> = vec![
-        ("ID", job.id.clone()),
-        ("Name", or_dash(job.name.as_deref()).to_owned()),
-        ("User", job.user.clone()),
+        ("ID", shown(&job.id).into_owned()),
+        ("Name", shown(or_dash(job.name.as_deref())).into_owned()),
+        ("User", shown(&job.user).into_owned()),
         ("Status", job.status.as_str().to_owned()),
         ("CPUs", with_ids(job.req_cpus, &job.assigned_cpus)),
         ("GPUs", with_ids(job.req_gpus, &job.assigned_gpus)),
@@ -123,7 +140,7 @@ pub fn job_detail(job: &JobResponse) -> String {
             ("Stdout log", &job.log_stdout),
             ("Stderr log", &job.log_stderr),
         ]
-        .map(|(label, value)| (label, or_dash(value.as_deref()).to_owned())),
+        .map(|(label, value)| (label, shown(or_dash(value.as_deref())).into_owned())),
     );
     rows.iter()
         .map(|(label, value)| format!("{label:<12} : {value}"))
@@ -444,6 +461,56 @@ mod tests {
             lines[2].starts_with("0123456789abcdef0123  z\u{f6}e"),
             "{text}"
         );
+    }
+
+    /// A job whose every text field carries an escape sequence and a line break.
+    fn hostile_job() -> JobResponse {
+        let odd = |text: &str| format!("{text}\u{1b}[31m\nforged");
+        let mut j = job("a1b2c3d4e5f6", "bob", Some("n"), JobStatus::Running);
+        j.id = odd("id");
+        j.user = odd("user");
+        j.name = Some(odd("name"));
+        j.script_path = Some(odd("/s"));
+        j.workdir = Some(odd("/w"));
+        j.log_stdout = Some(odd("/o"));
+        j.log_stderr = Some(odd("/e"));
+        j
+    }
+
+    #[test]
+    fn table_escapes_control_characters() {
+        let text = job_table(&[hostile_job()], true);
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        let row = text.lines().nth(2).unwrap();
+        for shown in [
+            r"id\x1b[31m\x0aforged",
+            r"user\x1b[31m\x0aforged",
+            r"/s\x1b[31m\x0aforged",
+        ] {
+            assert!(row.contains(shown), "{shown} in {row}");
+        }
+        // The name is cut to its column after the escaping.
+        assert!(row.contains(r"  name\x1b[31m\x0aforg  running"), "{row}");
+    }
+
+    #[test]
+    fn detail_escapes_control_characters() {
+        let plain = job_detail(&job("a", "u", Some("n"), JobStatus::Running));
+        let text = job_detail(&hostile_job());
+        assert_eq!(text.lines().count(), plain.lines().count(), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        for line in [
+            r"ID           : id\x1b[31m\x0aforged",
+            r"Name         : name\x1b[31m\x0aforged",
+            r"User         : user\x1b[31m\x0aforged",
+            r"Script       : /s\x1b[31m\x0aforged",
+            r"Workdir      : /w\x1b[31m\x0aforged",
+            r"Stdout log   : /o\x1b[31m\x0aforged",
+            r"Stderr log   : /e\x1b[31m\x0aforged",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line} in\n{text}");
+        }
     }
 
     #[test]

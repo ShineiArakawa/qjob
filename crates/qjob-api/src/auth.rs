@@ -1,4 +1,4 @@
-//! Token issuing types.
+//! Token issuing and identity types.
 
 use std::fmt;
 
@@ -19,6 +19,15 @@ pub struct TokenResponse {
     pub token: String,
     /// Username the token belongs to.
     pub username: String,
+}
+
+/// Response of `GET /auth/whoami`: who the daemon takes the caller for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WhoAmIResponse {
+    /// Username the caller's token belongs to.
+    pub username: String,
+    /// Whether that user is an admin.
+    pub admin: bool,
 }
 
 impl fmt::Debug for TokenResponse {

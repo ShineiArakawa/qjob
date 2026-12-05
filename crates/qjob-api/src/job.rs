@@ -121,10 +121,10 @@ pub struct JobListResponse {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct JobListQuery {
-    /// Only jobs of this user.
+    /// Only jobs of this user; without it, the caller's own.
     #[serde(default)]
     pub user: Option<String>,
-    /// Include jobs of all users.
+    /// Include jobs of all users, unless `user` names one.
     #[serde(default)]
     pub all_users: bool,
     /// Comma-separated statuses to include.

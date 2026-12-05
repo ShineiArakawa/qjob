@@ -13,6 +13,7 @@ use crate::style;
 /// Cancels the given jobs, or all of the user's queued and running jobs.
 ///
 /// Every ID is looked up before anything is cancelled; one failure does not stop the others.
+/// Who the user is, for `--all`, is the daemon's answer: `$USER` may name anyone.
 pub fn run(args: &CancelArgs, env: &Env) -> Outcome {
     if args.all_jobs && !args.job_ids.is_empty() {
         return Err(Failure::Message(
@@ -24,18 +25,24 @@ pub fn run(args: &CancelArgs, env: &Env) -> Outcome {
             "specify at least one JOB_ID or use --all.".into(),
         ));
     }
-    let user = env
-        .get("USER")
-        .map(|u| u.to_string_lossy().into_owned())
-        .filter(|u| !u.is_empty());
     let client = client(env)?;
-    block_on(cancel(&client, args, user))?
+    block_on(cancel(&client, args))?
 }
 
-async fn cancel(client: &Client, args: &CancelArgs, user: Option<String>) -> Outcome {
+/// The message for a daemon without `GET /auth/whoami`.
+const NO_IDENTITY: &str = "The daemon cannot tell who you are, so --all is not safe: it is \
+                           older than this qjob. Restart it, or name the job IDs.";
+
+async fn cancel(client: &Client, args: &CancelArgs) -> Outcome {
     let ids = if args.all_jobs {
+        let me = client
+            .whoami()
+            .await
+            .map_err(Failure::msg)?
+            .ok_or_else(|| Failure::Message(NO_IDENTITY.into()))?
+            .username;
         let query = JobListQuery {
-            user,
+            user: Some(me.clone()),
             all_users: false,
             state: None,
             since: None,
@@ -46,6 +53,8 @@ async fn cancel(client: &Client, args: &CancelArgs, user: Option<String>) -> Out
         let jobs = client.all_jobs(&query).await.map_err(Failure::msg)?;
         let ids: Vec<String> = jobs
             .into_iter()
+            // An admin may cancel anyone's job, so what is cancelled is checked here too.
+            .filter(|j| j.user == me)
             .filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Running))
             .map(|j| j.id)
             .collect();

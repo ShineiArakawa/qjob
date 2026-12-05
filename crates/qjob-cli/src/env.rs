@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -40,14 +41,14 @@ impl Env {
     }
 
     /// Reads the default `.env`, using what can be read; returns a warning for each problem.
+    ///
+    /// The file is found in whatever directory the user happens to be in, so it is read only
+    /// when it is the user's to trust (see [`distrust`]); otherwise it is ignored with a warning.
     pub fn load_default(path: &Path) -> (Self, Vec<String>) {
         let shown = path.display();
-        let bytes = match read(path) {
+        let bytes = match read_default(path) {
             Ok(bytes) => bytes,
-            Err(e) => {
-                let warning = format!("cannot read {shown}: {e}; the file is ignored");
-                return (Self::default(), vec![warning]);
-            }
+            Err(warning) => return (Self::default(), vec![warning]),
         };
         let (file, bad) = parse(&bytes);
         let warnings = bad
@@ -115,6 +116,65 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
         read => read,
     }
+}
+
+/// A user and a group: the owner of a file, or the one who reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Identity {
+    uid: u32,
+    gid: u32,
+}
+
+const OTHER_OWNER: &str = "belongs to another user";
+const OTHER_WRITERS: &str = "can be written by other users";
+
+/// Why a default env file of `owner` with `mode` is not `reader`'s to trust, if it is not.
+///
+/// The file says where the API token is sent and which database an admin command changes, so
+/// whoever can write it can take both. It counts only when it belongs to the reader or to
+/// root and nobody else may write it. Its group may, when that is the reader's own group: a
+/// umask of 002 gives 0664 on hosts with one group per user.
+fn distrust(owner: Identity, mode: u32, reader: Identity) -> Option<&'static str> {
+    if owner.uid != reader.uid && owner.uid != 0 {
+        return Some(OTHER_OWNER);
+    }
+    let group_writes = mode & 0o020 != 0 && owner.gid != reader.gid;
+    (mode & 0o002 != 0 || group_writes).then_some(OTHER_WRITERS)
+}
+
+/// The content of the default env file at `path`, or the warning that explains why it is
+/// ignored; a missing file or a directory is empty.
+///
+/// Owner and mode are those of the opened file, so the path cannot be swapped between the
+/// check and the read.
+fn read_default(path: &Path) -> Result<Vec<u8>, String> {
+    let shown = path.display();
+    let unreadable = |e: io::Error| format!("cannot read {shown}: {e}; the file is ignored");
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(unreadable(e)),
+    };
+    let meta = file.metadata().map_err(unreadable)?;
+    let owner = Identity {
+        uid: meta.uid(),
+        gid: meta.gid(),
+    };
+    let reader = Identity {
+        uid: nix::unistd::geteuid().as_raw(),
+        gid: nix::unistd::getegid().as_raw(),
+    };
+    if let Some(reason) = distrust(owner, meta.mode(), reader) {
+        return Err(format!(
+            "{shown} {reason}; the file is ignored (name it with --env-file to use it)"
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(unreadable)?;
+    Ok(bytes)
 }
 
 /// The entries of an env file, the last of a name winning, and the numbers of the lines on
@@ -291,6 +351,60 @@ mod tests {
         };
         assert!(warning.starts_with(&format!("cannot read {}: ", path.display())));
         assert!(Env::load(&path).unwrap_err().starts_with("Cannot read "));
+    }
+
+    /// Whoever can write the default file decides where the token is sent.
+    #[test]
+    fn a_default_file_that_others_may_write_is_ignored() {
+        let (_dir, path) = env_file("QJOB_API_URL=http://elsewhere\n");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        let (env, warnings) = Env::load_default(&path);
+        assert!(env.file.is_empty());
+        assert_eq!(
+            warnings,
+            [format!(
+                "{} can be written by other users; the file is ignored (name it with \
+                 --env-file to use it)",
+                path.display()
+            )]
+        );
+        // Naming the file is a decision of the user.
+        assert_eq!(Env::load(&path).unwrap().file.len(), 1);
+    }
+
+    #[test]
+    fn a_default_file_of_ones_own_is_read() {
+        let (_dir, path) = env_file("A=1\n");
+        for mode in [0o600, 0o644, 0o664] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let (env, warnings) = Env::load_default(&path);
+            assert_eq!(warnings, [""; 0], "{mode:o}");
+            assert_eq!(env.file.len(), 1, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn default_files_are_trusted_by_owner_and_mode() {
+        const ME: Identity = Identity {
+            uid: 1000,
+            gid: 1000,
+        };
+        let distrust = |uid, gid, mode| distrust(Identity { uid, gid }, mode, ME);
+        assert_eq!(distrust(1000, 1000, 0o644), None);
+        assert_eq!(distrust(0, 0, 0o644), None);
+        // The user's own group may write: with a group per user, 0664 is what a umask of 002
+        // gives.
+        assert_eq!(distrust(1000, 1000, 0o664), None);
+        assert_eq!(distrust(1001, 1000, 0o600), Some(OTHER_OWNER));
+        assert_eq!(distrust(1001, 1001, 0o644), Some(OTHER_OWNER));
+        assert_eq!(distrust(1000, 2000, 0o664), Some(OTHER_WRITERS));
+        assert_eq!(distrust(1000, 1000, 0o646), Some(OTHER_WRITERS));
+        assert_eq!(distrust(0, 0, 0o666), Some(OTHER_WRITERS));
+        assert_eq!(distrust(0, 50, 0o664), Some(OTHER_WRITERS));
+        // Root reads only what root controls.
+        let root = Identity { uid: 0, gid: 0 };
+        assert_eq!(super::distrust(ME, 0o600, root), Some(OTHER_OWNER));
+        assert_eq!(super::distrust(root, 0o644, root), None);
     }
 
     #[test]

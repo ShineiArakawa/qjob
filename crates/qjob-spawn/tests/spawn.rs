@@ -84,10 +84,10 @@ fn output_files_are_created_in_child() {
     assert!(status.success());
     assert_eq!(fs::read_to_string(&out).unwrap(), "out\n");
     assert_eq!(fs::read_to_string(&err).unwrap(), "err\n");
-    let expected_mode = 0o644 & !umask();
+    // Only the job's user may read a log.
     for path in [&out, &err] {
         let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, expected_mode, "{}", path.display());
+        assert_eq!(mode, 0o600 & !umask(), "{}", path.display());
     }
 }
 

@@ -604,6 +604,15 @@ pub enum InternalCommand {
     },
     /// Keep the jobs unit alive.
     Hold,
+    /// Print what a submission's files look like to the user running this.
+    Inspect {
+        /// The script to read.
+        #[arg(long)]
+        script: PathBuf,
+        /// The working directory to resolve.
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+    },
 }
 
 #[cfg(test)]

@@ -1,16 +1,23 @@
-//! Bearer-token authentication and the admin rule.
+//! Bearer-token authentication, the user at the other end of the connection, and the admin
+//! rule.
 
 use std::fmt::Write as _;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::FromRequestParts;
+use anyhow::{Context, anyhow};
+use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use nix::unistd::{Group, User};
+use axum_server::accept::LocalAddr;
+use nix::unistd::{Group, Uid, User};
+use qjob_core::units::py_repr;
 use sha2::{Digest, Sha256};
 
 use crate::error::ApiError;
+use crate::jobenv::find_user;
+use crate::peer::{self, Owner};
 use crate::state::AppState;
 
 /// OS group whose members are admins.
@@ -138,12 +145,90 @@ impl FromRequestParts<AppState> for CurrentUser {
         let name = qjob_db::user_for_token_hash(&state.pool, &hash_token(token))
             .await?
             .ok_or_else(invalid_token)?;
+        let client = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0);
+        let server = parts.extensions.get::<LocalAddr>().map(|local| local.0);
         let policy = Arc::clone(&state.admin);
+        let peer_check = state.peer_check;
         let user = name.clone();
-        let admin = tokio::task::spawn_blocking(move || policy.is_admin(&user))
-            .await
-            .map_err(anyhow::Error::from)?;
+        let admin = tokio::task::spawn_blocking(move || {
+            if peer_check {
+                check_peer(&user, client, server)?;
+            }
+            Ok::<_, ApiError>(policy.is_admin(&user))
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
         Ok(Self { name, admin })
+    }
+}
+
+const UNKNOWN_PEER: &str = "Cannot tell which user of this host sent the request.";
+
+/// Refuses a token that a process of another local user presents. Blocking.
+///
+/// `client` and `server` are the two ends of the connection. A client on this host must run
+/// as the token's user; one that the kernel does not name with certainty is refused, and a
+/// client on another host has nothing but its token.
+fn check_peer(
+    user: &str,
+    client: Option<SocketAddr>,
+    server: Option<SocketAddr>,
+) -> Result<(), ApiError> {
+    let (Some(client), Some(server)) = (client, server) else {
+        return Err(anyhow!("the addresses of the connection are not known").into());
+    };
+    let owner = peer::owner(client, server).context("asking the kernel for the client's socket")?;
+    let account = find_user(user)
+        .context("looking up an OS account")?
+        .map(|account| account.uid.as_raw());
+    let verdict = judge(owner, client.ip().to_canonical().is_loopback(), account);
+    match verdict {
+        Verdict::Accept => Ok(()),
+        Verdict::Unknown(reason) => {
+            tracing::warn!(token_user = user, %client, reason, "refused a token");
+            Err(ApiError::Forbidden(UNKNOWN_PEER.to_owned()))
+        }
+        Verdict::Foreign(uid) => {
+            let presenter = match User::from_uid(Uid::from_raw(uid)) {
+                Ok(Some(account)) => py_repr(&account.name),
+                _ => format!("uid {uid}"),
+            };
+            tracing::warn!(
+                token_user = user,
+                uid,
+                "refused a token presented by a process of another user"
+            );
+            Err(ApiError::Forbidden(format!(
+                "This token belongs to {}, but the request comes from a process of {presenter} \
+                 on this host.",
+                py_repr(user)
+            )))
+        }
+    }
+}
+
+/// What to make of a token, given the owner of the client's socket.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Accept,
+    /// A process of this uid, which is not the token's user, presents the token.
+    Foreign(u32),
+    /// The client is on this host, but the kernel does not say who it is.
+    Unknown(&'static str),
+}
+
+/// `account` is the uid of the token's user, if the user has an account.
+fn judge(owner: Owner, loopback: bool, account: Option<u32>) -> Verdict {
+    match owner {
+        Owner::Local(uid) if account == Some(uid) => Verdict::Accept,
+        Owner::Local(uid) => Verdict::Foreign(uid),
+        Owner::Unclear(reason) => Verdict::Unknown(reason),
+        // Only this host reaches a loopback address, so its socket has to be in the table.
+        Owner::Absent if loopback => Verdict::Unknown("no socket of this host matches"),
+        Owner::Absent => Verdict::Accept,
     }
 }
 
@@ -172,6 +257,43 @@ mod tests {
     use nix::unistd::{Gid, getuid};
 
     use super::*;
+
+    #[test]
+    fn a_token_counts_from_its_user_or_from_another_host() {
+        const ALICE: Option<u32> = Some(1000);
+        assert_eq!(judge(Owner::Local(1000), true, ALICE), Verdict::Accept);
+        assert_eq!(judge(Owner::Local(1000), false, ALICE), Verdict::Accept);
+        assert_eq!(judge(Owner::Absent, false, ALICE), Verdict::Accept);
+        assert_eq!(judge(Owner::Absent, false, None), Verdict::Accept);
+
+        assert_eq!(
+            judge(Owner::Local(1001), true, ALICE),
+            Verdict::Foreign(1001)
+        );
+        assert_eq!(
+            judge(Owner::Local(1001), false, ALICE),
+            Verdict::Foreign(1001)
+        );
+        // Root is no exception: the kernel shows sockets without a process as root's.
+        assert_eq!(judge(Owner::Local(0), true, ALICE), Verdict::Foreign(0));
+        assert_eq!(judge(Owner::Local(0), true, Some(0)), Verdict::Accept);
+        // A token of a user without an account has no process that could present it.
+        assert_eq!(
+            judge(Owner::Local(1000), true, None),
+            Verdict::Foreign(1000)
+        );
+
+        assert!(matches!(
+            judge(Owner::Absent, true, ALICE),
+            Verdict::Unknown(_)
+        ));
+        for loopback in [true, false] {
+            assert!(matches!(
+                judge(Owner::Unclear("closing"), loopback, ALICE),
+                Verdict::Unknown(_)
+            ));
+        }
+    }
 
     fn current_user() -> User {
         User::from_uid(getuid())

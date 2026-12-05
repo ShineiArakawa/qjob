@@ -163,7 +163,27 @@ async fn answer(
         .push(format!("{method} {uri} {body}"));
     let segments: Vec<&str> = uri.path().trim_matches('/').split('/').collect();
     let (status, value) = match (method.as_str(), segments.as_slice()) {
+        // The token says who asks: the sandbox's own is alice's.
+        ("GET", ["auth", "whoami"]) => match authorization {
+            "Bearer old-daemon-token" => (404, json!({"detail": "Not Found"})),
+            "Bearer carol-token" => (200, json!({"username": "carol", "admin": true})),
+            _ => (200, json!({"username": "alice", "admin": false})),
+        },
         ("POST", ["jobs"]) => (200, job("a1b2c3d4e5f6", "queued")),
+        // More than was asked for, as a daemon that does not know the `user` filter sends.
+        ("GET", ["jobs"]) if uri.query().is_some_and(|q| q.contains("user=carol")) => {
+            let mut jobs = vec![
+                job("a1b2c3d4e5f6", "queued"),
+                job("b2c3d4e5f6a1", "running"),
+                job("c3d4e5f6a1b2", "done"),
+            ];
+            jobs[0]["user"] = "carol".into();
+            jobs[2]["user"] = "carol".into();
+            (
+                200,
+                json!({"jobs": jobs, "total": 3, "limit": 1000, "offset": 0}),
+            )
+        }
         ("GET", ["jobs"]) => {
             let jobs = vec![
                 job("a1b2c3d4e5f6", "queued"),
@@ -805,8 +825,9 @@ fn submit_warns_about_a_working_directory_in_a_temporary_directory() {
     assert_eq!(api.requests().len(), 1);
 }
 
+/// Whose jobs the user's own are is the daemon's answer: `$USER` is not sent.
 #[test]
-fn status_lists_jobs_of_the_current_user() {
+fn status_asks_for_ones_own_jobs_without_naming_a_user() {
     let sandbox = Sandbox::new();
     let api = Api::start();
     let output = sandbox.run(&api.url, &["status"]);
@@ -820,7 +841,19 @@ fn status_lists_jobs_of_the_current_user() {
     assert!(!out.contains("..."), "{out}");
     assert_eq!(
         api.requests(),
-        ["GET /jobs?limit=21&offset=0&sort=submitted&user=alice "]
+        ["GET /jobs?limit=21&offset=0&sort=submitted "]
+    );
+}
+
+#[test]
+fn status_names_the_user_given_with_the_option() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["status", "--user", "bob"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        api.requests(),
+        ["GET /jobs?limit=21&offset=0&sort=submitted&user=bob "]
     );
 }
 
@@ -896,21 +929,41 @@ fn cancel_checks_every_id_before_cancelling() {
     );
 }
 
+/// `--all` is the caller's own jobs: the daemon says who the caller is (here carol, while
+/// `$USER` is alice), and a job of someone else is left alone even when the daemon lists it.
 #[test]
-fn cancel_all_takes_the_users_queued_and_running_jobs() {
+fn cancel_all_takes_only_the_jobs_of_who_the_daemon_says_asks() {
     let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("token"), "carol-token\n").unwrap();
     let api = Api::start();
     let output = sandbox.run(&api.url, &["cancel", "--all"]);
     assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "Cancelled job a1b2c3d4e5f6\n");
     assert_eq!(
-        stdout(&output),
-        "Cancelled job a1b2c3d4e5f6\nCancelled job b2c3d4e5f6a1\n"
+        api.requests(),
+        [
+            "GET /auth/whoami ",
+            "GET /jobs?limit=1000&offset=0&sort=submitted&user=carol ",
+            "GET /jobs/a1b2c3d4e5f6 ",
+            "DELETE /jobs/a1b2c3d4e5f6 ",
+        ]
     );
-    assert!(
-        api.requests()[0].contains("user=alice"),
-        "{:?}",
-        api.requests()
+}
+
+/// Without the daemon's word on who asks, `--all` could reach other users' jobs.
+#[test]
+fn cancel_all_refuses_a_daemon_that_cannot_tell_who_asks() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("token"), "old-daemon-token\n").unwrap();
+    let api = Api::start();
+    let output = sandbox.run(&api.url, &["cancel", "--all"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "error: The daemon cannot tell who you are, so --all is not safe: it is older than \
+         this qjob. Restart it, or name the job IDs.\n"
     );
+    assert_eq!(api.requests(), ["GET /auth/whoami "]);
 }
 
 #[test]
