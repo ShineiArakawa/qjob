@@ -45,12 +45,20 @@ and the exit status is 0. The command fails if a test fails or a group runs no t
 
 ### 2. All tests marked `requires root`, on the host
 
-The tests that use a database need a PostgreSQL role that may create databases; `sqlx::test` creates and drops one database per test. Create a throw-away role (never use the production role):
+The tests that use a database need a PostgreSQL role that may create databases; `sqlx::test` creates and drops one database per test. Create a throw-away role (never use the production role); the check stops you if the name is taken:
 
 ```bash
-sudo -u postgres psql -c "CREATE ROLE qjobtest LOGIN CREATEDB PASSWORD 'testpass'"
+if sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'qjobtest'" | grep -q 1; then
+  echo "STOP: the PostgreSQL role qjobtest already exists; do not continue (the end of Part A would drop it). Choose another name everywhere." >&2
+else
+  sudo -u postgres psql -v ON_ERROR_STOP=1 \
+    -c "CREATE ROLE qjobtest LOGIN CREATEDB PASSWORD 'testpass'" \
+    -c "COMMENT ON ROLE qjobtest IS 'qjob-smoke-test'" && echo "created qjobtest"
+fi
 export DATABASE_URL=postgres://qjobtest:testpass@127.0.0.1:5432/postgres
 ```
+
+If it printed `STOP`, do not run anything below. The comment on the role marks it as created here; the end of Part A drops only a role with this mark.
 
 Build as yourself, so that nothing is built as root, then run as root with the same environment, so that root neither recompiles nor leaves root-owned files in `target/`. The seven cgroup tests that run in the user's service manager (`scripts/test-cgroup.sh`) and the two root cgroup tests (step 3) are skipped here:
 
@@ -89,9 +97,15 @@ Expected: `test result: ok. 2 passed; 0 failed; ...` and exit status 0. The test
 Drop the role when you are done with Part A and do not need it any more:
 
 ```bash
-sudo -u postgres psql -c "DROP OWNED BY qjobtest" -c "DROP ROLE qjobtest"
+if sudo -u postgres psql -tAc "SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = 'qjobtest'" | grep -qx qjob-smoke-test; then
+  sudo -u postgres psql -c "DROP OWNED BY qjobtest" -c "DROP ROLE qjobtest"
+else
+  echo "qjobtest was not created by step 2 of this procedure: not dropped" >&2
+fi
 unset DATABASE_URL
 ```
+
+Expected: `DROP OWNED` and `DROP ROLE`; `sudo -u postgres psql -tAc "SELECT count(*) FROM pg_roles WHERE rolname = 'qjobtest'"` then prints `0`.
 
 ---
 
@@ -113,11 +127,27 @@ fi
 
 If it printed `STOP`, do not run anything below. Otherwise it printed `created qjobsmoke`; the account's comment field marks it as created here, and step 14 removes only an account that has this mark.
 
+Then the test role and database, and the test directory, with the same kind of check:
+
 ```bash
-sudo -u postgres psql -c "CREATE ROLE qjob_smoke LOGIN PASSWORD 'smokepass'" \
-                      -c "CREATE DATABASE qjob_smoke OWNER qjob_smoke"
-sudo install -d -m 0755 /srv/qjob /srv/qjob/smoke
-sudo chown qjobsmoke: /srv/qjob/smoke
+if sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'qjob_smoke' UNION ALL SELECT 1 FROM pg_database WHERE datname = 'qjob_smoke'" | grep -q 1; then
+  echo "STOP: a PostgreSQL role or database qjob_smoke already exists; do not continue (step 14 would drop it)." >&2
+elif sudo test -e /srv/qjob/smoke -o -e /srv/qjob/smoke.env; then
+  echo "STOP: /srv/qjob/smoke or /srv/qjob/smoke.env already exists; do not continue (step 14 would remove it)." >&2
+else
+  sudo -u postgres psql -v ON_ERROR_STOP=1 \
+    -c "CREATE ROLE qjob_smoke LOGIN PASSWORD 'smokepass'" \
+    -c "COMMENT ON ROLE qjob_smoke IS 'qjob-smoke-test'" \
+    -c "CREATE DATABASE qjob_smoke OWNER qjob_smoke" \
+    -c "COMMENT ON DATABASE qjob_smoke IS 'qjob-smoke-test'" && echo "created qjob_smoke"
+fi
+```
+
+If it printed `STOP`, do not run anything below; otherwise it printed `created qjob_smoke`. The comments mark the role and the database as created here; step 14 drops only what has this mark. An existing `/srv/qjob` is used as it is (its mode is not changed):
+
+```bash
+sudo mkdir -p /srv/qjob
+sudo install -d -m 0755 -o qjobsmoke -g "$(id -gn qjobsmoke)" /srv/qjob/smoke
 sudo install -m 0600 /dev/null /srv/qjob/smoke.env
 sudo tee /srv/qjob/smoke.env >/dev/null <<'EOF'
 QJOB_DB_URL=postgresql://qjob_smoke:smokepass@127.0.0.1:5432/qjob_smoke
@@ -250,7 +280,19 @@ Expected: `same` twice; the job is still `running` with the same process (`pgrep
 
 ### 9. The holder process dies
 
-The process of `qjob-jobs.service` keeps the unit alive. If it dies, systemd stops the unit and terminates its jobs; the daemon notices, exits and is restarted, and the unit is created again.
+The process of `qjob-jobs.service` keeps the unit alive. If it dies, systemd stops the unit and terminates its jobs; the daemon notices, exits and is restarted, and the unit is created again. Queued jobs must stay queued through this, and must not be failed by a daemon that tries to start them in a unit that is going away.
+
+First queue two jobs that cannot start yet: each asks for all the memory, of which `stay` holds 300 MB.
+
+```bash
+MEM=$(curl -s -H "Authorization: Bearer $(cat ~/.config/qjob/token)" "$QJOB_API_URL/resources" | jq .total_mem_mb)
+printf '#!/usr/bin/env bash\n#QJOB --name wait --mem %sM\nsleep 10\n' "$MEM" > wait.sh
+$QJOB submit wait.sh
+$QJOB submit wait.sh
+$QJOB status
+```
+
+Expected: both `wait` jobs are `queued`. Note their IDs (`W1=<first id>`, `W2=<second id>`). Then, as root, kill the holder:
 
 ```bash
 sudo systemctl show -p MainPID qjob-jobs.service
@@ -260,9 +302,17 @@ systemctl is-active qjob.service qjob-jobs.service
 systemctl show -p MainPID qjob-jobs.service
 sudo journalctl -u qjob --since "1 min ago" --no-pager | tail -n 20
 $QJOB status $STAY
+$QJOB status
 ```
 
-Expected: both units are `active` again after at most 20 seconds, `MainPID` of the jobs unit is a new number, the journal shows the daemon exiting with an error about the job cgroup and being restarted (`Restart=on-failure`, 5 seconds), and `stay` is `failed` with `Fail reason` `terminated` or `lost`. No `sleep 600` process of qjobsmoke remains (`pgrep -u qjobsmoke -f 'sleep 600'` prints nothing). A new job runs normally (`$QJOB submit assign.sh` ends `done`).
+Expected: both units are `active` again after at most 20 seconds, `MainPID` of the jobs unit is a new number, the journal shows the daemon exiting with an error about the job cgroup (`is gone` or `cannot take jobs`) and being restarted (`Restart=on-failure`, 5 seconds), and `stay` is `failed` with `Fail reason` `terminated` or `lost`. No `sleep 600` process of qjobsmoke remains (`pgrep -u qjobsmoke -f 'sleep 600'` prints nothing). Neither `wait` job is `failed`, and the journal has no `cannot start the job` line for them: each is `queued`, `running` or `done`. They start once the daemon is back, one after the other. Within a minute:
+
+```bash
+$QJOB status $W1
+$QJOB status $W2
+```
+
+Expected: both `Status       : done`. A new job runs normally (`$QJOB submit assign.sh` ends `done`).
 
 ### 10. `qjob admin down` does not stop jobs; `--kill-jobs` does
 
@@ -353,16 +403,39 @@ sudo "$QJOB" admin uninstall --yes
 systemctl list-units 'qjob*' --all --no-pager
 ls /etc/systemd/system | grep -i qjob || echo "no qjob units"
 ls /etc/systemd/logind.conf.d 2>/dev/null | grep qjob || echo "no qjob logind drop-in"
-sudo -u postgres psql -c "DROP DATABASE qjob_smoke" -c "DROP ROLE qjob_smoke"
+if sudo -u postgres psql -tAc "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = 'qjob_smoke'" | grep -qx qjob-smoke-test; then
+  sudo -u postgres psql -c "DROP DATABASE qjob_smoke"
+else
+  echo "the database qjob_smoke was not created by step 4 of this procedure: not dropped" >&2
+fi
+if sudo -u postgres psql -tAc "SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = 'qjob_smoke'" | grep -qx qjob-smoke-test; then
+  sudo -u postgres psql -c "DROP ROLE qjob_smoke"
+else
+  echo "the role qjob_smoke was not created by step 4 of this procedure: not dropped" >&2
+fi
 sudo rm -rf /srv/qjob/smoke /srv/qjob/smoke.env
+```
+
+Expected: `uninstall` stops both units and prints `Removed ...` for every file it removes (`Not found, skipping` for those that do not exist) and `Services uninstalled.`; no unit named `qjob*` remains; no logind drop-in remains; `DROP DATABASE` and `DROP ROLE` (the test database and role are gone). The `RemoveIPC` setting returns to what it was before.
+
+Last, the test account. `userdel` fails while a process of the account runs, so check first:
+
+```bash
+pgrep -u qjobsmoke -l || echo "no process of qjobsmoke"
+```
+
+Expected: `no process of qjobsmoke`. If processes are listed (a shell, an SSH session, the account's `systemd --user` that lingers for a few seconds after its last logout), close them, or end them with `sudo pkill -KILL -u qjobsmoke`, and check again. Then:
+
+```bash
 if getent passwd qjobsmoke | grep -q ':qjob-smoke-test-account:'; then
   sudo userdel -r qjobsmoke
 else
   echo "qjobsmoke was not created by step 4 of this procedure: not removed" >&2
 fi
+id qjobsmoke
 ```
 
-Expected: `uninstall` stops both units and prints `Removed ...` for every file it removes (`Not found, skipping` for those that do not exist) and `Services uninstalled.`; no unit named `qjob*` remains; no logind drop-in remains; the test database and role are gone. The `RemoveIPC` setting returns to what it was before.
+Expected: `id: 'qjobsmoke': no such user` (exit status 1): the account and its home directory are gone.
 
 ---
 
