@@ -11,24 +11,42 @@ use crate::topology::Topology;
 
 /// Effective priority a queued job gains per hour of waiting.
 pub const AGING_FACTOR: f64 = 5.0;
-/// Share of the head's reservation window a backfilled job's walltime may fill.
+/// Share of the head's backfill window a backfilled job's walltime may fill.
 pub const BACKFILL_MARGIN: f64 = 0.9;
 
 /// Ceiling of the effective priority.
 const MAX_PRIORITY: f64 = 100.0;
 const SECS_PER_HOUR: f64 = 3600.0;
 
-/// Resources qjob manages.
+/// Resources one plan may use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// CPUs `0..total_cpus` are managed.
-    pub total_cpus: u32,
+    /// Managed CPU IDs.
+    pub cpu_ids: BTreeSet<u32>,
     /// Managed GPU IDs.
     pub gpu_ids: Vec<u32>,
     /// Managed memory in MB.
     pub total_mem_mb: u32,
     /// Longest walltime a job may request; `None` for no limit.
     pub max_walltime_sec: Option<u32>,
+}
+
+impl Limits {
+    /// The whole node: CPUs `0..total_cpus` and `gpu_ids`.
+    #[must_use]
+    pub fn node(
+        total_cpus: u32,
+        gpu_ids: Vec<u32>,
+        total_mem_mb: u32,
+        max_walltime_sec: Option<u32>,
+    ) -> Self {
+        Self {
+            cpu_ids: (0..total_cpus).collect(),
+            gpu_ids,
+            total_mem_mb,
+            max_walltime_sec,
+        }
+    }
 }
 
 /// A job holding resources: `running` or `cancelling`.
@@ -76,14 +94,15 @@ pub struct PlanInput<'a> {
     pub now: Timestamp,
     /// Managed resources.
     pub limits: &'a Limits,
-    /// Host topology restricted to `limits` (see [`Topology::managed`]).
+    /// Host topology restricted to `limits` (see [`Topology::managed`] and
+    /// [`Topology::restricted`]).
     pub topology: &'a Topology,
     /// Jobs holding resources.
     pub running: &'a [RunningJob],
     /// Jobs waiting to start.
     pub queued: &'a [QueuedJob],
-    /// Most jobs that may hold resources at once.
-    pub max_workers: usize,
+    /// Most jobs this plan may start.
+    pub slots: usize,
     /// Effective priority gained per hour of waiting.
     pub aging_factor: f64,
 }
@@ -123,7 +142,7 @@ pub fn effective_priority(
 /// Whether `job` would fit `limits` with nothing else running.
 #[must_use]
 pub fn is_satisfiable(job: &QueuedJob, limits: &Limits) -> bool {
-    job.cpus <= limits.total_cpus
+    job.cpus as usize <= limits.cpu_ids.len()
         && job.mem_mb <= limits.total_mem_mb
         && job.gpus as usize <= max_contiguous_run(limits.gpu_ids.iter().copied())
 }
@@ -135,12 +154,11 @@ pub fn is_satisfiable(job: &QueuedJob, limits: &Limits) -> bool {
 #[must_use]
 pub fn plan(input: &PlanInput<'_>) -> Plan {
     let (queue, unsatisfiable) = queue(input);
-    let slots = input.max_workers.saturating_sub(input.running.len());
     let mut pool = Pool::new(input);
     let mut started: Vec<(&QueuedJob, Placement)> = Vec::new();
 
     for (index, &head) in queue.iter().enumerate() {
-        if started.len() >= slots {
+        if started.len() >= input.slots {
             break;
         }
         if let Some(placement) = pool.fit(head) {
@@ -148,14 +166,14 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
             started.push((head, placement));
             continue;
         }
-        // The first job that does not fit holds the only reservation.
-        if let Some(window) = reservation_window(head, &pool, releases(input, &started)) {
+        // The first job that does not fit is the only one backfill must not delay.
+        if let Some(window) = backfill_window(head, &pool, releases(input, &started)) {
             let limit = window * BACKFILL_MARGIN;
             let backfill = queue[index + 1..]
                 .iter()
                 .filter(|job| job.walltime_sec.is_some_and(|sec| f64::from(sec) <= limit));
             for &job in backfill {
-                if started.len() >= slots {
+                if started.len() >= input.slots {
                     break;
                 }
                 if let Some(placement) = pool.fit(job) {
@@ -226,7 +244,7 @@ impl<'a> Pool<'a> {
         let mut pool = Self {
             limits: input.limits,
             topology: input.topology,
-            cpus: (0..input.limits.total_cpus).collect(),
+            cpus: input.limits.cpu_ids.clone(),
             gpus: input.limits.gpu_ids.iter().copied().collect(),
             used_mem_mb: 0,
         };
@@ -313,7 +331,7 @@ fn releases<'a>(
 /// make room.
 ///
 /// GPU contiguity is ignored, so the window never ends after the head could really start.
-fn reservation_window(
+fn backfill_window(
     head: &QueuedJob,
     pool: &Pool<'_>,
     mut releases: Vec<Release<'_>>,
@@ -324,7 +342,12 @@ fn reservation_window(
     let mut gpus = pool.gpus.clone();
     let mut used_mem_mb = pool.used_mem_mb;
     releases.into_iter().find_map(|release| {
-        cpus.extend(release.cpus.iter().filter(|&&cpu| cpu < limits.total_cpus));
+        cpus.extend(
+            release
+                .cpus
+                .iter()
+                .filter(|cpu| limits.cpu_ids.contains(cpu)),
+        );
         gpus.extend(
             release
                 .gpus
@@ -378,12 +401,14 @@ mod tests {
     }
 
     fn limits(total_cpus: u32, gpu_ids: &[u32], total_mem_mb: u32) -> Limits {
-        Limits {
-            total_cpus,
-            gpu_ids: gpu_ids.to_vec(),
-            total_mem_mb,
-            max_walltime_sec: None,
-        }
+        Limits::node(total_cpus, gpu_ids.to_vec(), total_mem_mb, None)
+    }
+
+    /// One node without SMT holding exactly the IDs of `limits`.
+    fn flat(limits: &Limits) -> Topology {
+        let end = limits.cpu_ids.last().map_or(0, |&cpu| cpu + 1);
+        let gpus: BTreeSet<u32> = limits.gpu_ids.iter().copied().collect();
+        Topology::flat(end, &limits.gpu_ids).restricted(&limits.cpu_ids, &gpus)
     }
 
     /// A running job without walltime that started at [`now`].
@@ -424,21 +449,21 @@ mod tests {
             topology,
             running,
             queued,
-            max_workers: 64,
+            slots: 64,
             aging_factor: AGING_FACTOR,
         }
     }
 
-    /// Plans on a flat topology matching `limits`.
+    /// Plans on a flat topology matching `limits`, with `max_workers` counting `running`.
     fn plan_on(
         limits: &Limits,
         running: &[RunningJob],
         queued: &[QueuedJob],
         max_workers: usize,
     ) -> Plan {
-        let topology = Topology::flat(limits.total_cpus, &limits.gpu_ids);
+        let topology = flat(limits);
         plan(&PlanInput {
-            max_workers,
+            slots: max_workers.saturating_sub(running.len()),
             ..input(limits, &topology, running, queued)
         })
     }
@@ -454,12 +479,7 @@ mod tests {
     #[test]
     fn running_job_on_unmanaged_ids_is_tolerated() {
         // GPU 設定を [0, 1] から [0] に縮めたあと。実行中ジョブは GPU 1 と CPU 6,7 を使っている。
-        let limits = Limits {
-            total_cpus: 4,
-            gpu_ids: vec![0],
-            total_mem_mb: 8192,
-            max_walltime_sec: None,
-        };
+        let limits = Limits::node(4, vec![0], 8192, None);
         let running = [running_job("aaaaaaaaaaaa", &[6, 7], &[1], 1024)];
         let queued = [queued_job("bbbbbbbbbbbb", 2, 1, 1024)];
         let plan = plan(&input(&limits, &Topology::flat(4, &[0]), &running, &queued));
@@ -471,6 +491,53 @@ mod tests {
                 gpus: vec![0]
             }]
         );
+    }
+
+    #[test]
+    fn plan_uses_only_the_cpu_ids_of_the_limits() {
+        let limits = Limits {
+            cpu_ids: (24..48).collect(),
+            gpu_ids: vec![2, 3],
+            total_mem_mb: 8192,
+            max_walltime_sec: None,
+        };
+        let topology =
+            Topology::flat(48, &[0, 1, 2, 3]).restricted(&limits.cpu_ids, &[2, 3].into());
+        let queued = [queued_job("aaaaaaaaaaaa", 2, 1, 1024)];
+        let plan = plan(&input(&limits, &topology, &[], &queued));
+        assert_eq!(plan.starts, vec![start("aaaaaaaaaaaa", &[24, 25], &[2])]);
+    }
+
+    #[test]
+    fn empty_limits_start_nothing_and_report_the_job() {
+        let limits = Limits {
+            cpu_ids: BTreeSet::new(),
+            gpu_ids: vec![],
+            total_mem_mb: 0,
+            max_walltime_sec: None,
+        };
+        let topology = Topology::flat(4, &[0]).restricted(&BTreeSet::new(), &BTreeSet::new());
+        let queued = [queued_job("aaaaaaaaaaaa", 1, 0, 1)];
+        let plan = plan(&input(&limits, &topology, &[], &queued));
+        assert_eq!(plan.starts, vec![]);
+        assert_eq!(plan.unsatisfiable, vec![id("aaaaaaaaaaaa")]);
+    }
+
+    #[test]
+    fn slots_cap_the_starts_without_counting_running_jobs() {
+        let limits = Limits::node(8, vec![], 8192, None);
+        let topology = Topology::flat(8, &[]);
+        let running = [
+            running_job("r1", &[0], &[], 512),
+            running_job("r2", &[1], &[], 512),
+            running_job("r3", &[2], &[], 512),
+        ];
+        let queued = [queued_job("a", 1, 0, 512), queued_job("b", 1, 0, 512)];
+        let plan = plan(&PlanInput {
+            slots: 1,
+            ..input(&limits, &topology, &running, &queued)
+        });
+        assert_eq!(plan.starts, vec![start("a", &[3], &[])]);
     }
 
     mod effective_priority_tests {
@@ -512,14 +579,14 @@ mod tests {
         }
     }
 
-    mod estimate_reservation_window {
+    mod estimate_backfill_window {
         use super::*;
 
-        /// Reservation window of `head` with nothing started yet in the plan.
+        /// Backfill window of `head` with nothing started yet in the plan.
         fn window(limits: &Limits, running: &[RunningJob], head: &QueuedJob) -> Option<f64> {
-            let topology = Topology::flat(limits.total_cpus, &limits.gpu_ids);
+            let topology = flat(limits);
             let input = input(limits, &topology, running, &[]);
-            reservation_window(head, &Pool::new(&input), releases(&input, &[]))
+            backfill_window(head, &Pool::new(&input), releases(&input, &[]))
         }
 
         #[test]
@@ -1350,11 +1417,8 @@ mod tests {
 
         fn any_limits() -> impl Strategy<Value = Limits> {
             (0u32..12, some_ids(0..6, 6), 0u32..8192).prop_map(
-                |(total_cpus, gpu_ids, total_mem_mb)| Limits {
-                    total_cpus,
-                    gpu_ids,
-                    total_mem_mb,
-                    max_walltime_sec: None,
+                |(total_cpus, gpu_ids, total_mem_mb)| {
+                    Limits::node(total_cpus, gpu_ids, total_mem_mb, None)
                 },
             )
         }
@@ -1426,9 +1490,9 @@ mod tests {
                 max_workers in 0usize..8,
                 aging_factor in 0.0f64..20.0,
             ) {
-                let topology = Topology::flat(limits.total_cpus, &limits.gpu_ids);
+                let topology = flat(&limits);
                 let plan = plan(&PlanInput {
-                    max_workers,
+                    slots: max_workers.saturating_sub(running.len()),
                     aging_factor,
                     ..input(&limits, &topology, &running, &queued)
                 });
@@ -1450,7 +1514,7 @@ mod tests {
                     prop_assert_eq!(start.gpus.len(), job.gpus as usize);
                     prop_assert!(start.gpus.windows(2).all(|pair| pair[1] == pair[0] + 1));
                     for &cpu in &start.cpus {
-                        prop_assert!(cpu < limits.total_cpus && !held_cpus.contains(&cpu) && cpus.insert(cpu));
+                        prop_assert!(limits.cpu_ids.contains(&cpu) && !held_cpus.contains(&cpu) && cpus.insert(cpu));
                     }
                     for &gpu in &start.gpus {
                         prop_assert!(limits.gpu_ids.contains(&gpu) && !held_gpus.contains(&gpu) && gpus.insert(gpu));

@@ -62,31 +62,7 @@ impl Topology {
             return Self::flat(total_cpus, gpu_ids);
         }
         let wanted: BTreeSet<u32> = gpu_ids.iter().copied().collect();
-        let mut nodes: Vec<NumaNode> = self
-            .nodes
-            .iter()
-            .map(|node| NumaNode {
-                id: node.id,
-                cores: node
-                    .cores
-                    .iter()
-                    .map(|core| {
-                        core.iter()
-                            .copied()
-                            .filter(|&cpu| cpu < total_cpus)
-                            .collect()
-                    })
-                    .filter(|core: &Vec<u32>| !core.is_empty())
-                    .collect(),
-                gpus: node
-                    .gpus
-                    .iter()
-                    .copied()
-                    .filter(|gpu| wanted.contains(gpu))
-                    .collect(),
-                distances: node.distances.clone(),
-            })
-            .collect();
+        let Self { mut nodes, .. } = self.restricted(&(0..total_cpus).collect(), &wanted);
 
         let attached: BTreeSet<u32> = nodes
             .iter()
@@ -106,6 +82,37 @@ impl Topology {
         Self {
             nodes,
             floating_gpus: floating,
+        }
+    }
+
+    /// Restricts the topology to `cpus` and `gpus`.
+    ///
+    /// Every node stays; a core left without CPUs is dropped.
+    #[must_use]
+    pub fn restricted(&self, cpus: &BTreeSet<u32>, gpus: &BTreeSet<u32>) -> Self {
+        let listed = |ids: &[u32], wanted: &BTreeSet<u32>| -> Vec<u32> {
+            ids.iter()
+                .copied()
+                .filter(|id| wanted.contains(id))
+                .collect()
+        };
+        Self {
+            nodes: self
+                .nodes
+                .iter()
+                .map(|node| NumaNode {
+                    id: node.id,
+                    cores: node
+                        .cores
+                        .iter()
+                        .map(|core| listed(core, cpus))
+                        .filter(|core| !core.is_empty())
+                        .collect(),
+                    gpus: listed(&node.gpus, gpus),
+                    distances: node.distances.clone(),
+                })
+                .collect(),
+            floating_gpus: listed(&self.floating_gpus, gpus),
         }
     }
 
@@ -280,6 +287,48 @@ mod tests {
             floating_gpus: vec![0],
         };
         assert_eq!(empty.managed(2, &[0, 1]), Topology::flat(2, &[0, 1]));
+    }
+
+    #[test]
+    fn restricted_keeps_only_listed_ids() {
+        // 2 ノード × 2 コア × 2 スレッド。コア i は CPU i と i + 4 を持つ。GPU 4, 5 はノード不明。
+        let node = |id: u32, cores: [[u32; 2]; 2], gpus: Vec<u32>| NumaNode {
+            id,
+            cores: cores.map(Vec::from).to_vec(),
+            gpus,
+            distances: vec![
+                (0, if id == 0 { 10 } else { 21 }),
+                (1, if id == 1 { 10 } else { 21 }),
+            ],
+        };
+        let detected = Topology {
+            nodes: vec![
+                node(0, [[0, 4], [1, 5]], vec![0, 1]),
+                node(1, [[2, 6], [3, 7]], vec![2, 3]),
+            ],
+            floating_gpus: vec![4, 5],
+        };
+
+        let topo = detected.restricted(&[0, 4, 5, 6].into(), &[1, 5].into());
+
+        assert_eq!(
+            topo,
+            Topology {
+                nodes: vec![
+                    NumaNode {
+                        cores: vec![vec![0, 4], vec![5]],
+                        gpus: vec![1],
+                        ..detected.nodes[0].clone()
+                    },
+                    NumaNode {
+                        cores: vec![vec![6]],
+                        gpus: vec![],
+                        ..detected.nodes[1].clone()
+                    },
+                ],
+                floating_gpus: vec![5],
+            }
+        );
     }
 
     #[test]

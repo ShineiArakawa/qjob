@@ -83,16 +83,16 @@ impl Engine {
         // Not earlier: a job read here may have been submitted while the pass waited.
         let now = Timestamp::now();
 
-        let limits = Limits {
-            total_cpus: resources.total_cpus,
-            gpu_ids: resources.gpu_ids.clone(),
-            total_mem_mb: resources.total_mem_mb,
-            max_walltime_sec: resources.max_walltime_sec,
-        };
+        let limits = Limits::node(
+            resources.total_cpus,
+            resources.gpu_ids.clone(),
+            resources.total_mem_mb,
+            resources.max_walltime_sec,
+        );
         let topology = self
             .deps
             .host_topology
-            .managed(limits.total_cpus, &limits.gpu_ids);
+            .managed(resources.total_cpus, &resources.gpu_ids);
         let running: Vec<RunningJob> = active.iter().map(running_job).collect();
         let waiting: Vec<QueuedJob> = queued.iter().map(queued_job).collect();
         let plan = plan(&PlanInput {
@@ -101,7 +101,7 @@ impl Engine {
             topology: &topology,
             running: &running,
             queued: &waiting,
-            max_workers: self.deps.max_workers,
+            slots: self.deps.max_workers.saturating_sub(running.len()),
             aging_factor: AGING_FACTOR,
         });
         self.warn_unsatisfiable(&resources, &queued, &plan.unsatisfiable);
