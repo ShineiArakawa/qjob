@@ -41,20 +41,36 @@ impl Sandbox {
     }
 
     fn run_with_env_file(&self, env_file: &Path, api_url: Option<&str>, args: &[&str]) -> Output {
+        self.command(env_file, api_url, true, args)
+            .output()
+            .unwrap()
+    }
+
+    /// The command with an empty environment plus HOME, USER, the token file (when
+    /// `token_in_env`) and the API URL (when given).
+    fn command(
+        &self,
+        env_file: &Path,
+        api_url: Option<&str>,
+        token_in_env: bool,
+        args: &[&str],
+    ) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_qjob"));
         command
             .env_clear()
             .env("HOME", self.dir.path())
             .env("USER", "alice")
-            .env("QJOB_TOKEN_PATH", self.path("token"))
             .current_dir(self.dir.path())
             .arg("--env-file")
             .arg(env_file)
             .args(args);
+        if token_in_env {
+            command.env("QJOB_TOKEN_PATH", self.path("token"));
+        }
         if let Some(url) = api_url {
             command.env("QJOB_API_URL", url);
         }
-        command.output().unwrap()
+        command
     }
 }
 
@@ -82,6 +98,14 @@ type Requests = Arc<Mutex<Vec<String>>>;
 struct Api {
     url: String,
     requests: Requests,
+    auth: Requests,
+}
+
+/// What the canned server records.
+#[derive(Clone, Default)]
+struct Seen {
+    requests: Requests,
+    auth: Requests,
 }
 
 impl Api {
@@ -89,8 +113,8 @@ impl Api {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Requests::default();
-        let state = requests.clone();
+        let state = Seen::default();
+        let (requests, auth) = (state.requests.clone(), state.auth.clone());
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             runtime.block_on(async {
@@ -99,7 +123,11 @@ impl Api {
                 axum::serve(listener, app).await.unwrap();
             });
         });
-        Self { url, requests }
+        Self {
+            url,
+            requests,
+            auth,
+        }
     }
 
     fn requests(&self) -> Vec<String> {
@@ -117,12 +145,17 @@ fn job(id: &str, status: &str) -> Value {
 }
 
 async fn answer(
-    State(requests): State<Requests>,
+    State(seen): State<Seen>,
+    headers: axum::http::HeaderMap,
     method: Method,
     uri: Uri,
     body: String,
 ) -> (StatusCode, axum::Json<Value>) {
-    requests
+    let authorization = headers
+        .get("authorization")
+        .map_or("", |v| v.to_str().unwrap_or(""));
+    seen.auth.lock().unwrap().push(authorization.to_owned());
+    seen.requests
         .lock()
         .unwrap()
         .push(format!("{method} {uri} {body}"));
@@ -248,13 +281,107 @@ fn status_without_a_daemon_names_the_url() {
 }
 
 #[test]
-fn api_url_given_only_in_the_env_file_is_used() {
+fn a_setting_given_only_in_the_env_file_is_used() {
     let sandbox = Sandbox::new();
-    let url = closed_url();
-    std::fs::write(sandbox.path("env"), format!("QJOB_API_URL={url}\n")).unwrap();
-    let output = sandbox.run_with_env_file(&sandbox.path("env"), None, &["status"]);
+    let api = Api::start();
+    std::fs::write(sandbox.path("file-token"), "token-from-file\n").unwrap();
+    let token_path = sandbox.path("file-token");
+    std::fs::write(
+        sandbox.path("env"),
+        format!("QJOB_TOKEN_PATH={}\n", token_path.display()),
+    )
+    .unwrap();
+    let output = sandbox
+        .command(&sandbox.path("env"), Some(&api.url), false, &["status"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(*api.auth.lock().unwrap(), ["Bearer token-from-file"]);
+}
+
+#[test]
+fn a_setting_in_both_places_comes_from_the_process_environment() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    std::fs::write(sandbox.path("file-token"), "token-from-file\n").unwrap();
+    let token_path = sandbox.path("file-token");
+    std::fs::write(
+        sandbox.path("env"),
+        format!("QJOB_TOKEN_PATH={}\n", token_path.display()),
+    )
+    .unwrap();
+    // The process environment names the sandbox's own token file ("test-token").
+    let output = sandbox.run_with_env_file(&sandbox.path("env"), Some(&api.url), &["status"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(*api.auth.lock().unwrap(), ["Bearer test-token"]);
+}
+
+#[test]
+fn internal_commands_do_not_read_the_env_file() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("env"), "not a setting\n").unwrap();
+    let missing = sandbox.path("no-such-job-dir");
+    let output = sandbox
+        .command(
+            &sandbox.path("env"),
+            Some(&closed_url()),
+            true,
+            &["internal", "supervise", missing.to_str().unwrap()],
+        )
+        .output()
+        .unwrap();
+    assert!(
+        !stderr(&output).contains("Cannot parse"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn value_options_accept_values_that_start_with_a_dash() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let cases: [(&[&str], &str); 2] = [
+        (
+            &["status", "--limit", "-4"],
+            "Error: --limit must be greater than 0.\n",
+        ),
+        (
+            &["status", "--since", "-1h"],
+            "Error: relative since filter must be a positive duration.\n",
+        ),
+    ];
+    for (args, message) in cases {
+        let output = sandbox.run(&api.url, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(stderr(&output), message, "{args:?}");
+    }
+    std::fs::write(sandbox.path("job.sh"), "echo hi\n").unwrap();
+    let output = sandbox.run(&api.url, &["submit", "job.sh", "--cpus", "-1"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains(&url), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "Error: --cpus must be > 0, got -1\n");
+    assert_eq!(api.requests().len(), 0);
+}
+
+#[test]
+fn output_does_not_depend_on_the_time_zone() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let run = |zone: &str| {
+        let mut command = sandbox.command(
+            &sandbox.path("no-such-env-file"),
+            Some(&api.url),
+            true,
+            &["status", "abc"],
+        );
+        stdout(&command.env("TZ", zone).output().unwrap())
+    };
+    let tokyo = run("Asia/Tokyo");
+    assert_eq!(tokyo, run("America/New_York"));
+    assert!(
+        tokyo.contains("Submitted    : 2026-05-01 12:00:00+00:00"),
+        "{tokyo}"
+    );
 }
 
 #[test]

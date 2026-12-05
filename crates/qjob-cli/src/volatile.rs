@@ -16,6 +16,8 @@ pub struct VolatileEnv {
 
 /// Returns the temporary location `path` is under, if any.
 ///
+/// Callers pass canonical absolute paths; symlinks and `..` are not resolved here.
+///
 /// Compares whole path components, so `/tmpfoo` is not under `/tmp`. The fixed roots are tried
 /// before the environment's; a relative directory or `/` from the environment is ignored.
 #[must_use]

@@ -82,7 +82,7 @@ qjob のサーバー側とクライアント側をすべて Rust で実装し直
 | `#QJOB` の字句解析 | 自前の実装(Python の `shlex.split` と同じ規則) | 提案 |
 | シリアライズ | serde / serde_json | 提案 |
 | ダッシュボード | ratatui 0.30 + crossterm 0.29 | 提案 |
-| 表出力 | comfy-table 8 | 提案 |
+| 表出力 | 自前の固定幅整形(Python 版の表示と桁をそろえるため。comfy-table は使わない) | 提案 |
 | ログ | tracing + tracing-subscriber + tracing-journald | 提案 |
 | エラー処理 | thiserror(ライブラリ層)+ anyhow(バイナリ最上位) | 決定 |
 | `.env` | dotenvy | 提案 |

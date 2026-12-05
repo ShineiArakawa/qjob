@@ -85,25 +85,37 @@ pub struct SubmitArgs {
     #[arg(value_name = "SCRIPT", help = "Path to the shell script to submit.")]
     pub script: String,
     /// `--name` override.
-    #[arg(long, help = "Job name.")]
+    #[arg(long, allow_hyphen_values = true, help = "Job name.")]
     pub name: Option<String>,
     /// `--cpus` override.
-    #[arg(long, help = "Number of CPU cores.")]
+    #[arg(long, allow_hyphen_values = true, help = "Number of CPU cores.")]
     pub cpus: Option<String>,
     /// `--gpus` override.
-    #[arg(long, help = "Number of GPUs.")]
+    #[arg(long, allow_hyphen_values = true, help = "Number of GPUs.")]
     pub gpus: Option<String>,
     /// `--mem` override.
-    #[arg(long, help = "Memory, e.g. 16G or 512M.")]
+    #[arg(long, allow_hyphen_values = true, help = "Memory, e.g. 16G or 512M.")]
     pub mem: Option<String>,
     /// `--walltime` override.
-    #[arg(long, help = "Walltime as HH:MM:SS or MM:SS.")]
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Walltime as HH:MM:SS or MM:SS."
+    )]
     pub walltime: Option<String>,
     /// `--priority` override.
-    #[arg(long, help = "low, normal, high, or 0\u{2013}100.")]
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "low, normal, high, or 0\u{2013}100."
+    )]
     pub priority: Option<String>,
     /// `--env` override.
-    #[arg(long, help = "Comma-separated environment variable names.")]
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Comma-separated environment variable names."
+    )]
     pub env: Option<String>,
 }
 
@@ -117,7 +129,7 @@ pub struct StatusArgs {
     )]
     pub job_id: Option<String>,
     /// Only this user's jobs.
-    #[arg(short, long, help = "Filter by username.")]
+    #[arg(short, long, allow_hyphen_values = true, help = "Filter by username.")]
     pub user: Option<String>,
     /// No limit on the number of jobs.
     #[arg(
@@ -133,6 +145,7 @@ pub struct StatusArgs {
     #[arg(
         short = 'n',
         long,
+        allow_negative_numbers = true,
         help = "Show the latest N matching jobs. Defaults to 20."
     )]
     pub limit: Option<i64>,
@@ -140,6 +153,7 @@ pub struct StatusArgs {
     #[arg(
         short = 's',
         long = "state",
+        allow_hyphen_values = true,
         value_name = "STATE_FILTER",
         help = "Filter by state. Comma-separated values are accepted."
     )]
@@ -147,6 +161,7 @@ pub struct StatusArgs {
     /// Lower bound of the submission time.
     #[arg(
         long = "since",
+        allow_hyphen_values = true,
         value_name = "SINCE_FILTER",
         help = "Show jobs submitted since a duration or ISO date/time, e.g. 24h or 2026-05-01."
     )]
@@ -154,6 +169,7 @@ pub struct StatusArgs {
     /// Sort key.
     #[arg(
         long = "sort",
+        allow_hyphen_values = true,
         value_name = "SORT_KEY",
         default_value = "submitted",
         help = "Sort by submitted, started, finished, priority, or user."

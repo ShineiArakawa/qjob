@@ -77,7 +77,13 @@ pub fn job_table(jobs: &[JobResponse], show_user: bool) -> String {
 pub fn job_detail(job: &JobResponse) -> String {
     let mut rows: Vec<(&str, String)> = vec![
         ("ID", job.id.clone()),
-        ("Name", job.name.clone().unwrap_or_else(|| DASH.to_owned())),
+        (
+            "Name",
+            job.name
+                .clone()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| DASH.to_owned()),
+        ),
         ("User", job.user.clone()),
         ("Status", job.status.as_str().to_owned()),
         ("CPUs", with_ids(job.req_cpus, &job.assigned_cpus)),
@@ -384,10 +390,39 @@ mod tests {
     }
 
     #[test]
-    fn detail_is_independent_of_the_time_zone() {
+    fn timestamps_are_written_in_utc() {
         let text = job_detail(&job("a", "u", None, JobStatus::Queued));
         assert!(
             text.contains("Submitted    : 2026-05-01 12:00:00+00:00"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn empty_name_is_a_dash() {
+        let text = job_detail(&job("a", "u", Some(""), JobStatus::Queued));
+        assert!(text.contains("Name         : \u{2014}\n"), "{text}");
+    }
+
+    #[test]
+    fn columns_stay_aligned_with_non_ascii_names_and_long_ids() {
+        let jobs = [
+            job(
+                "0123456789abcdef0123",
+                "z\u{f6}e",
+                Some("tr\u{e4}in-\u{3b1}\u{3b2}"),
+                JobStatus::Queued,
+            ),
+            job("b2c3d4e5f6a1", "bob", Some("plain"), JobStatus::Running),
+        ];
+        let text = job_table(&jobs, true);
+        let widths: Vec<usize> = text.lines().map(|l| l.chars().count()).collect();
+        assert!(widths.iter().all(|w| *w == widths[0]), "{text}");
+        assert!(
+            text.lines()
+                .nth(2)
+                .unwrap()
+                .starts_with("0123456789abcdef0123  z\u{f6}e"),
             "{text}"
         );
     }
