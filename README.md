@@ -43,7 +43,17 @@ cargo install --path crates/qjob-cli
 sudo install -m 0755 ~/.cargo/bin/qjob /usr/local/bin/qjob
 ```
 
-Shell completion scripts are printed by `qjob completions bash|zsh|fish`.
+### Shell completion
+
+`qjob completions bash|zsh|fish` prints a short hook that asks `qjob` itself for the candidates on every Tab. Load it when the shell starts:
+
+```bash
+eval "$(qjob completions bash)"          # ~/.bashrc
+eval "$(qjob completions zsh)"           # ~/.zshrc, after compinit
+qjob completions fish | source           # ~/.config/fish/config.fish
+```
+
+Besides the commands and options, it completes the IDs of your own jobs for `status`, `log` and `cancel` (for `cancel`, only queued and running ones; zsh and fish also show each job's name and state), the states of `status --state` and `admin list-jobs --status`, and the keys of `--sort`. The job IDs come from the daemon, reached with the same settings as `qjob status` (including an `--env-file` already on the line); when it does not answer within 2 seconds, no IDs are offered. Load the hook anew at each start instead of saving it to a file: the hook and the executable must come from the same version.
 
 ### Updating the executable
 
@@ -416,9 +426,9 @@ qjob status --sort priority
 qjob status --all
 ```
 
-Without a job ID, `qjob status` lists the current user's jobs: by default the 20 most recently submitted, newest first. Use `-n/--limit N` to show a different number of jobs (at most 1000), `--all` to fetch all matching jobs, `--sort submitted|started|finished|priority|user` to change ordering, or `--since` to show jobs submitted after a relative duration (`30m`, `24h`, `7d`) or an ISO date or date and time. A date, or a date and time without a UTC offset, is read in the local time zone (a date stands for its midnight); one with an offset, such as `Z` or `+09:00`, is taken as given. The times in the output are UTC.
+Without a job ID, `qjob status` lists the current user's jobs, one per line with the absolute path of the script last: by default the 20 most recently submitted, newest first. Use `-n/--limit N` to show a different number of jobs (at most 1000), `--all` to fetch all matching jobs, `--sort submitted|started|finished|priority|user` to change ordering, or `--since` to show jobs submitted after a relative duration (`30m`, `24h`, `7d`) or an ISO date or date and time. A date, or a date and time without a UTC offset, is read in the local time zone (a date stands for its midnight); one with an offset, such as `Z` or `+09:00`, is taken as given. The times in the output are UTC.
 
-`qjob status <job_id>` shows one job in detail: the requested CPUs and GPUs with the IDs that were assigned, the memory request, the walltime, the times, the exit code, the working directory and the log files. A failed job also shows its `Fail reason`, and a job with a recorded peak shows `Peak memory` (see [Memory limits](#memory-limits)).
+`qjob status <job_id>` shows one job in detail: the requested CPUs and GPUs with the IDs that were assigned, the memory request, the walltime, the times, the exit code, the script, the working directory and the log files. A failed job also shows its `Fail reason`, and a job with a recorded peak shows `Peak memory` (see [Memory limits](#memory-limits)).
 
 Additional filters:
 
@@ -484,7 +494,7 @@ The Resources pane has a `Free IDs` row that lists the GPU IDs that are free rig
 | `qjob admin set-resources` | Update total CPUs, GPU count or GPU IDs, memory, maximum walltime, or the memory limit switch. Requires admin privileges. |
 | `qjob admin list-jobs [--status STATE]` | List jobs across all users. Requires admin privileges. |
 | `qjob admin daemon` | Run the daemon directly, without systemd. Requires root for multi-user execution. |
-| `qjob completions <bash\|zsh\|fish>` | Print a shell completion script. |
+| `qjob completions <bash\|zsh\|fish>` | Print the shell completion hook (see [Shell completion](#shell-completion)). |
 
 ## Job Lifecycle
 
@@ -620,7 +630,7 @@ The CLI uses the REST API internally. All endpoints except the last three requir
 | `GET` | `/openapi.json` | The OpenAPI 3.1 description. No token. |
 | `GET` | `/docs` | Interactive documentation (Scalar UI). No token; its page loads a script from a CDN. |
 
-A job record contains, besides the fields of the Python version, `walltime_sec`, `assigned_cpus`, `assigned_gpus`, `fail_reason` and `peak_mem_mb` (null when nothing was sampled).
+A job record contains, besides the fields of the Python version, `walltime_sec`, `assigned_cpus`, `assigned_gpus`, `fail_reason`, `peak_mem_mb` (null when nothing was sampled) and `script_path`, the absolute path of the script with symbolic links resolved.
 
 Errors are RFC 9457 problem documents (`application/problem+json`) with the message in `detail`. A missing or malformed `Authorization` header is a 401 with `Invalid or missing token.`; boolean query parameters accept only `true` and `false` (`all_users=1` is a 422); an oversized request body is a 413.
 
@@ -667,10 +677,11 @@ The `--env-file` option (default `.env`) loads variables from a file if it exist
 | Job processes | in the scheduler's cgroup; a restart stops them | in `qjob-jobs.service`; a daemon restart does not |
 | `submit` | | warns about scripts and directories in temporary locations |
 | Job names | any text | a name with a control character is refused (422) |
-| `status <id>` | | also shows walltime, assigned CPU and GPU IDs, failure reason and peak memory |
+| `status <id>` | | also shows walltime, assigned CPU and GPU IDs, failure reason, peak memory and the script |
+| Job lists of `status`, `submit` and `admin list-jobs` | | a last column, `SCRIPT`, with the script's absolute path |
 | `resources` | | shows the memory limit state and a per-NUMA-node table |
 | `dash` | connects to the database at start-up | uses only the API; no database URL needed |
-| Shell completion | typer's options | `qjob completions <shell>` |
+| Shell completion | typer's `--install-completion`; job IDs of every user | `qjob completions <shell>` prints a hook that asks `qjob` on every Tab; job IDs of the current user only |
 | Output | uncolored messages starting with `Error:` / `Warning:`; help formatted by typer and rich | colored on a terminal with cargo's palette: the help, the `error:` / `warning:` prefixes and the status word of success messages such as `Submitted`; `NO_COLOR` and `CLICOLOR_FORCE` are respected |
 | API errors | JSON `{"detail": ...}` | RFC 9457 `application/problem+json`, with the same `detail` text and status codes, except that a missing or malformed `Authorization` header answers `Invalid or missing token.` instead of `Not authenticated` |
 | `PUT /resources` | | refuses values the database cannot store (above 2147483647), more than 1024 GPUs (`total_gpus` or the length of `gpu_ids`) and `total_cpus` above 8192 (422); a job's walltime is bounded the same way when no maximum is set |

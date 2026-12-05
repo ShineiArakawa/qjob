@@ -163,6 +163,7 @@ fn job(id: &str, status: JobStatus) -> JobResponse {
         assigned_gpus: vec![],
         fail_reason: None,
         peak_mem_mb: None,
+        script_path: Some("/w/job.sh".into()),
     }
 }
 

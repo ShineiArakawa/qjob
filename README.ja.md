@@ -43,7 +43,17 @@ cargo install --path crates/qjob-cli
 sudo install -m 0755 ~/.cargo/bin/qjob /usr/local/bin/qjob
 ```
 
-シェル補完スクリプトは `qjob completions bash|zsh|fish` で出力できます。
+### シェル補完
+
+`qjob completions bash|zsh|fish` は短いフックを出力します。このフックは Tab を押すたびに `qjob` 自身に候補を問い合わせます。シェルの起動時に読み込んでください。
+
+```bash
+eval "$(qjob completions bash)"          # ~/.bashrc
+eval "$(qjob completions zsh)"           # ~/.zshrc(compinit より後)
+qjob completions fish | source           # ~/.config/fish/config.fish
+```
+
+コマンドとオプションのほか、`status`、`log`、`cancel` では自分のジョブの ID を補完します(`cancel` では queued と running のものだけ。zsh と fish では各ジョブの名前と状態も表示します)。`status --state` と `admin list-jobs --status` では状態を、`--sort` ではキーを補完します。ジョブ ID はデーモンから取得します。接続には `qjob status` と同じ設定を使います(行にすでに書いた `--env-file` も含みます)。2 秒以内に応答がなければ、ID は候補に出ません。フックはファイルに保存せず、起動のたびに読み込み直してください。フックと実行ファイルのバージョンが一致している必要があります。
 
 ### 実行ファイルの更新
 
@@ -416,9 +426,9 @@ qjob status --sort priority
 qjob status --all
 ```
 
-ジョブ ID を指定しなければ、`qjob status` は現在のユーザーのジョブを一覧表示します。既定では、投入の新しいものから 20 件を、新しい順に表示します。`-n/--limit N` で表示する件数を変え(最大 1000)、`--all` で該当するジョブをすべて取得し、`--sort submitted|started|finished|priority|user` で並び順を変えます。`--since` を使うと、相対的な期間(`30m`、`24h`、`7d`)か、ISO 形式の日付または日時より後に投入されたジョブを表示します。日付と、UTC オフセットのない日時は、ローカルのタイムゾーンで解釈します(日付はその日の 0 時を表します)。`Z` や `+09:00` などのオフセットが付いたものは、そのとおりに解釈します。出力の時刻は UTC です。
+ジョブ ID を指定しなければ、`qjob status` は現在のユーザーのジョブを 1 行に 1 件ずつ一覧表示します。行の最後の列はスクリプトの絶対パスです。既定では、投入の新しいものから 20 件を、新しい順に表示します。`-n/--limit N` で表示する件数を変え(最大 1000)、`--all` で該当するジョブをすべて取得し、`--sort submitted|started|finished|priority|user` で並び順を変えます。`--since` を使うと、相対的な期間(`30m`、`24h`、`7d`)か、ISO 形式の日付または日時より後に投入されたジョブを表示します。日付と、UTC オフセットのない日時は、ローカルのタイムゾーンで解釈します(日付はその日の 0 時を表します)。`Z` や `+09:00` などのオフセットが付いたものは、そのとおりに解釈します。出力の時刻は UTC です。
 
-`qjob status <job_id>` は、1 つのジョブを詳しく表示します。表示するのは、要求した CPU と GPU および割り当てられた ID、メモリの要求量、walltime、各時刻、終了コード、作業ディレクトリ、ログファイルです。失敗したジョブでは `Fail reason` も表示し、ピークが記録されたジョブでは `Peak memory` を表示します([メモリ上限](#メモリ上限)を参照)。
+`qjob status <job_id>` は、1 つのジョブを詳しく表示します。表示するのは、要求した CPU と GPU および割り当てられた ID、メモリの要求量、walltime、各時刻、終了コード、スクリプト、作業ディレクトリ、ログファイルです。失敗したジョブでは `Fail reason` も表示し、ピークが記録されたジョブでは `Peak memory` を表示します([メモリ上限](#メモリ上限)を参照)。
 
 追加のフィルタ:
 
@@ -484,7 +494,7 @@ Resources 区画には `Free IDs` 行があり、いま空いている GPU ID(�
 | `qjob admin set-resources` | CPU の総数、GPU 数または GPU ID、メモリ、walltime の上限、メモリ上限の切り替えを更新します。管理者権限が必要です。 |
 | `qjob admin list-jobs [--status STATE]` | 全ユーザーのジョブを一覧表示します。管理者権限が必要です。 |
 | `qjob admin daemon` | systemd を使わずにデーモンを直接動かします。ジョブを各ユーザーとして実行するには root が必要です。 |
-| `qjob completions <bash\|zsh\|fish>` | シェル補完スクリプトを出力します。 |
+| `qjob completions <bash\|zsh\|fish>` | シェル補完のフックを出力します([シェル補完](#シェル補完)を参照)。 |
 
 ## ジョブのライフサイクル
 
@@ -620,7 +630,7 @@ CLI は内部で REST API を使います。最後の 3 つを除くすべての
 | `GET` | `/openapi.json` | OpenAPI 3.1 の仕様。トークン不要。 |
 | `GET` | `/docs` | 対話的な文書(Scalar UI)。トークン不要。このページは CDN からスクリプトを読み込みます。 |
 
-ジョブの記録には、Python 版のフィールドに加えて、`walltime_sec`、`assigned_cpus`、`assigned_gpus`、`fail_reason`、`peak_mem_mb`(何も採取できなかったときは null)が含まれます。
+ジョブの記録には、Python 版のフィールドに加えて、`walltime_sec`、`assigned_cpus`、`assigned_gpus`、`fail_reason`、`peak_mem_mb`(何も採取できなかったときは null)、`script_path`(シンボリックリンクを解決したスクリプトの絶対パス)が含まれます。
 
 エラーは RFC 9457 の Problem Details 文書(`application/problem+json`)で、メッセージは `detail` に入ります。`Authorization` ヘッダーがないか形式が誤っている場合は 401 で、`Invalid or missing token.` を返します。真偽値のクエリパラメータは `true` と `false` だけを受け付けます(`all_users=1` は 422)。リクエストボディが大きすぎる場合は 413 です。
 
@@ -667,10 +677,11 @@ Python 版の `QJOB_DB_POOL_ENABLED` と `QJOB_DB_MAX_OVERFLOW` は受け付け�
 | ジョブのプロセス | スケジューラの cgroup の中。再起動で止まります | `qjob-jobs.service` の中。デーモンの再起動では止まりません |
 | `submit` | | 一時的な場所にあるスクリプトとディレクトリについて警告します |
 | ジョブ名 | 任意のテキスト | 制御文字を含む名前は拒否(422) |
-| `status <id>` | | walltime、割り当てた CPU と GPU の ID、失敗理由、ピークメモリも表示します |
+| `status <id>` | | walltime、割り当てた CPU と GPU の ID、失敗理由、ピークメモリ、スクリプトも表示します |
+| `status`、`submit`、`admin list-jobs` のジョブ一覧 | | 最後の列 `SCRIPT` にスクリプトの絶対パスを表示します |
 | `resources` | | メモリ上限の状態と、NUMA ノードごとの表を表示します |
 | `dash` | 起動時にデータベースに接続します | API だけを使います。データベースの URL は不要です |
-| シェル補完 | typer のオプション | `qjob completions <shell>` |
+| シェル補完 | typer の `--install-completion`。全ユーザーのジョブ ID | `qjob completions <shell>` が出力するフックが、Tab のたびに `qjob` に問い合わせます。ジョブ ID は現在のユーザーのものだけ |
 | 出力 | メッセージは色なしで、`Error:` / `Warning:` で始まります。ヘルプは typer と rich で整形します | 端末では cargo と同じ配色で色付けします。対象は、ヘルプ、`error:` / `warning:` の接頭辞、`Submitted` などの成功メッセージの状態を表す語です。`NO_COLOR` と `CLICOLOR_FORCE` に従います |
 | API のエラー | JSON `{"detail": ...}` | RFC 9457 の `application/problem+json`。`detail` の文言とステータスコードは同じです。ただし、`Authorization` ヘッダーがないか形式が誤っている場合は、`Not authenticated` ではなく `Invalid or missing token.` を返します |
 | `PUT /resources` | | データベースに格納できない値(2147483647 を超えるもの)、1024 を超える GPU(`total_gpus` または `gpu_ids` の長さ)、8192 を超える `total_cpus` を拒否します(422)。walltime の上限が設定されていないときは、ジョブの walltime も同じように制限されます |

@@ -1538,6 +1538,8 @@ async fn submit_follows_a_symlinked_script(pool: PgPool) {
     let (status, _, body) = submit(&mut app, json!({ "script_path": link })).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["name"], "linked");
+    let resolved = fs::canonicalize(&real).unwrap();
+    assert_eq!(body["script_path"], resolved.to_str().unwrap());
 }
 
 #[sqlx::test(migrations = false)]

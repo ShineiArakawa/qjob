@@ -207,13 +207,14 @@ qjob log <id> --stderr             # stderr tail (-e) — tracebacks live here
 qjob cancel <id> [<id> ...]        # queued: dropped; running: SIGTERM, all killed after 10 s
 ```
 
-Lists show `ID USER NAME STATUS CPU GPU PRI` (`PRI` is the base priority), newest first
-unless `--sort` says otherwise. Times are printed in UTC
-(`2026-05-01 12:00:00+00:00`); a `--since` date or time without an offset is local time.
-`qjob status <id>` prints `ID`, `Name`, `User`, `Status`, `CPUs`, `GPUs`, `Memory` (the
-request), `Walltime`, `Priority`, `Submitted`, `Started`, `Finished`, `Exit code`,
-`Fail reason`, `Peak memory`, `Workdir`, `Stdout log`, `Stderr log` (the walltime, fail
-reason, and peak rows only when set; `—` for other missing values). Once started,
+Lists show `ID USER NAME STATUS CPU GPU PRI SCRIPT` (`PRI` is the base priority, `SCRIPT`
+the script's absolute path), newest first unless `--sort` says otherwise. Times are
+printed in UTC (`2026-05-01 12:00:00+00:00`); a `--since` date or time without an offset
+is local time. `qjob status <id>` prints `ID`, `Name`, `User`, `Status`, `CPUs`, `GPUs`,
+`Memory` (the request), `Walltime`, `Priority`, `Submitted`, `Started`, `Finished`,
+`Exit code`, `Fail reason`, `Peak memory`, `Script`, `Workdir`, `Stdout log`,
+`Stderr log` (the walltime, fail reason, and peak rows only when set; `—` for other
+missing values). Once started,
 `CPUs` / `GPUs` add the assigned IDs (`GPUs         : 2 (IDs 2,3)`, as `nvidia-smi`
 numbers them). `Exit code` is `-N` when signal N ended the main process.
 

@@ -145,12 +145,12 @@ impl Client {
         Self::with_timeout(config, TIMEOUT)
     }
 
-    /// [`Client::new`] with another time limit per phase; for tests.
+    /// [`Client::new`] with another time limit per phase, such as a short one for shell
+    /// completion.
     ///
     /// # Errors
     ///
     /// As [`Client::new`].
-    #[doc(hidden)]
     pub fn with_timeout(config: ClientConfig, timeout: Duration) -> Result<Self, ClientError> {
         let base = config.api_url.trim_end_matches('/').to_owned();
         match Url::parse(&base) {

@@ -289,7 +289,7 @@ fn dash_needs_a_terminal() {
 }
 
 #[test]
-fn completions_print_a_script_without_reading_the_env_file() {
+fn completions_print_a_hook_without_reading_the_env_file() {
     let sandbox = Sandbox::new();
     let broken = sandbox.path("broken.env");
     std::fs::write(&broken, "this is not valid\n").unwrap();
@@ -303,15 +303,131 @@ fn completions_print_a_script_without_reading_the_env_file() {
         );
         let script = stdout(&output);
         assert!(
-            script.contains("submit") && !script.contains("internal"),
-            "{shell}"
+            script.contains("QJOB_COMPLETE") && script.contains(env!("CARGO_BIN_EXE_qjob")),
+            "{shell}: {script}"
         );
-        if shell == "bash" {
-            assert!(script.contains("--version"), "{script}");
-        }
     }
     let output = sandbox.run(&closed_url(), &["completions", "powershell"]);
     assert_eq!(output.status.code(), Some(2));
+}
+
+/// `qjob` asked, as the fish hook asks it, for the candidates of the last of `words`.
+///
+/// The environment has the user, home and token file but no API URL.
+fn completion(sandbox: &Sandbox, words: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qjob"));
+    command
+        .env_clear()
+        .env("HOME", sandbox.dir.path())
+        .env("USER", "alice")
+        .env("QJOB_TOKEN_PATH", sandbox.path("token"))
+        .env("QJOB_COMPLETE", "fish")
+        .current_dir(sandbox.dir.path())
+        .arg("--")
+        .args(words);
+    command
+}
+
+#[test]
+fn tab_offers_the_ids_of_own_jobs_with_their_name_and_state() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = completion(&sandbox, &["qjob", "status", ""])
+        .env("QJOB_API_URL", &api.url)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    // Newest first, as the daemon sends them; the options of `status` follow.
+    assert!(
+        out.starts_with("a1b2c3d4e5f6\ttrain (queued)\nb2c3d4e5f6a1\ttrain (running)\n--"),
+        "{out}"
+    );
+    let output = completion(&sandbox, &["qjob", "log", "-e", "b2"])
+        .env("QJOB_API_URL", &api.url)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&output), "b2c3d4e5f6a1\ttrain (running)\n");
+    assert_eq!(
+        api.requests(),
+        ["GET /jobs?limit=1000&offset=0&sort=submitted&user=alice "; 2]
+    );
+}
+
+#[test]
+fn tab_offers_only_queued_and_running_jobs_to_cancel() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let output = completion(&sandbox, &["qjob", "cancel", "a1b2c3d4e5f6", ""])
+        .env("QJOB_API_URL", &api.url)
+        .output()
+        .unwrap();
+    assert!(
+        stdout(&output).contains("b2c3d4e5f6a1\t"),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(
+        api.requests(),
+        ["GET /jobs?limit=1000&offset=0&sort=submitted&user=alice&state=queued%2Crunning "]
+    );
+}
+
+#[test]
+fn tab_reads_the_env_file_named_on_the_line() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let env_file = sandbox.path("api.env");
+    std::fs::write(&env_file, format!("QJOB_API_URL={}\n", api.url)).unwrap();
+    let words = [
+        "qjob",
+        "--env-file",
+        env_file.to_str().unwrap(),
+        "status",
+        "a1",
+    ];
+    let output = completion(&sandbox, &words).output().unwrap();
+    assert_eq!(stdout(&output), "a1b2c3d4e5f6\ttrain (queued)\n");
+}
+
+#[test]
+fn tab_without_a_daemon_offers_nothing_and_says_nothing() {
+    let sandbox = Sandbox::new();
+    let output = completion(&sandbox, &["qjob", "status", "a"])
+        .env("QJOB_API_URL", closed_url())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        (stdout(&output), stderr(&output)),
+        (String::new(), String::new())
+    );
+}
+
+/// The hook that `qjob completions bash` prints, run by bash itself.
+#[test]
+fn bash_hook_completes_job_ids() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let script = r#"
+        source <("$QJOB" completions bash)
+        COMP_WORDS=(qjob status b2); COMP_CWORD=2
+        _clap_complete_qjob qjob b2 status
+        printf '%s\n' "${COMPREPLY[@]}"
+    "#;
+    let output = Command::new("bash")
+        .env_clear()
+        .env("HOME", sandbox.dir.path())
+        .env("USER", "alice")
+        .env("QJOB_TOKEN_PATH", sandbox.path("token"))
+        .env("QJOB_API_URL", &api.url)
+        .env("QJOB", env!("CARGO_BIN_EXE_qjob"))
+        .current_dir(sandbox.dir.path())
+        .args(["--norc", "--noprofile", "-c", script])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "b2c3d4e5f6a1\n");
 }
 
 /// Only `--help` is ever run for the commands that change the system.

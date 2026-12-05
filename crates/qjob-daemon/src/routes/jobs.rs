@@ -559,5 +559,6 @@ fn job_response(row: &JobRow) -> JobResponse {
         assigned_gpus: row.assigned_gpus.clone(),
         fail_reason: row.fail_reason,
         peak_mem_mb: row.peak_mem_mb,
+        script_path: Some(row.script_path.clone()),
     }
 }

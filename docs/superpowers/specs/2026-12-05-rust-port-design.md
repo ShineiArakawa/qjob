@@ -544,7 +544,7 @@ Python 版との違い:
 | `status <id>` | — | walltime、割り当てた CPU・GPU の ID、失敗理由、ピークメモリを表示する |
 | `resources` | — | メモリ制限の状態と、ノードが複数あるときは NUMA ノードごとの内訳を表示する |
 | `dash` | 起動時に DB へ接続する | API だけを使う。`QJOB_DB_URL` は不要【提案】 |
-| シェル補完 | typer の仕組み | `qjob completions <shell>` で生成 |
+| シェル補完 | typer の仕組み。全ユーザーのジョブ ID を補完 | `qjob completions <shell>` が出すフックが Tab のたびに `qjob` に問い合わせる(clap_complete の動的補完、変数 `QJOB_COMPLETE`)。ジョブ ID は現在のユーザーのものだけ |
 | バージョン | 1.4.0 | 2.0.0【提案】 |
 
 - 表の出力(`status`、`resources` など)は、現行と同じ列と情報を保つ。文字単位での一致は求めない。

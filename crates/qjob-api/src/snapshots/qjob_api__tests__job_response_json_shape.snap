@@ -28,5 +28,6 @@ expression: job
     1
   ],
   "fail_reason": "walltime",
-  "peak_mem_mb": 512
+  "peak_mem_mb": 512,
+  "script_path": "/w/job.sh"
 }

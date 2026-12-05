@@ -99,6 +99,9 @@ pub struct JobResponse {
     /// Peak memory in megabytes; null when it could not be sampled.
     #[serde(default)]
     pub peak_mem_mb: Option<u32>,
+    /// Absolute path of the job script; null from servers that do not send it.
+    #[serde(default)]
+    pub script_path: Option<String>,
 }
 
 /// Page of jobs returned by `GET /jobs`.

@@ -18,7 +18,8 @@ const NAME_WIDTH: usize = 20;
 
 /// Lists jobs one per line under a header.
 ///
-/// `show_user` adds the `USER` column.
+/// `show_user` adds the `USER` column. The script path comes last and is not padded, so a long
+/// path only lengthens its own line; the rule under the header spans the longest line.
 #[must_use]
 pub fn job_table(jobs: &[JobResponse], show_user: bool) -> String {
     let id_width = jobs
@@ -40,10 +41,10 @@ pub fn job_table(jobs: &[JobResponse], show_user: bool) -> String {
     }
     let _ = write!(
         header,
-        "{:<NAME_WIDTH$}  {:<10}  {:>3}  {:>3}  {:>3}",
+        "{:<NAME_WIDTH$}  {:<10}  {:>3}  {:>3}  {:>3}  SCRIPT",
         "NAME", "STATUS", "CPU", "GPU", "PRI"
     );
-    let mut lines = vec![header.clone(), "-".repeat(header.chars().count())];
+    let mut rows = Vec::with_capacity(jobs.len());
     for job in jobs {
         let name: String = job
             .name
@@ -58,15 +59,26 @@ pub fn job_table(jobs: &[JobResponse], show_user: bool) -> String {
         }
         let _ = write!(
             line,
-            "{name:<NAME_WIDTH$}  {:<10}  {:>3}  {:>3}  {:>3}",
+            "{name:<NAME_WIDTH$}  {:<10}  {:>3}  {:>3}  {:>3}  {}",
             job.status.as_str(),
             job.req_cpus,
             job.req_gpus,
-            job.priority
+            job.priority,
+            or_dash(job.script_path.as_deref())
         );
-        lines.push(line);
+        rows.push(line);
     }
-    lines.join("\n")
+    let width = rows
+        .iter()
+        .chain([&header])
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0);
+    [header, "-".repeat(width)]
+        .into_iter()
+        .chain(rows)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Shows every field of one job as `Label : value` lines.
@@ -77,13 +89,7 @@ pub fn job_table(jobs: &[JobResponse], show_user: bool) -> String {
 pub fn job_detail(job: &JobResponse) -> String {
     let mut rows: Vec<(&str, String)> = vec![
         ("ID", job.id.clone()),
-        (
-            "Name",
-            job.name
-                .clone()
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| DASH.to_owned()),
-        ),
+        ("Name", or_dash(job.name.as_deref()).to_owned()),
         ("User", job.user.clone()),
         ("Status", job.status.as_str().to_owned()),
         ("CPUs", with_ids(job.req_cpus, &job.assigned_cpus)),
@@ -110,17 +116,15 @@ pub fn job_detail(job: &JobResponse) -> String {
     if let Some(peak) = job.peak_mem_mb {
         rows.push(("Peak memory", format!("{peak} MB")));
     }
-    let or_dash = |value: &Option<String>| {
-        value
-            .clone()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DASH.to_owned())
-    };
-    rows.extend([
-        ("Workdir", or_dash(&job.workdir)),
-        ("Stdout log", or_dash(&job.log_stdout)),
-        ("Stderr log", or_dash(&job.log_stderr)),
-    ]);
+    rows.extend(
+        [
+            ("Script", &job.script_path),
+            ("Workdir", &job.workdir),
+            ("Stdout log", &job.log_stdout),
+            ("Stderr log", &job.log_stderr),
+        ]
+        .map(|(label, value)| (label, or_dash(value.as_deref()).to_owned())),
+    );
     rows.iter()
         .map(|(label, value)| format!("{label:<12} : {value}"))
         .collect::<Vec<_>>()
@@ -168,6 +172,11 @@ pub fn resources_view(res: &ResourceResponse) -> String {
         lines.extend(numa_table(&res.numa_nodes));
     }
     lines.join("\n")
+}
+
+/// `value`, or a dash when it is missing or empty.
+fn or_dash(value: Option<&str>) -> &str {
+    value.filter(|v| !v.is_empty()).unwrap_or(DASH)
 }
 
 fn usage_row(label: &str, total: u32, used: u32) -> String {
@@ -317,6 +326,7 @@ mod tests {
             assigned_gpus: vec![],
             fail_reason: None,
             peak_mem_mb: None,
+            script_path: Some(format!("/home/{user}/job.sh")),
         }
     }
 
@@ -363,6 +373,7 @@ mod tests {
         j.walltime_sec = Some(7200);
         j.assigned_cpus = vec![0, 1, 2, 3];
         j.assigned_gpus = vec![2];
+        j.script_path = Some("/home/bob/work/job.sh".into());
         j.workdir = Some("/home/bob/work".into());
         j.log_stdout = Some("/home/bob/work/job.sh.b2c3d4e5f6a1.stdout.log".into());
         j.log_stderr = Some("/home/bob/work/job.sh.b2c3d4e5f6a1.stderr.log".into());
@@ -416,15 +427,31 @@ mod tests {
             job("b2c3d4e5f6a1", "bob", Some("plain"), JobStatus::Running),
         ];
         let text = job_table(&jobs, true);
-        let widths: Vec<usize> = text.lines().map(|l| l.chars().count()).collect();
-        assert!(widths.iter().all(|w| *w == widths[0]), "{text}");
-        assert!(
-            text.lines()
-                .nth(2)
-                .unwrap()
-                .starts_with("0123456789abcdef0123  z\u{f6}e"),
+        let lines: Vec<&str> = text.lines().collect();
+        let column = lines[0].find("SCRIPT").unwrap();
+        let scripts: Vec<String> = [lines[2], lines[3]]
+            .iter()
+            .map(|l| l.chars().skip(column).collect())
+            .collect();
+        assert_eq!(
+            scripts,
+            ["/home/z\u{f6}e/job.sh", "/home/bob/job.sh"],
             "{text}"
         );
+        let widest = lines.iter().map(|l| l.chars().count()).max().unwrap();
+        assert_eq!(lines[1].chars().count(), widest, "{text}");
+        assert!(
+            lines[2].starts_with("0123456789abcdef0123  z\u{f6}e"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn missing_script_is_a_dash() {
+        let mut j = job("a", "u", None, JobStatus::Queued);
+        j.script_path = None;
+        assert!(job_table(&[j.clone()], true).ends_with("  \u{2014}"));
+        assert!(job_detail(&j).contains("Script       : \u{2014}\n"));
     }
 
     fn resources() -> ResourceResponse {
