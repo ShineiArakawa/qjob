@@ -1,10 +1,9 @@
 //! Errors answered as RFC 9457 problem details.
 
-use axum::Json;
-use axum::http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
+use axum::http::header::WWW_AUTHENTICATE;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use qjob_api::problem::Problem;
+use problem_details::{ProblemDetails, ProblemType};
 
 /// `detail` of every 500 response; the cause goes to the log only.
 const INTERNAL_DETAIL: &str = "Internal server error.";
@@ -64,7 +63,7 @@ impl IntoResponse for ApiError {
                 )
             }
         };
-        let mut response = problem(status, detail);
+        let mut response = problem(status, detail).into_response();
         if status == StatusCode::UNAUTHORIZED {
             response
                 .headers_mut()
@@ -74,21 +73,11 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// An `application/problem+json` response of type `about:blank`.
-pub(crate) fn problem(status: StatusCode, detail: String) -> Response {
-    let body = Problem {
-        type_: "about:blank".to_owned(),
-        title: status.canonical_reason().unwrap_or_default().to_owned(),
-        status: status.as_u16(),
-        detail,
-    };
-    (
-        status,
-        [(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/problem+json"),
-        )],
-        Json(body),
-    )
-        .into_response()
+/// Problem details titled with the status's reason phrase; served as `application/problem+json`.
+///
+/// `type` is set to `about:blank` explicitly: left unset, the member would be omitted.
+pub(crate) fn problem(status: StatusCode, detail: impl Into<String>) -> ProblemDetails {
+    ProblemDetails::from_status_code(status)
+        .with_type(ProblemType::default())
+        .with_detail(detail)
 }

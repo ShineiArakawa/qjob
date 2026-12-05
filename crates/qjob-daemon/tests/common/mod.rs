@@ -131,6 +131,9 @@ pub fn parse_json(bytes: &[u8]) -> serde_json::Value {
 }
 
 /// Asserts a problem response with the given status and returns its body.
+///
+/// The body must have exactly the members `type`, `title`, `status` and `detail`;
+/// `Problem` alone would accept a missing `type`, `title` or `status` through its defaults.
 pub fn expect_problem(
     status: StatusCode,
     headers: &HeaderMap,
@@ -139,6 +142,18 @@ pub fn expect_problem(
 ) -> Problem {
     assert_eq!(status, expected, "body: {body}");
     assert_eq!(headers[CONTENT_TYPE], "application/problem+json");
+    let mut members: Vec<&str> = body
+        .as_object()
+        .expect("problem body is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    members.sort_unstable();
+    assert_eq!(
+        members,
+        ["detail", "status", "title", "type"],
+        "body: {body}"
+    );
     let problem: Problem = serde_json::from_value(body.clone()).unwrap();
     assert_eq!(problem.type_, "about:blank");
     assert_eq!(problem.title, expected.canonical_reason().unwrap());

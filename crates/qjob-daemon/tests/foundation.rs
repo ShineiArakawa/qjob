@@ -54,8 +54,19 @@ async fn whoami_with_header(
     app: &mut TestApp,
     value: &str,
 ) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
-    let request = Request::get("/whoami")
-        .header(AUTHORIZATION, value)
+    whoami_with_headers(app, &[value]).await
+}
+
+/// Calls `/whoami` with one `Authorization` header per value, in order.
+async fn whoami_with_headers(
+    app: &mut TestApp,
+    values: &[&str],
+) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+    let request = values
+        .iter()
+        .fold(Request::get("/whoami"), |request, value| {
+            request.header(AUTHORIZATION, *value)
+        })
         .body(Body::empty())
         .unwrap();
     let (status, headers, bytes) = send(&mut app.router, request).await;
@@ -105,6 +116,28 @@ async fn malformed_authorization_is_401(pool: PgPool) {
         "Bearer ".to_owned(),
     ] {
         let (status, headers, body) = whoami_with_header(&mut app, &value).await;
+        assert_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::UNAUTHORIZED,
+            INVALID_TOKEN,
+        );
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn several_authorization_headers_are_401(pool: PgPool) {
+    let mut app = auth_app(pool).await;
+    let alice = format!("Bearer {}", app.alice);
+    let bob = format!("Bearer {}", app.bob);
+    for values in [
+        [alice.as_str(), "Bearer not-a-token"],
+        ["Bearer not-a-token", alice.as_str()],
+        [alice.as_str(), bob.as_str()],
+        [alice.as_str(), alice.as_str()],
+    ] {
+        let (status, headers, body) = whoami_with_headers(&mut app, &values).await;
         assert_problem(
             status,
             &headers,

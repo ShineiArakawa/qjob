@@ -103,9 +103,15 @@ fn group_admits(group: &Group, username: &str) -> bool {
     }
 }
 
-/// The token of `Authorization: Bearer <token>`; the scheme is case-insensitive.
+/// The token of a single `Authorization: Bearer <token>`; the scheme is case-insensitive.
+///
+/// Several `Authorization` headers are ambiguous and yield `None`.
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let (scheme, token) = headers.get(AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
     let valid =
         scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && !token.starts_with(' ');
     valid.then_some(token)
@@ -213,6 +219,11 @@ mod tests {
             assert_eq!(parse(value), None, "{value:?}");
         }
         assert_eq!(bearer_token(&HeaderMap::new()), None);
+
+        let mut twice = HeaderMap::new();
+        twice.append(AUTHORIZATION, HeaderValue::from_static("Bearer abc"));
+        twice.append(AUTHORIZATION, HeaderValue::from_static("Bearer abc"));
+        assert_eq!(bearer_token(&twice), None);
     }
 
     #[test]

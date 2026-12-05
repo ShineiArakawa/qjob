@@ -5,7 +5,7 @@ mod health;
 
 use axum::Router;
 use axum::http::StatusCode;
-use axum::response::Response;
+use problem_details::ProblemDetails;
 use qjob_api::problem::Problem;
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -64,9 +64,6 @@ async fn not_found() -> ApiError {
     ApiError::NotFound("Not Found".to_owned())
 }
 
-async fn method_not_allowed() -> Response {
-    problem(
-        StatusCode::METHOD_NOT_ALLOWED,
-        "Method Not Allowed".to_owned(),
-    )
+async fn method_not_allowed() -> ProblemDetails {
+    problem(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
 }
