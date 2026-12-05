@@ -318,7 +318,8 @@ mod tests {
         // Single quotes keep `$`, spaces and backslashes as they are.
         let env = parsed("QA=x\nG='p$QA ${QA} a\\b'\n");
         assert_eq!(env["G"], "p$QA ${QA} a\\b");
-        // Unquoted, `\` must start an escape that dotenvy knows.
+        // Outside single quotes, `\` must start an escape that dotenvy knows.
         assert_eq!(parse(b"A=a\\b\n").1, [1]);
+        assert_eq!(parse(b"A=\"a\\b\"\n").1, [1]);
     }
 }

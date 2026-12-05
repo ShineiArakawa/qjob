@@ -76,10 +76,16 @@ CREATE DATABASE qjob OWNER qjob;
 Put the database URL where every qjob command that touches the database will find it, for example in an env file that only root can read:
 
 ```bash
-sudo install -d -m 0755 /srv/qjob
-sudo install -m 0600 /dev/null /srv/qjob/.env
-echo 'QJOB_DB_URL=postgresql://qjob:your_password@localhost:5432/qjob' | sudo tee -a /srv/qjob/.env >/dev/null
+sudo mkdir -p /srv/qjob
+if sudo test -e /srv/qjob/.env; then
+  echo "STOP: /srv/qjob/.env exists; edit it instead of replacing it" >&2
+else
+  sudo install -m 0600 /dev/null /srv/qjob/.env
+  echo 'QJOB_DB_URL=postgresql://qjob:your_password@localhost:5432/qjob' | sudo tee /srv/qjob/.env >/dev/null
+fi
 ```
+
+An existing `/srv/qjob` keeps its mode, and an existing `/srv/qjob/.env` (for example the Python version's) is left alone: check that only root can read it and that it holds `QJOB_DB_URL`.
 
 The URL may also be written in the form `postgresql+psycopg://...` used by the Python version; the `+psycopg` is ignored.
 
@@ -216,6 +222,8 @@ Who runs what: `qjob admin migrate`, `install`, `uninstall`, `up`, `down` and `c
 
 **Tokens are overwritten.** `create-token` replaces `~/.config/qjob/token` of the target user (by rename). After steps 5 and 6, the token files of the admin and of every user you reissued hold tokens that the Python database does not know. Back up the token files first (`cp -p ~/.config/qjob/token ~/.config/qjob/token.python`, for every user, or have each user do it) before you start.
 
+**The env file is read by another parser.** The Rust version reads `/srv/qjob/.env` with dotenvy instead of python-dotenv (see the syntax row in [Changes from the Python version](#changes-from-the-python-version)), and a file named with `--env-file` must parse completely. Before step 1, check the file: values that contain `$`, spaces or backslashes belong in single quotes, and every line must be `NAME=value`, a comment or empty. Check also the variables that jobs rely on, such as `CUDA_DEVICE_ORDER`, `HF_HOME` or proxy settings: the daemon passes the file's entries to jobs as the Python version did, but no longer `DATABASE_URL` or the `PG*` connection variables, so set those in the job scripts that need them. Step 1 reads the same file: a database URL that dotenvy reads differently, for example a password with a `$` in it, shows there as a wrong `Database:` line or as a connection or authentication error.
+
 1. Check the connection and the privileges first. This changes nothing and can run while the Python version is in service:
 
    ```bash
@@ -311,7 +319,7 @@ python train.py
 
 | Directive | Meaning | Default |
 | --- | --- | --- |
-| `--name <NAME>` | Human-readable job name. If omitted, a random readable name is generated. | generated |
+| `--name <NAME>` | Human-readable job name. If omitted, a random readable name is generated. A name with a control character (such as a terminal escape) is refused. | generated |
 | `--cpus <N>` | Number of CPU cores requested. Must be greater than zero. | `1` |
 | `--gpus <N>` | Number of GPU devices requested. Must be zero or greater. Two or more GPUs are placed on consecutive GPU IDs (see [GPU placement](#gpu-placement)). | `0` |
 | `--mem <SIZE>` | Memory request, which is also the job's memory limit (see [Memory limits](#memory-limits)). Accepts values such as `512M`, `8G`, or `1T`. A unitless value is interpreted as bytes. | `1G` |
@@ -360,16 +368,17 @@ The following variables are injected into the job environment:
 
 `~/.local/bin` and `~/bin` are prepended when they exist and are not already present.
 
-The job otherwise begins from the daemon's environment, so variables set in the unit file (or in the env file) reach jobs, except those that describe the daemon or the session that started it:
+The job otherwise begins from the daemon's environment plus the entries of the daemon's env file (`--env-file`; a variable of the real environment wins over the file), so variables set in the unit file or in the env file reach jobs, as with the Python version. Left out are the variables that describe the daemon, the session that started it, or its database connection:
 
 - systemd service state: `INVOCATION_ID`, `JOURNAL_STREAM`, `NOTIFY_SOCKET`, `LISTEN_*`, `WATCHDOG_*`, `*_DIRECTORY`.
 - The session of whoever started the daemon: every `XDG_*` and `SSH_*` variable, `DBUS_SESSION_BUS_ADDRESS`, `SUDO_*`, `MAIL`, `PWD`, `OLDPWD`, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `TMUX`, `TMUX_PANE`, `STY`, `KRB5CCNAME`, and the temporary-directory variables `TMPDIR`, `TMP`, `TEMP`, `TEMPDIR`, which may point to places that disappear at logout.
 - The daemon's own interpreter settings: `VIRTUAL_ENV`, `PYTHONPATH`, `PYTHONHOME`, `CONDA_*`, `LD_PRELOAD`. Left in place, these hijack `python` inside every job.
 - All `QJOB_*` variables of the daemon (database URL, admin list, token path, TLS settings, and so on). The job's own `QJOB_JOB_ID`, `QJOB_JOB_NAME` and `QJOB_USER` are added afterwards.
+- The database connection defaults: `DATABASE_URL` and the `PG*` variables that libpq and sqlx read as connection settings, such as `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE`, `PGSERVICE` and the `PGSSL*` variables. Other `PG*` variables, such as `PGTZ`, are passed on.
 
 ## Command Line Usage
 
-Every command accepts `--env-file <FILE>` (default `.env`). A missing file is ignored; a malformed or unreadable one is an error. Variables already in the environment win over the file, and the values are not exported to child processes.
+Every command accepts `--env-file <FILE>` (default `.env` in the current directory). A missing file is ignored. A file named with `--env-file` that cannot be read, or that has a line that cannot be parsed, is an error (for `qjob admin daemon` with exit code 78, so that systemd does not restart it); the default `.env` gives a warning instead, and its other lines are used. The messages name the file and the line number, never the line. Variables already in the environment win over the file. The file configures qjob itself: its entries are not exported into the environment of the `qjob` process, so variables such as `HTTPS_PROXY` or `SSL_CERT_FILE` for the client must be set in the real environment. The one place where the entries reach other programs is the daemon, which passes its env file's entries to jobs (see [Runtime Environment](#runtime-environment)). The file is read with dotenvy, whose syntax differs from python-dotenv's in a few points (see [Changes from the Python version](#changes-from-the-python-version)).
 
 Timestamps are printed in UTC.
 
@@ -492,7 +501,7 @@ A `failed` job may carry a failure reason (`qjob status <job_id>` shows it as `F
 | --- | --- |
 | `walltime` | The job exceeded its walltime and was killed. |
 | `oom` | The job exceeded its memory limit and the kernel killed it (the whole job is killed together). |
-| `spawn` | The job could not be started (for example, the script could not be executed or its cgroup could not be created). |
+| `spawn` | The job could not be started (for example, its user does not exist, the script could not be executed or its cgroup could not be created). When the host cannot start the job's supervisor at all, the job is not failed but goes back to the queue (see [Daemon, jobs and restarts](#daemon-jobs-and-restarts)). |
 | `terminated` | The job was stopped by an external SIGTERM to its supervisor, such as a host shutdown or `qjob admin down --kill-jobs`. |
 | `lost` | The supervisor disappeared without leaving a result (for example it was killed with SIGKILL). The job's processes are stopped. |
 
@@ -505,7 +514,8 @@ Every job is watched by its own small supervisor process, which runs in the cgro
 - Stopping or restarting the daemon (`systemctl restart qjob`, `qjob admin down`, an upgrade of the executable) never signals a job. Jobs keep running under `qjob-jobs.service`, their limits stay in force, and queued jobs wait until the next start. Results of jobs that finished in the meantime are collected at the next start.
 - `qjob admin down --kill-jobs`, or stopping `qjob-jobs.service`, terminates all running jobs; they end `failed` with reason `terminated`. A host shutdown does the same.
 - A job cannot prevent its result from being recorded by killing all of its own processes or by running out of memory, because its supervisor is outside its cgroup.
-- If the jobs unit stops while the daemon runs, the daemon exits with an error, and systemd restarts both units. The daemon never silently carries on without limits.
+- If the jobs unit stops while the daemon runs (for example because its resident process died), systemd terminates the running jobs; they are recorded at the next start, `failed` with reason `terminated` (or `lost` when a supervisor was killed before it could write the result). Queued jobs stay queued: before a scheduling pass starts jobs, the daemon checks that the jobs unit can take them. The daemon then exits with an error, and systemd restarts it and, through `Requires=`, the jobs unit; the queued jobs start once both are back. The daemon never silently carries on without limits.
+- The same holds for any failure of the host to start a job's supervisor, such as a state directory that cannot be written or a missing executable: no job is failed for it. The job, and the other jobs that its scheduling pass was about to start, go back to the queue, and the daemon exits with an error at once. A failure that lasts gives a restart loop that loses no job (`journalctl -u qjob` shows the cause).
 
 On start, the daemon compares the database with what is actually running and corrects the difference: a job that the database calls running but whose supervisor is gone is marked `failed` with reason `lost`.
 
@@ -565,7 +575,7 @@ journalctl -u qjob | grep "Skipping job"
 
 ### NUMA-aware placement
 
-At start-up the daemon reads the NUMA topology from sysfs: the nodes and their CPUs, the distances between nodes, the hyper-threads of each physical core, and the node each NVIDIA GPU is attached to (GPUs are numbered in PCI bus order, the same as `CUDA_DEVICE_ORDER=PCI_BUS_ID`). Memory-only nodes (nodes without CPUs) are ignored. The result is shown by `qjob resources` and `GET /resources`. Placement only chooses *which* IDs a job gets; whether a job can start is decided as described above.
+At start-up the daemon reads the NUMA topology from sysfs: the nodes and their CPUs, the distances between nodes, the hyper-threads of each physical core, and the node each NVIDIA GPU is attached to (GPUs are numbered in PCI bus order, the same as `CUDA_DEVICE_ORDER=PCI_BUS_ID`). Memory-only nodes (nodes without CPUs) are kept as nodes without CPUs: they are listed in the per-node table, and they count when deciding whether the host has one node or several, which matters for GPUs whose node is unknown (see the last point below). The result is shown by `qjob resources` and `GET /resources`. Placement only chooses *which* IDs a job gets; whether a job can start is decided as described above.
 
 - **GPU jobs.** Among the candidate blocks, the one that spans the fewest NUMA nodes is taken first, then the one that leaves the fewest CPUs short on its own nodes, then best fit, then a block at the end of a run, then the lowest ID. The CPUs come from the nodes of the assigned GPUs (in proportion to the number of GPUs on each node when a block spans several), then from the nearest other nodes. Locality is a preference only: when the local node has no free CPUs, the job starts with CPUs of another node instead of waiting.
 - **CPU-only jobs.** The CPUs next to free GPUs are kept for GPU jobs where possible: a node that can hold the job without using up the CPUs it reserves for its free GPUs is chosen first.
@@ -627,7 +637,7 @@ curl -H "Authorization: Bearer $(cat ~/.config/qjob/token)" \
 
 `QJOB_DB_POOL_ENABLED` and `QJOB_DB_MAX_OVERFLOW` of the Python version are accepted and ignored: the pool is always used.
 
-The `--env-file` option (default `.env`) loads variables from a file if it exists. Variables already set in the environment win.
+The `--env-file` option (default `.env`) loads variables from a file if it exists. Variables already set in the environment win. How errors in the file are handled, and what reaches jobs, is described under [Command Line Usage](#command-line-usage) and [Runtime Environment](#runtime-environment).
 
 ## Changes from the Python version
 
@@ -646,13 +656,18 @@ The `--env-file` option (default `.env`) loads variables from a file if it exist
 | Job processes | in the scheduler's cgroup; a restart stops them | in `qjob-jobs.service`; a daemon restart does not |
 | Job logs | `<script>.out`, `<script>.err` | `<script>.<job_id>.stdout.log`, `<script>.<job_id>.stderr.log` |
 | `submit` | | warns about scripts and directories in temporary locations |
+| Job names | any text | a name with a control character is refused (422) |
 | `status <id>` | | also shows walltime, assigned CPU and GPU IDs, failure reason and peak memory |
 | `resources` | | shows the memory limit state and a per-NUMA-node table |
 | `dash` | connects to the database at start-up | uses only the API; no database URL needed |
 | Shell completion | typer's options | `qjob completions <shell>` |
-| API errors | JSON `{"detail": ...}` | RFC 9457 `application/problem+json`, with the same `detail` text and status codes |
+| API errors | JSON `{"detail": ...}` | RFC 9457 `application/problem+json`, with the same `detail` text and status codes, except that a missing or malformed `Authorization` header answers `Invalid or missing token.` instead of `Not authenticated` |
+| `PUT /resources` | | refuses values the database cannot store (above 2147483647), `total_gpus` above 1024 and `total_cpus` above 8192 (422); a job's walltime is bounded the same way when no maximum is set |
 | API | | TLS, `/health`, `/openapi.json` (3.1), `/docs` |
-| Environment | | `QJOB_TLS_CERT`, `QJOB_TLS_KEY`, `QJOB_CA_CERT`, `QJOB_STATE_DIR`, `QJOB_JOB_CGROUP` added; `QJOB_DB_POOL_ENABLED`, `QJOB_DB_MAX_OVERFLOW` ignored |
+| Environment | | `QJOB_TLS_CERT`, `QJOB_TLS_KEY`, `QJOB_CA_CERT`, `QJOB_STATE_DIR`, `QJOB_JOB_CGROUP` added; `QJOB_DB_POOL_ENABLED`, `QJOB_DB_MAX_OVERFLOW` ignored; `DATABASE_URL` and the `PG*` connection variables of the daemon no longer reach jobs |
+| Env file of the CLI | exported into the environment (`load_dotenv`) | read but not exported: entries other than `QJOB_*` have no effect on the `qjob` process, so proxy or CA variables for the client (`HTTPS_PROXY`, `SSL_CERT_FILE`, ...) must be set in the real environment. The daemon still passes its env file's entries to jobs |
+| Env file errors | a line that cannot be parsed is skipped with a warning | the same for the default `.env`; a file named with `--env-file` must parse completely (exit code 78 for `admin daemon`) |
+| Env file syntax | python-dotenv | dotenvy: `$NAME` is expanded also without braces (python-dotenv expands only `${NAME}`), and the name ends at the first character that is not a letter or digit (`$MY_VAR` is `$MY` followed by `_VAR`); an unquoted value must not contain spaces; outside single quotes a backslash must start an escape dotenvy knows. Write values that contain `$`, spaces or backslashes in single quotes: dotenvy takes them literally, and so does python-dotenv unless the value contains `${`, `\\` or `\'` |
 | Version | 1.4.0 | 2.0.0 |
 
 ## Performance
