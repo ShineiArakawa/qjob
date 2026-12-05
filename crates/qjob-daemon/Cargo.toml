@@ -14,6 +14,7 @@ problem_details.workspace = true
 qjob-api.workspace = true
 qjob-core.workspace = true
 qjob-db.workspace = true
+qjob-spawn.workspace = true
 qjob-supervisor.workspace = true
 serde.workspace = true
 sha2.workspace = true
@@ -27,6 +28,7 @@ utoipa-scalar.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile.workspace = true
 tower.workspace = true
 
 [lints]

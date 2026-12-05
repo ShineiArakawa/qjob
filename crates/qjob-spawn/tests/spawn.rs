@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
@@ -52,6 +52,22 @@ fn children_of_this_thread() -> String {
 
 fn assert_no_child_left() {
     assert_eq!(children_of_this_thread().trim(), "");
+}
+
+#[test]
+fn piped_stdout_is_readable() {
+    let mut spec = spec("sh", &["-c", "echo hi"]);
+    spec.stdout = Output::Piped;
+    let mut child = spawn(&spec).unwrap();
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(out, "hi\n");
 }
 
 #[test]

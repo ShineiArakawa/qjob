@@ -211,6 +211,27 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_runner.py::TestRunJobEndToEnd::test_job_runs_in_configured_workdir` | `qjob-cli/tests/supervise.rs::runs_in_workdir` | The working directory differs from the script's directory |
 | `tests/test_runner.py::TestRunJobEndToEnd::test_shutdown_active_jobs_terminates_running_process` | `qjob-cli/tests/supervise.rs::terminated_from_outside` | Daemon shutdown leaves jobs running (§7.1); the test asserts that SIGTERM to the supervisor stops the job with reason `terminated` |
 | `tests/test_api.py::TestHealth::test_returns_ok` | `qjob-daemon/tests/foundation.rs::health_returns_ok` |  |
+| `tests/test_runner.py::TestBuildEnv::test_cuda_visible_devices_set_from_gpus` | `qjob-daemon::jobenv::tests::build_env::cuda_visible_devices_set_from_gpus` | Takes the GPU list as a slice instead of the job's JSON column |
+| `tests/test_runner.py::TestBuildEnv::test_cuda_visible_devices_empty_when_no_gpus` | `qjob-daemon::jobenv::tests::build_env::cuda_visible_devices_empty_when_no_gpus` |  |
+| `tests/test_runner.py::TestBuildEnv::test_cuda_device_order_defaults_to_pci_bus_id` | `qjob-daemon::jobenv::tests::build_env::cuda_device_order_defaults_to_pci_bus_id` | The daemon environment is the `base` argument |
+| `tests/test_runner.py::TestBuildEnv::test_cuda_device_order_set_by_the_daemon_is_kept` | `qjob-daemon::jobenv::tests::build_env::cuda_device_order_set_by_the_daemon_is_kept` |  |
+| `tests/test_runner.py::TestBuildEnv::test_qjob_job_id_set` | `qjob-daemon::jobenv::tests::build_env::qjob_metadata_is_set` | One test asserts `QJOB_JOB_ID`, `QJOB_USER` and `QJOB_JOB_NAME` |
+| `tests/test_runner.py::TestBuildEnv::test_qjob_user_set` | `qjob-daemon::jobenv::tests::build_env::qjob_metadata_is_set` | Same test as `test_qjob_job_id_set` |
+| `tests/test_runner.py::TestBuildEnv::test_inherits_existing_env` | `qjob-daemon::jobenv::tests::build_env::inherits_existing_env` |  |
+| `tests/test_runner.py::TestBuildEnv::test_home_is_the_job_user_home` | `qjob-daemon::jobenv::tests::build_env::user_identity_replaces_daemon_identity` | The same test asserts `HOME`, `USER`, `LOGNAME` and `SHELL` against a made-up `UserInfo` |
+| `tests/test_runner.py::TestBuildEnv::test_user_identity_replaces_daemon_identity` | `qjob-daemon::jobenv::tests::build_env::user_identity_replaces_daemon_identity` |  |
+| `tests/test_runner.py::TestBuildEnv::test_path_is_not_inherited_from_the_daemon` | `qjob-daemon::jobenv::tests::build_env::path_is_not_inherited_from_the_daemon` | `build` takes the resolved `PATH` as an argument and sets it |
+| `tests/test_runner.py::TestBuildEnv::test_qjob_job_path_overrides_the_resolved_path` | `qjob-daemon::jobenv::tests::user_path::qjob_job_path_overrides_the_resolved_path` | `QJOB_JOB_PATH` is the `job_path` argument of `JobEnv::new` and is checked through `path_for` |
+| `tests/test_runner.py::TestBuildEnv::test_daemon_only_variables_are_dropped` | `qjob-daemon::jobenv::tests::build_env::daemon_only_variables_are_dropped` | `session_variables_are_stripped` and `qjob_prefix_is_stripped` cover the added names and prefixes |
+| `tests/test_runner.py::TestBuildEnv::test_unknown_user_keeps_the_daemon_environment` | `qjob-daemon::jobenv::tests::lookup::unknown_user_is_an_error` | An unknown user is an error instead of an environment that keeps the daemon's HOME and PATH |
+| `tests/test_runner.py::TestUserPath::test_login_defs_path_is_read` | `qjob-daemon::jobenv::tests::user_path::login_defs_path_is_read` | Reads a fixture file instead of `/etc/login.defs` and asserts the value, including `ENV_SUPATH` for root |
+| `tests/test_runner.py::TestUserPath::test_login_shell_path_matches_the_current_shell` | `qjob-daemon::jobenv::tests::user_path::probe_runs_login_shell_directly` | Python calls `runuser`/`su` when root; the Rust test starts a fake login shell directly (no `runuser`/`su`) and asserts its arguments, environment and working directory |
+| `tests/test_runner.py::TestUserPath::test_user_bin_dirs_are_prepended_when_present` | `qjob-daemon::jobenv::tests::user_path::user_bin_dirs_are_prepended_when_present` |  |
+| `tests/test_runner.py::TestUserPath::test_missing_user_bin_dirs_are_skipped` | `qjob-daemon::jobenv::tests::user_path::missing_user_bin_dirs_are_skipped` |  |
+| `tests/test_runner.py::TestUserPath::test_existing_entries_are_not_duplicated` | `qjob-daemon::jobenv::tests::user_path::existing_entries_are_not_duplicated` |  |
+| `tests/test_runner.py::TestUserPath::test_resolved_path_is_cached_per_user` | `qjob-daemon::jobenv::tests::user_path::probe_runs_login_shell_directly` | The second `path_for` call must not run the fake shell again; `failed_probes_fall_back_and_are_cached_briefly` covers failed probes |
+| `tests/test_runner.py::TestLogPaths::test_stdout_log_is_next_to_script` | `qjob-daemon::jobenv::tests::log_paths::logs_are_next_to_the_script` | One test asserts both names |
+| `tests/test_runner.py::TestLogPaths::test_stderr_log_is_next_to_script` | `qjob-daemon::jobenv::tests::log_paths::logs_are_next_to_the_script` | Same test as `test_stdout_log_is_next_to_script` |
 
 ## Python test counts
 

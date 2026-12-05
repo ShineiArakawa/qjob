@@ -39,6 +39,8 @@ pub enum Output {
     Null,
     /// The parent's descriptor.
     Inherit,
+    /// A pipe whose read end is the matching field of the returned [`Child`].
+    Piped,
     /// Opened in the child after the privilege drop with `O_WRONLY | O_CREAT | O_TRUNC` and
     /// mode 0644 (before the umask).
     File(PathBuf),
@@ -127,6 +129,7 @@ fn install_pre_exec(command: &mut Command, plan: ChildPlan) {
 fn stdio(output: &Output) -> Stdio {
     match output {
         Output::Inherit => Stdio::inherit(),
+        Output::Piped => Stdio::piped(),
         Output::Null | Output::File(_) => Stdio::null(),
     }
 }
@@ -260,7 +263,7 @@ fn cpu_set(cpus: &[u32]) -> io::Result<CpuSet> {
 fn log_path(output: &Output) -> io::Result<Option<CString>> {
     match output {
         Output::File(path) => c_path(path).map(Some),
-        Output::Null | Output::Inherit => Ok(None),
+        Output::Null | Output::Inherit | Output::Piped => Ok(None),
     }
 }
 
