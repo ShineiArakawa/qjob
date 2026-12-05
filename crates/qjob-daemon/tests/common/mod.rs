@@ -1,6 +1,8 @@
 //! Helpers for tests that drive the daemon's router in process.
 #![allow(dead_code)]
 
+pub mod fake_supervisor;
+
 use std::sync::Arc;
 
 use axum::Router;

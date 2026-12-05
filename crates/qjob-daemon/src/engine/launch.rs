@@ -1,0 +1,223 @@
+//! Starting a job's supervisor.
+
+use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+
+use anyhow::Context;
+use jiff::Timestamp;
+use qjob_core::job::{FailReason, JobStatus};
+use qjob_db::{Finalization, JobRow, finalize_job, get_resources};
+use qjob_spawn::{Credentials, Output, SpawnSpec, pidfd_open, spawn};
+use qjob_supervisor::cgroup::SUPERVISOR_GROUP;
+use qjob_supervisor::protocol::{CgroupSpec, JobSpec, LOG_FILE, SPEC_FILE, write_json};
+use tracing::{info, warn};
+
+use super::Engine;
+use crate::jobenv::{FALLBACK_PATH, log_paths, lookup_user};
+
+/// Seconds a job gets between SIGTERM and the kill.
+const TERM_GRACE_SEC: u32 = 10;
+
+impl Engine {
+    /// Starts the supervisor of `job`, which the database already marks running.
+    ///
+    /// A job that cannot be started is recorded as failed (`spawn`); nothing of it is left
+    /// in the state directory.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when such a failure cannot be recorded in the database.
+    pub async fn launch(&mut self, job: &JobRow) -> anyhow::Result<()> {
+        match self.start(job).await {
+            Ok((child, pidfd)) => {
+                info!(job = %job.id, pid = child.id(), "started the supervisor");
+                self.watch(&job.id, pidfd, Some(child));
+                Ok(())
+            }
+            Err(error) => {
+                warn!(job = %job.id, "cannot start the job: {error:#}");
+                let failure = Finalization {
+                    status: JobStatus::Failed,
+                    fail_reason: Some(FailReason::Spawn),
+                    exit_code: None,
+                    finished_at: Timestamp::now(),
+                    peak_mem_mb: None,
+                };
+                finalize_job(&self.deps.pool, &job.id, &failure)
+                    .await
+                    .with_context(|| format!("recording that job {} could not start", job.id))?;
+                self.handle.wake();
+                Ok(())
+            }
+        }
+    }
+
+    async fn start(&self, job: &JobRow) -> anyhow::Result<(Child, OwnedFd)> {
+        let spec = self.job_spec(job).await?;
+        let dir = self.job_dir(&job.id);
+        let command = self.supervisor_command(&dir)?;
+        let jobs = self.deps.state_dir.join("jobs");
+        tokio::task::spawn_blocking(move || start_supervisor(&jobs, &dir, &spec, &command)).await?
+    }
+
+    async fn job_spec(&self, job: &JobRow) -> anyhow::Result<JobSpec> {
+        let mem_limit_mb = self.memory_limited().await?.then_some(job.req_mem_mb);
+        let (user, workdir, (log_stdout, log_stderr)) = {
+            let job = job.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let user = lookup_user(&job.username)?;
+                Ok((user, workdir(&job), logs(&job)))
+            })
+            .await??
+        };
+        let path = self.deps.env.path_for(&user).await;
+        let env = self.deps.env.build(
+            daemon_env(),
+            &user,
+            &path,
+            job.id.as_str(),
+            job.name.as_deref(),
+            &job.assigned_gpus,
+        );
+        Ok(JobSpec {
+            job_id: job.id.to_string(),
+            credentials: self.deps.drop_privileges.then(|| Credentials {
+                uid: user.uid,
+                gid: user.gid,
+                groups: user.groups.clone(),
+            }),
+            script_path: PathBuf::from(&job.script_path),
+            workdir,
+            env,
+            cpus: job.assigned_cpus.clone(),
+            mem_limit_mb,
+            walltime_sec: job.walltime_sec,
+            log_stdout,
+            log_stderr,
+            cgroup: self.deps.cgroup.as_ref().map(|root| CgroupSpec {
+                root: root.path.clone(),
+                cpuset: root.controllers.cpuset,
+                memory: root.controllers.memory,
+            }),
+            term_grace_sec: TERM_GRACE_SEC,
+        })
+    }
+
+    /// Whether jobs get a memory limit: the controller is there and memory is enforced.
+    async fn memory_limited(&self) -> anyhow::Result<bool> {
+        if !self
+            .deps
+            .cgroup
+            .as_ref()
+            .is_some_and(|root| root.controllers.memory)
+        {
+            return Ok(false);
+        }
+        let resources = get_resources(&self.deps.pool)
+            .await
+            .context("reading the resource settings")?;
+        Ok(resources.enforce_mem)
+    }
+
+    /// The supervisor's command line, with `PATH` as its only environment variable.
+    fn supervisor_command(&self, dir: &Path) -> anyhow::Result<SpawnSpec> {
+        let (program, args) = self
+            .deps
+            .supervisor_cmd
+            .split_first()
+            .context("the supervisor command is empty")?;
+        let mut args = args.to_vec();
+        args.push(dir.as_os_str().to_owned());
+        let path = std::env::var_os("PATH").unwrap_or_else(|| FALLBACK_PATH.into());
+        Ok(SpawnSpec {
+            program: program.clone(),
+            args,
+            env: BTreeMap::from([("PATH".into(), path)]),
+            cwd: None,
+            cgroup_procs: self
+                .deps
+                .cgroup
+                .as_ref()
+                .map(|root| root.path.join(SUPERVISOR_GROUP).join("cgroup.procs")),
+            new_session: true,
+            cpu_affinity: None,
+            credentials: None,
+            stdout: Output::Null,
+            stderr: Output::File(dir.join(LOG_FILE)),
+        })
+    }
+}
+
+/// The daemon's environment, without the variables that are not UTF-8.
+fn daemon_env() -> impl Iterator<Item = (String, String)> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+}
+
+/// The submitted working directory, or else the directory of the resolved script.
+fn workdir(job: &JobRow) -> PathBuf {
+    if let Some(dir) = job.workdir.as_deref().filter(|dir| !dir.is_empty()) {
+        return dir.into();
+    }
+    let script = Path::new(&job.script_path);
+    let resolved = script.canonicalize();
+    let parent = resolved.as_deref().unwrap_or(script).parent();
+    parent.map_or_else(
+        || PathBuf::from("/"),
+        |dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()),
+    )
+}
+
+/// The log files named in the row, or else the ones next to the script.
+fn logs(job: &JobRow) -> (PathBuf, PathBuf) {
+    let (stdout, stderr) = log_paths(Path::new(&job.script_path), job.id.as_str());
+    (
+        job.log_stdout.as_ref().map_or(stdout, PathBuf::from),
+        job.log_stderr.as_ref().map_or(stderr, PathBuf::from),
+    )
+}
+
+/// Creates the job directory, writes `spec.json` and starts the supervisor. Blocking.
+///
+/// On failure, a job directory created here is removed again.
+fn start_supervisor(
+    jobs: &Path,
+    dir: &Path,
+    spec: &JobSpec,
+    command: &SpawnSpec,
+) -> anyhow::Result<(Child, OwnedFd)> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(jobs)
+        .with_context(|| format!("creating {}", jobs.display()))?;
+    DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    let started = write_json(dir, SPEC_FILE, spec)
+        .with_context(|| format!("writing {}", dir.join(SPEC_FILE).display()))
+        .and_then(|()| spawn(command).context("starting the supervisor"))
+        .and_then(with_pidfd);
+    if started.is_err() {
+        let _ = fs::remove_dir_all(dir);
+    }
+    started
+}
+
+/// Pairs a just-started supervisor with its pidfd, or kills and reaps it.
+fn with_pidfd(mut child: Child) -> anyhow::Result<(Child, OwnedFd)> {
+    match pidfd_open(child.id()) {
+        Ok(pidfd) => Ok((child, pidfd)),
+        Err(error) => {
+            // Unreaped, so the PID is still this child's.
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error).context("opening a pidfd for the supervisor")
+        }
+    }
+}
