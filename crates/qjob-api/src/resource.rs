@@ -1,0 +1,120 @@
+//! Resource configuration and usage types.
+
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+/// One NUMA node with its devices and free capacity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct NumaNodeResponse {
+    /// Node ID.
+    pub id: u32,
+    /// CPU cores of the node.
+    pub cpus: Vec<u32>,
+    /// GPUs attached to the node.
+    pub gpus: Vec<u32>,
+    /// Free CPU cores on the node.
+    pub free_cpus: u32,
+    /// Free GPUs on the node.
+    pub free_gpus: Vec<u32>,
+}
+
+/// Resource configuration and current usage.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ResourceResponse {
+    /// Configured CPU cores.
+    pub total_cpus: u32,
+    /// Configured GPUs.
+    pub total_gpus: u32,
+    /// Configured memory in megabytes.
+    pub total_mem_mb: u32,
+    /// Walltime ceiling in seconds, if any.
+    pub max_walltime_sec: Option<u32>,
+    /// Configured GPU IDs.
+    pub gpu_ids: Vec<u32>,
+    /// CPU cores held by running jobs.
+    pub used_cpus: u32,
+    /// GPUs held by running jobs.
+    pub used_gpus: u32,
+    /// Memory held by running jobs in megabytes.
+    pub used_mem_mb: u32,
+    /// Free GPU IDs, ascending.
+    #[serde(default)]
+    pub free_gpu_ids: Vec<u32>,
+    /// Longest run of consecutive IDs in `free_gpu_ids`.
+    #[serde(default)]
+    pub max_contiguous_free_gpus: u32,
+    /// Whether memory limits are configured to be enforced.
+    #[serde(default)]
+    pub enforce_mem: bool,
+    /// Whether memory limits are actually in effect.
+    #[serde(default)]
+    pub mem_enforced: bool,
+    /// Per-NUMA-node layout and free capacity.
+    #[serde(default)]
+    pub numa_nodes: Vec<NumaNodeResponse>,
+}
+
+/// Request body of `PUT /resources`; only the fields that are set change.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ResourceUpdateRequest {
+    /// New CPU core count (greater than 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cpus: Option<u32>,
+    /// New GPU count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_gpus: Option<u32>,
+    /// New GPU ID list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_ids: Option<Vec<u32>>,
+    /// New memory in megabytes (greater than 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_mem_mb: Option<u32>,
+    /// New walltime ceiling in seconds (greater than 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_walltime_sec: Option<u32>,
+    /// Enable or disable memory enforcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforce_mem: Option<bool>,
+}
+
+impl ResourceUpdateRequest {
+    /// Checks the request, returning the error message on failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns the message when no field is set, a positive-only field is
+    /// zero, `gpu_ids` has duplicates, or `total_gpus` disagrees with `gpu_ids`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.total_cpus.is_none()
+            && self.total_gpus.is_none()
+            && self.gpu_ids.is_none()
+            && self.total_mem_mb.is_none()
+            && self.max_walltime_sec.is_none()
+        {
+            return Err("At least one of total_cpus, total_gpus, gpu_ids, total_mem_mb, max_walltime_sec must be set.".into());
+        }
+        for (name, value) in [
+            ("total_cpus", self.total_cpus),
+            ("total_mem_mb", self.total_mem_mb),
+            ("max_walltime_sec", self.max_walltime_sec),
+        ] {
+            if value == Some(0) {
+                return Err(format!("{name} must be greater than 0."));
+            }
+        }
+        if let Some(ids) = &self.gpu_ids {
+            let mut sorted = ids.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            if sorted.len() != ids.len() {
+                return Err("gpu_ids must not contain duplicates.".into());
+            }
+        }
+        if let (Some(total), Some(ids)) = (self.total_gpus, &self.gpu_ids)
+            && usize::try_from(total) != Ok(ids.len())
+        {
+            return Err("total_gpus must match the number of gpu_ids when both are set.".into());
+        }
+        Ok(())
+    }
+}

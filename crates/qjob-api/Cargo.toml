@@ -7,3 +7,13 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+qjob-core.workspace = true
+serde.workspace = true
+utoipa.workspace = true
+jiff.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+insta.workspace = true

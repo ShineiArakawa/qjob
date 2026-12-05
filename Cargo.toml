@@ -44,7 +44,7 @@ anyhow = "1.0"
 getrandom = "0.4"
 sha2 = "0.11"
 rstest = "0.29"
-insta = "1.49"
+insta = { version = "1.49", features = ["json"] }
 proptest = "1.12"
 tempfile = "3.27"
 rcgen = "0.14"

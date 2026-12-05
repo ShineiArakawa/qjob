@@ -1,0 +1,32 @@
+---
+source: crates/qjob-api/src/tests.rs
+expression: job
+---
+{
+  "id": "j1",
+  "user": "u",
+  "name": "n",
+  "status": "running",
+  "req_cpus": 4,
+  "req_gpus": 2,
+  "req_mem_mb": 1024,
+  "priority": 50,
+  "submitted_at": "2026-01-02T03:04:05Z",
+  "started_at": "2026-01-02T03:04:06Z",
+  "finished_at": null,
+  "exit_code": 0,
+  "log_stdout": "/l/out",
+  "log_stderr": "/l/err",
+  "workdir": "/w",
+  "walltime_sec": 3600,
+  "assigned_cpus": [
+    0,
+    1
+  ],
+  "assigned_gpus": [
+    0,
+    1
+  ],
+  "fail_reason": "walltime",
+  "peak_mem_mb": 512
+}
