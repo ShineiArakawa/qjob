@@ -73,6 +73,8 @@ CREATE DATABASE qjob OWNER qjob;
 \q
 ```
 
+The database must use the `UTF8` encoding, which is PostgreSQL's default on a system with a UTF-8 locale; check an existing database with `SHOW server_encoding;`.
+
 Put the database URL where every qjob command that touches the database will find it, for example in an env file that only root can read:
 
 ```bash
@@ -688,7 +690,7 @@ The 5 MB target for the supervisor's RSS is **not met**. RSS counts every reside
 | Supervisor, one job running | 6.7 MB | 2.6 MB | 0.8 MB | 0.7 MB |
 | Supervisor, two jobs running | 6.7 MB | 2.0 MB | 0.8 MB | 0.7 MB |
 
-Pss (proportional set size) divides each shared page by the number of processes that map it, so it is the share of the machine's memory that the process accounts for; the Pss of the first supervisor fell from 2.6 to 2.0 MB when a second one started. Private memory (private clean plus private dirty pages) is what is freed when only that process exits, and anonymous memory is its own heap and stack. Each additional running job therefore costs well under 1 MB of memory that no other process shares, plus its share of the common pages.
+Pss (proportional set size) divides each shared page by the number of processes that map it, so it is the share of the machine's memory that the process accounts for; the Pss of the first supervisor fell from 2.6 to 2.0 MB when a second one started. Private memory (private clean plus private dirty pages) is what is freed when only that process exits, and anonymous memory is its own heap and stack. Each additional running job therefore costs under 1 MB of memory that no other process shares, plus its share of the common pages.
 
 Run `cargo build --release && scripts/dev-env.sh scripts/measure.sh` to repeat the measurement. It never touches an installed qjob or port 8000, and removes its database and temporary files when it ends.
 
