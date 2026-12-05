@@ -591,16 +591,25 @@ mod tests {
             waiting("araka", "araka", 4, 1, 4096),
             waiting("suzuki", "suzuki", 1, 0, 4096),
         ];
-        let started_when_held_by = |started_by| {
+        let planned_when_held_by = |started_by| {
             let holders = [holder("held", "araka", 16..20, &[2], 8192, started_by)];
-            started(&plan_scopes(&input(
-                &node, &topology, &all, &holders, &queued,
-            )))
+            plan_scopes(&input(&node, &topology, &all, &holders, &queued))
         };
         // 有効化の前に共有分で起動したジョブ: メモリは共有分に数え、予約の中のジョブを止めない。
-        assert_eq!(started_when_held_by(None), [(id("araka"), Some(1))]);
+        // 番号は予約の中で持ち続けるので、新しいジョブは GPU 2 と CPU 16-19 を避ける。
+        let plan = planned_when_held_by(None);
+        assert_eq!(started(&plan), [(id("araka"), Some(1))]);
+        assert_eq!(plan.starts[0].start.gpus, [3]);
+        assert!(
+            plan.starts[0]
+                .start
+                .cpus
+                .iter()
+                .all(|cpu| (20..32).contains(cpu))
+        );
         // 予約が起動したジョブ: メモリは予約に数える。
-        assert_eq!(started_when_held_by(Some(1)), [(id("suzuki"), None)]);
+        let plan = planned_when_held_by(Some(1));
+        assert_eq!(started(&plan), [(id("suzuki"), None)]);
     }
 
     #[rstest]
@@ -855,6 +864,17 @@ mod tests {
                     };
                     prop_assert!(scoped.start.cpus.iter().all(|cpu| limits.cpu_ids.contains(cpu)));
                     prop_assert!(scoped.start.gpus.iter().all(|gpu| limits.gpu_ids.contains(gpu)));
+                }
+                // Every holder on a scope's IDs is in that scope's plan, so no ID is given twice.
+                let mut cpus_in_use: BTreeSet<u32> = holders.iter().flat_map(|holder| holder.job.cpus.clone()).collect();
+                let mut gpus_in_use: BTreeSet<u32> = holders.iter().flat_map(|holder| holder.job.gpus.clone()).collect();
+                for scoped in &plan.starts {
+                    for &cpu in &scoped.start.cpus {
+                        prop_assert!(cpus_in_use.insert(cpu), "CPU {} given while in use", cpu);
+                    }
+                    for &gpu in &scoped.start.gpus {
+                        prop_assert!(gpus_in_use.insert(gpu), "GPU {} given while in use", gpu);
+                    }
                 }
                 for waiting in &queued {
                     let pending = reservations
