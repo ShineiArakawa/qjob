@@ -92,7 +92,8 @@ fn update(value: serde_json::Value) -> ResourceUpdateRequest {
 fn validate_messages() {
     assert_eq!(
         update(json!({})).validate().unwrap_err(),
-        "At least one of total_cpus, total_gpus, gpu_ids, total_mem_mb, max_walltime_sec must be set."
+        "At least one of total_cpus, total_gpus, gpu_ids, total_mem_mb, max_walltime_sec, \
+         enforce_mem, reservation_mode, reservation_max_gpus, reservation_max_sec must be set."
     );
     assert!(update(json!({"enforce_mem": false})).validate().is_ok());
     assert!(
@@ -302,6 +303,18 @@ fn mode_converts_to_and_from_core() {
     ] {
         assert_eq!(Core::from(api), core);
         assert_eq!(ReservationMode::from(core), api);
+    }
+}
+
+#[test]
+fn wait_reason_converts_from_core() {
+    use qjob_core::scope::WaitReason as Core;
+    for (core, api) in [
+        (Core::ReservationPending, WaitReason::ReservationPending),
+        (Core::ExceedsReservation, WaitReason::ExceedsReservation),
+        (Core::ExceedsShared, WaitReason::ExceedsShared),
+    ] {
+        assert_eq!(WaitReason::from(core), api);
     }
 }
 

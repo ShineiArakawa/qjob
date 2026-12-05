@@ -4,21 +4,27 @@ use std::collections::HashSet;
 
 use axum::extract::State;
 use qjob_api::problem::Problem;
-use qjob_api::reservation::ReservationMode;
+use qjob_api::reservation::SharedPoolResponse;
 use qjob_api::resource::{NumaNodeResponse, ResourceResponse, ResourceUpdateRequest};
 use qjob_core::gpu_blocks::max_contiguous_run;
-use qjob_db::{JobRow, ResourceRow, active_jobs, lock_resources};
+use qjob_core::scope::shared_limits;
+use qjob_core::units::py_repr;
+use qjob_db::{
+    JobRow, ReservationRow, ResourceRow, active_jobs, list_reservations, lock_resources,
+};
 
 use crate::auth::{AdminUser, CurrentUser};
 use crate::error::ApiError;
 use crate::extract::Json;
+use crate::reservations::{core_reservations, holders_among, node_limits};
 use crate::state::{AppState, HostInfo};
 use crate::topology::warn_unknown_cpus;
 
 const NO_MEMORY_CONTROLLER: &str =
     "Memory limits cannot be enforced: the memory cgroup controller is not available.";
 
-/// The resource pool, what the active jobs hold of it, and how it lies on the host's NUMA nodes.
+/// The resource pool, what the active jobs hold of it, how it lies on the host's NUMA nodes, and
+/// the shared pool the `reservations` leave.
 ///
 /// `active` are the running and cancelling jobs. Usage is summed from their requests and
 /// assigned IDs. Memory limits count as enforced only when configured and the host can.
@@ -26,6 +32,7 @@ const NO_MEMORY_CONTROLLER: &str =
 pub fn resource_response(
     row: &ResourceRow,
     active: &[JobRow],
+    reservations: &[ReservationRow],
     host: &HostInfo,
 ) -> ResourceResponse {
     let cpus_in_use: HashSet<u32> = active
@@ -54,7 +61,7 @@ pub fn resource_response(
             let free_cpus = cpus.iter().filter(|c| !cpus_in_use.contains(c)).count();
             NumaNodeResponse {
                 id: node.id,
-                free_cpus: u32::try_from(free_cpus).unwrap_or(u32::MAX),
+                free_cpus: count(free_cpus),
                 free_gpus: node
                     .gpus
                     .iter()
@@ -69,24 +76,75 @@ pub fn resource_response(
 
     ResourceResponse {
         total_cpus: row.total_cpus,
-        total_gpus: u32::try_from(row.gpu_ids.len()).unwrap_or(u32::MAX),
+        total_gpus: count(row.gpu_ids.len()),
         total_mem_mb: row.total_mem_mb,
         max_walltime_sec: row.max_walltime_sec,
         gpu_ids: row.gpu_ids.clone(),
         used_cpus: active.iter().map(|job| job.req_cpus).sum(),
         used_gpus: active.iter().map(|job| job.req_gpus).sum(),
         used_mem_mb: active.iter().map(|job| job.req_mem_mb).sum(),
-        max_contiguous_free_gpus: u32::try_from(max_contiguous_run(free_gpu_ids.iter().copied()))
-            .unwrap_or(u32::MAX),
+        max_contiguous_free_gpus: count(max_contiguous_run(free_gpu_ids.iter().copied())),
         free_gpu_ids,
         enforce_mem: row.enforce_mem,
         mem_enforced: row.enforce_mem && memory_controller(host),
         numa_nodes,
-        reservation_mode: ReservationMode::Admin,
-        reservation_max_gpus: None,
-        reservation_max_sec: None,
-        shared: None,
+        reservation_mode: row.reservation_mode.into(),
+        reservation_max_gpus: row.reservation_max_gpus,
+        reservation_max_sec: row.reservation_max_sec,
+        shared: Some(shared_pool(
+            row,
+            active,
+            reservations,
+            &cpus_in_use,
+            &gpus_in_use,
+        )),
     }
+}
+
+/// The part of the node no reservation holds, pending ones included.
+///
+/// Its IDs count as used whoever holds them; its memory counts the jobs it started, as the
+/// scheduler does.
+fn shared_pool(
+    row: &ResourceRow,
+    active: &[JobRow],
+    reservations: &[ReservationRow],
+    cpus_in_use: &HashSet<u32>,
+    gpus_in_use: &HashSet<u32>,
+) -> SharedPoolResponse {
+    let limits = shared_limits(&node_limits(row), &core_reservations(reservations));
+    let mut gpu_ids = limits.gpu_ids;
+    gpu_ids.sort_unstable();
+    let free_gpu_ids: Vec<u32> = gpu_ids
+        .iter()
+        .copied()
+        .filter(|gpu| !gpus_in_use.contains(gpu))
+        .collect();
+    SharedPoolResponse {
+        cpus: count(limits.cpu_ids.len()),
+        mem_mb: limits.total_mem_mb,
+        used_cpus: count(
+            limits
+                .cpu_ids
+                .iter()
+                .filter(|cpu| cpus_in_use.contains(cpu))
+                .count(),
+        ),
+        used_gpus: count(gpu_ids.len() - free_gpu_ids.len()),
+        used_mem_mb: holders_among(active, reservations)
+            .iter()
+            .filter(|holder| holder.started_by.is_none())
+            .map(|holder| holder.job.mem_mb)
+            .sum(),
+        max_contiguous_free_gpus: count(max_contiguous_run(free_gpu_ids.iter().copied())),
+        gpu_ids,
+        free_gpu_ids,
+    }
+}
+
+/// A count as the API reports it.
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 fn memory_controller(host: &HostInfo) -> bool {
@@ -95,7 +153,8 @@ fn memory_controller(host: &HostInfo) -> bool {
 
 /// Get resource availability
 ///
-/// The configured pool, what running jobs hold of it, and the layout per NUMA node.
+/// The configured pool, what running jobs hold of it, the layout per NUMA node, the reservation
+/// settings and the shared pool the reservations leave.
 #[utoipa::path(
     get,
     path = "/resources",
@@ -112,14 +171,21 @@ pub(super) async fn get_resources(
         .await?;
     let row = qjob_db::get_resources(&mut *tx).await?;
     let active = active_jobs(&mut *tx).await?;
+    let reservations = list_reservations(&mut *tx).await?;
     tx.commit().await?;
-    Ok(Json(resource_response(&row, &active, &state.host)))
+    Ok(Json(resource_response(
+        &row,
+        &active,
+        &reservations,
+        &state.host,
+    )))
 }
 
 /// Update resource limits (admin)
 ///
-/// Only the fields that are set change. `total_gpus` alone makes the GPU IDs `0..total_gpus`.
-/// Enabling memory enforcement is refused when the host has no memory controller.
+/// Only the fields that are set change. `total_gpus` alone makes the GPU IDs `0..total_gpus`; a
+/// reservation limit of 0 removes it. Enabling memory enforcement is refused when the host has no
+/// memory controller, and so is a change that takes IDs or memory a reservation holds.
 #[utoipa::path(
     put,
     path = "/resources",
@@ -130,6 +196,9 @@ pub(super) async fn get_resources(
         (status = BAD_REQUEST, description = "Memory enforcement cannot be enabled on this host.",
          body = Problem, content_type = "application/problem+json"),
         (status = FORBIDDEN, description = "The caller is not an admin.",
+         body = Problem, content_type = "application/problem+json"),
+        (status = CONFLICT, description = "The change would stop managing reserved IDs or leave \
+         less memory than the reservations hold.",
          body = Problem, content_type = "application/problem+json"),
         (status = UNPROCESSABLE_ENTITY, description = "The body is malformed or inconsistent.",
          body = Problem, content_type = "application/problem+json"),
@@ -142,10 +211,11 @@ pub(super) async fn update_resources(
 ) -> Result<Json<ResourceResponse>, ApiError> {
     request.validate().map_err(ApiError::Unprocessable)?;
     let mut tx = state.pool.begin().await?;
-    let mut row = lock_resources(&mut tx).await?;
-    if request.enforce_mem == Some(true) && !row.enforce_mem && !memory_controller(&state.host) {
+    let before = lock_resources(&mut tx).await?;
+    if request.enforce_mem == Some(true) && !before.enforce_mem && !memory_controller(&state.host) {
         return Err(ApiError::BadRequest(NO_MEMORY_CONTROLLER.to_owned()));
     }
+    let mut row = before.clone();
     if let Some(cpus) = request.total_cpus {
         row.total_cpus = cpus;
     }
@@ -164,6 +234,17 @@ pub(super) async fn update_resources(
     if let Some(enforce) = request.enforce_mem {
         row.enforce_mem = enforce;
     }
+    if let Some(mode) = request.reservation_mode {
+        row.reservation_mode = mode.into();
+    }
+    if let Some(gpus) = request.reservation_max_gpus {
+        row.reservation_max_gpus = (gpus > 0).then_some(gpus);
+    }
+    if let Some(sec) = request.reservation_max_sec {
+        row.reservation_max_sec = (sec > 0).then_some(sec);
+    }
+    let reservations = list_reservations(&mut *tx).await?;
+    refuse_taking_reserved(&before, &row, &reservations)?;
     qjob_db::update_resources(&mut tx, &row).await?;
     let active = active_jobs(&mut *tx).await?;
     tx.commit().await?;
@@ -171,7 +252,79 @@ pub(super) async fn update_resources(
         warn_unknown_cpus(&state.host.topology, row.total_cpus);
     }
     state.engine.wake();
-    Ok(Json(resource_response(&row, &active, &state.host)))
+    Ok(Json(resource_response(
+        &row,
+        &active,
+        &reservations,
+        &state.host,
+    )))
+}
+
+/// Refuses going from `before` to `after` when that stops managing an ID one of the
+/// `reservations` holds, or shrinks the memory below what they hold together (design §6.10).
+fn refuse_taking_reserved(
+    before: &ResourceRow,
+    after: &ResourceRow,
+    reservations: &[ReservationRow],
+) -> Result<(), ApiError> {
+    let dropped_cpus = after.total_cpus..before.total_cpus;
+    let held: Vec<String> = reservations
+        .iter()
+        .filter_map(|reservation| {
+            let gpus: Vec<u32> = reservation
+                .gpu_ids
+                .iter()
+                .copied()
+                .filter(|gpu| before.gpu_ids.contains(gpu) && !after.gpu_ids.contains(gpu))
+                .collect();
+            let cpus: Vec<u32> = reservation
+                .cpu_ids
+                .iter()
+                .copied()
+                .filter(|cpu| dropped_cpus.contains(cpu))
+                .collect();
+            let ids: Vec<String> = [("GPU", gpus), ("CPU", cpus)]
+                .into_iter()
+                .filter(|(_, ids)| !ids.is_empty())
+                .map(|(kind, ids)| format!("{kind} IDs {}", id_list(&ids)))
+                .collect();
+            (!ids.is_empty()).then(|| {
+                format!(
+                    "{} of reservation {}",
+                    ids.join(" and "),
+                    py_repr(&reservation.name)
+                )
+            })
+        })
+        .collect();
+    if !held.is_empty() {
+        return Err(ApiError::Conflict(format!(
+            "The change would stop managing reserved IDs: {}. Change or release those \
+             reservations first.",
+            held.join(", ")
+        )));
+    }
+
+    let reserved: u64 = reservations.iter().map(|r| u64::from(r.mem_mb)).sum();
+    if after.total_mem_mb < before.total_mem_mb && u64::from(after.total_mem_mb) < reserved {
+        let each: Vec<String> = reservations
+            .iter()
+            .map(|r| format!("reservation {} {} MB", py_repr(&r.name), r.mem_mb))
+            .collect();
+        return Err(ApiError::Conflict(format!(
+            "The reservations hold {reserved} MB in all, more than total_mem_mb {}: {}. Set \
+             total_mem_mb to at least {reserved}, or shrink or release reservations first.",
+            after.total_mem_mb,
+            each.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// `ids` as `[1, 2, 3]`.
+fn id_list(ids: &[u32]) -> String {
+    let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
+    format!("[{}]", ids.join(", "))
 }
 
 #[cfg(test)]
@@ -254,7 +407,7 @@ mod tests {
             job(JobStatus::Running, &[0, 1], &[1], 1024),
             job(JobStatus::Cancelling, &[2], &[], 512),
         ];
-        let r = resource_response(&row(), &active, &host(two_nodes(), None));
+        let r = resource_response(&row(), &active, &[], &host(two_nodes(), None));
         assert_eq!((r.used_cpus, r.used_gpus, r.used_mem_mb), (3, 1, 1536));
         assert_eq!(r.free_gpu_ids, [0, 2, 3]);
         assert_eq!(r.max_contiguous_free_gpus, 2);
@@ -264,9 +417,31 @@ mod tests {
     }
 
     #[test]
+    fn without_reservations_the_shared_pool_is_the_node() {
+        let active = [
+            job(JobStatus::Running, &[0, 1], &[1], 1024),
+            job(JobStatus::Cancelling, &[2], &[], 512),
+        ];
+        let r = resource_response(&row(), &active, &[], &host(two_nodes(), None));
+        assert_eq!(
+            r.shared,
+            Some(SharedPoolResponse {
+                cpus: r.total_cpus,
+                gpu_ids: vec![0, 1, 2, 3],
+                mem_mb: r.total_mem_mb,
+                used_cpus: r.used_cpus,
+                used_gpus: r.used_gpus,
+                used_mem_mb: r.used_mem_mb,
+                free_gpu_ids: r.free_gpu_ids.clone(),
+                max_contiguous_free_gpus: r.max_contiguous_free_gpus,
+            })
+        );
+    }
+
+    #[test]
     fn numa_nodes_report_devices_and_free_capacity() {
         let active = [job(JobStatus::Running, &[0, 2], &[1, 2], 1)];
-        let r = resource_response(&row(), &active, &host(two_nodes(), None));
+        let r = resource_response(&row(), &active, &[], &host(two_nodes(), None));
         let [a, b] = r.numa_nodes.as_slice() else {
             panic!("two nodes")
         };
@@ -281,7 +456,7 @@ mod tests {
         let mut small = row();
         small.total_cpus = 3;
         small.gpu_ids = vec![0, 2];
-        let r = resource_response(&small, &[], &host(two_nodes(), None));
+        let r = resource_response(&small, &[], &[], &host(two_nodes(), None));
         assert_eq!(r.numa_nodes[0].cpus, [0, 1]);
         assert_eq!(r.numa_nodes[1].cpus, [2]);
         assert_eq!(r.numa_nodes[0].gpus, [0]);
@@ -291,14 +466,14 @@ mod tests {
     #[test]
     fn enforcement_needs_the_setting_and_the_controller() {
         let on = |memory| {
-            resource_response(&row(), &[], &host(Topology::flat(4, &[0]), memory)).mem_enforced
+            resource_response(&row(), &[], &[], &host(Topology::flat(4, &[0]), memory)).mem_enforced
         };
         assert!(!on(None));
         assert!(!on(Some(false)));
         assert!(on(Some(true)));
         let mut off = row();
         off.enforce_mem = false;
-        let r = resource_response(&off, &[], &host(Topology::flat(4, &[0]), Some(true)));
+        let r = resource_response(&off, &[], &[], &host(Topology::flat(4, &[0]), Some(true)));
         assert!(!r.enforce_mem && !r.mem_enforced);
     }
 }

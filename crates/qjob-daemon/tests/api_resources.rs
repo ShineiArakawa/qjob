@@ -4,7 +4,7 @@ mod common;
 
 use axum::http::header::CACHE_CONTROL;
 use axum::http::{Method, StatusCode};
-use common::engine_setup::current_user;
+use common::engine_setup::{current_user, reservation};
 use common::logs::Logs;
 use common::{TestApp, assert_problem, default_host};
 use jiff::Timestamp;
@@ -13,7 +13,7 @@ use qjob_core::topology::{NumaNode, Topology};
 use qjob_daemon::auth::hash_token;
 use qjob_daemon::engine::Event;
 use qjob_daemon::state::HostInfo;
-use qjob_db::{NewJob, insert_job, mark_running, user_for_token_hash};
+use qjob_db::{NewJob, NewReservation, insert_job, mark_running, user_for_token_hash};
 use qjob_supervisor::cgroup::Controllers;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -47,6 +47,18 @@ async fn admin_get(app: &mut TestApp) -> Value {
 
 /// Starts a job of alice that holds the given IDs (the requests match them) in `status`.
 async fn hold(pool: &PgPool, status: &str, cpus: &[u32], gpus: &[u32], mem_mb: u32) -> JobId {
+    hold_in(pool, None, status, cpus, gpus, mem_mb).await
+}
+
+/// [`hold`] for a job that `reservation` started, or the shared pool for `None`.
+async fn hold_in(
+    pool: &PgPool,
+    reservation: Option<i64>,
+    status: &str,
+    cpus: &[u32],
+    gpus: &[u32],
+    mem_mb: u32,
+) -> JobId {
     qjob_db::migrate(pool).await.unwrap();
     let id = JobId::generate();
     let job = NewJob {
@@ -66,7 +78,7 @@ async fn hold(pool: &PgPool, status: &str, cpus: &[u32], gpus: &[u32], mem_mb: u
     insert_job(pool, &job).await.unwrap();
     let mut tx = pool.begin().await.unwrap();
     assert!(
-        mark_running(&mut tx, &id, cpus, gpus, Timestamp::now(), None)
+        mark_running(&mut tx, &id, cpus, gpus, Timestamp::now(), reservation)
             .await
             .unwrap()
     );
@@ -470,7 +482,8 @@ async fn put_rejects_invalid_bodies_with_422(pool: PgPool) {
     let cases = [
         (
             json!({}),
-            "At least one of total_cpus, total_gpus, gpu_ids, total_mem_mb, max_walltime_sec must be set.",
+            "At least one of total_cpus, total_gpus, gpu_ids, total_mem_mb, max_walltime_sec, \
+             enforce_mem, reservation_mode, reservation_max_gpus, reservation_max_sec must be set.",
         ),
         (
             json!({ "total_cpus": 0 }),
@@ -585,6 +598,267 @@ async fn update_wakes_the_engine(pool: PgPool) {
     let (status, ..) = admin_put(&mut app, json!({ "total_cpus": 2 })).await;
     assert_eq!(status, StatusCode::OK);
     assert!(matches!(app.events.try_recv(), Ok(Event::Wake)));
+}
+
+// Reservations
+
+/// Inserts the pending reservation `night` of bob on GPU 1, CPUs 8–9 and 2048 MB, `edit`ed.
+async fn night(pool: &PgPool, edit: impl FnOnce(&mut NewReservation)) {
+    reservation(pool, |r| {
+        r.name = "night".into();
+        r.owner = "bob".into();
+        r.members = vec!["bob".into()];
+        r.gpu_ids = vec![1];
+        r.cpu_ids = vec![8, 9];
+        r.mem_mb = 2048;
+        r.active = false;
+        edit(r);
+    })
+    .await;
+}
+
+fn settings(body: &Value) -> (Value, Value, Value) {
+    (
+        body["reservation_mode"].clone(),
+        body["reservation_max_gpus"].clone(),
+        body["reservation_max_sec"].clone(),
+    )
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_shared_pool_excludes_reserved_ids_and_memory(pool: PgPool) {
+    let mut app = TestApp::new(pool.clone()).await;
+    let (status, _, body) = admin_put(
+        &mut app,
+        json!({ "total_cpus": 16, "gpu_ids": [0, 1, 2, 3, 4, 5], "total_mem_mb": 16384 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // `lab` holds GPUs 2–3, CPUs 4–7 and 4096 MB; the pending `night` GPU 5, CPUs 8–9, 2048 MB.
+    let lab = reservation(&pool, |_| {}).await;
+    night(&pool, |r| r.gpu_ids = vec![5]).await;
+    hold(&pool, "running", &[0, 1], &[0], 1024).await;
+    // Started in the shared pool before `lab` became active, on its IDs.
+    hold(&pool, "cancelling", &[5], &[3], 256).await;
+    hold_in(&pool, Some(lab.id), "running", &[4], &[2], 512).await;
+
+    let body = admin_get(&mut app).await;
+    // The fields of before still describe the whole node.
+    assert_eq!(body["total_cpus"], 16);
+    assert_eq!(body["gpu_ids"], json!([0, 1, 2, 3, 4, 5]));
+    assert_eq!(body["total_mem_mb"], 16384);
+    assert_eq!(
+        (
+            body["used_cpus"].clone(),
+            body["used_gpus"].clone(),
+            body["used_mem_mb"].clone()
+        ),
+        (json!(4), json!(3), json!(1792))
+    );
+    assert_eq!(body["free_gpu_ids"], json!([1, 4, 5]));
+    assert_eq!(body["max_contiguous_free_gpus"], 2);
+    // The shared pool: what no reservation holds, pending ones included. Its IDs count whoever
+    // holds them; its memory counts the jobs it started.
+    assert_eq!(
+        body["shared"],
+        json!({
+            "cpus": 10,
+            "gpu_ids": [0, 1, 4],
+            "mem_mb": 10240,
+            "used_cpus": 2,
+            "used_gpus": 1,
+            "used_mem_mb": 1280,
+            "free_gpu_ids": [1, 4],
+            "max_contiguous_free_gpus": 1,
+        })
+    );
+}
+
+/// Review Focus 2: a reservation may take every GPU, CPU and megabyte.
+#[sqlx::test(migrations = false)]
+async fn a_fully_reserved_node_reports_an_empty_shared_pool(pool: PgPool) {
+    let mut app = TestApp::new(pool.clone()).await;
+    let (status, _, body) = admin_put(
+        &mut app,
+        json!({ "total_cpus": 4, "gpu_ids": [0, 1], "total_mem_mb": 4096 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    reservation(&pool, |r| {
+        r.gpu_ids = vec![0, 1];
+        r.cpu_ids = vec![0, 1, 2, 3];
+        r.mem_mb = 4096;
+    })
+    .await;
+    let token = app.alice.clone();
+    let (status, _, body) = get(&mut app, &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["shared"],
+        json!({
+            "cpus": 0,
+            "gpu_ids": [],
+            "mem_mb": 0,
+            "used_cpus": 0,
+            "used_gpus": 0,
+            "used_mem_mb": 0,
+            "free_gpu_ids": [],
+            "max_contiguous_free_gpus": 0,
+        })
+    );
+    assert_eq!(body["free_gpu_ids"], json!([0, 1]));
+    assert_eq!(body["total_cpus"], 4);
+}
+
+#[sqlx::test(migrations = false)]
+async fn admins_set_the_mode_and_the_limits(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    assert_eq!(
+        settings(&admin_get(&mut app).await),
+        (json!("admin"), Value::Null, Value::Null)
+    );
+
+    let (status, _, body) = admin_put(&mut app, json!({ "reservation_mode": "self" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settings(&body), (json!("self"), Value::Null, Value::Null));
+    let (status, _, body) = admin_put(
+        &mut app,
+        json!({ "reservation_max_gpus": 2, "reservation_max_sec": 86400 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settings(&body), (json!("self"), json!(2), json!(86400)));
+    assert_eq!(
+        settings(&admin_get(&mut app).await),
+        (json!("self"), json!(2), json!(86400))
+    );
+
+    // 0 removes a limit.
+    let (status, _, body) = admin_put(&mut app, json!({ "reservation_max_gpus": 0 })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settings(&body), (json!("self"), Value::Null, json!(86400)));
+    let (status, _, body) = admin_put(
+        &mut app,
+        json!({ "reservation_max_sec": 0, "reservation_mode": "admin" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        settings(&admin_get(&mut app).await),
+        (json!("admin"), Value::Null, Value::Null)
+    );
+
+    let token = app.alice.clone();
+    let (status, headers, body) =
+        put(&mut app, &token, json!({ "reservation_mode": "self" })).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "Admin privileges required.",
+    );
+    assert_eq!(admin_get(&mut app).await["reservation_mode"], "admin");
+}
+
+/// Asserts that each body is refused with 409 and its detail, and that nothing woke the engine.
+async fn assert_conflicts(app: &mut TestApp, cases: &[(Value, &str)]) {
+    drain_events(app);
+    for (body, detail) in cases {
+        let (status, headers, reply) = admin_put(app, body.clone()).await;
+        assert_problem(status, &headers, &reply, StatusCode::CONFLICT, detail);
+    }
+    assert!(
+        app.events.try_recv().is_err(),
+        "a refused update wakes nobody"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn removing_a_reserved_gpu_is_a_conflict(pool: PgPool) {
+    let mut app = TestApp::new(pool.clone()).await;
+    let (status, _, body) = admin_put(
+        &mut app,
+        json!({ "total_cpus": 16, "gpu_ids": [0, 1, 2, 3], "total_mem_mb": 8192 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    reservation(&pool, |_| {}).await;
+    night(&pool, |_| {}).await;
+    assert_conflicts(
+        &mut app,
+        &[
+            (
+                json!({ "gpu_ids": [0, 1, 2] }),
+                "The change would stop managing reserved IDs: GPU IDs [3] of reservation 'lab'. \
+                 Change or release those reservations first.",
+            ),
+            (
+                json!({ "total_gpus": 1 }),
+                "The change would stop managing reserved IDs: GPU IDs [2, 3] of reservation \
+                 'lab', GPU IDs [1] of reservation 'night'. Change or release those reservations \
+                 first.",
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(admin_get(&mut app).await["gpu_ids"], json!([0, 1, 2, 3]));
+
+    // A GPU no reservation holds may go.
+    let (status, _, body) = admin_put(&mut app, json!({ "gpu_ids": [3, 2, 1, 7] })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["gpu_ids"], json!([3, 2, 1, 7]));
+}
+
+#[sqlx::test(migrations = false)]
+async fn shrinking_cpus_or_memory_under_the_reservations_is_a_conflict(pool: PgPool) {
+    let mut app = TestApp::new(pool.clone()).await;
+    let (status, _, body) = admin_put(
+        &mut app,
+        json!({ "total_cpus": 16, "gpu_ids": [0, 1, 2, 3], "total_mem_mb": 8192 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    reservation(&pool, |_| {}).await;
+    night(&pool, |_| {}).await;
+    assert_conflicts(
+        &mut app,
+        &[
+            (
+                json!({ "total_cpus": 9 }),
+                "The change would stop managing reserved IDs: CPU IDs [9] of reservation 'night'. \
+                 Change or release those reservations first.",
+            ),
+            (
+                json!({ "total_cpus": 6, "gpu_ids": [0, 1] }),
+                "The change would stop managing reserved IDs: GPU IDs [2, 3] and CPU IDs [6, 7] of \
+                 reservation 'lab', CPU IDs [8, 9] of reservation 'night'. Change or release those \
+                 reservations first.",
+            ),
+            (
+                json!({ "total_mem_mb": 6143 }),
+                "The reservations hold 6144 MB in all, more than total_mem_mb 6143: reservation \
+                 'lab' 4096 MB, reservation 'night' 2048 MB. Set total_mem_mb to at least 6144, or \
+                 shrink or release reservations first.",
+            ),
+        ],
+    )
+    .await;
+    let body = admin_get(&mut app).await;
+    assert_eq!(
+        (body["total_cpus"].clone(), body["total_mem_mb"].clone()),
+        (json!(16), json!(8192))
+    );
+
+    // Down to what the reservations hold is fine.
+    let (status, _, body) =
+        admin_put(&mut app, json!({ "total_cpus": 10, "total_mem_mb": 6144 })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (body["total_cpus"].clone(), body["total_mem_mb"].clone()),
+        (json!(10), json!(6144))
+    );
+    assert_eq!(body["shared"]["mem_mb"], 0);
 }
 
 // POST /auth/token

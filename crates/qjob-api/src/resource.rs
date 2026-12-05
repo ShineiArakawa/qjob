@@ -111,10 +111,9 @@ impl ResourceUpdateRequest {
     ///
     /// # Errors
     ///
-    /// Returns the message when no field is set (`enforce_mem` and the reservation settings count), a positive-only field is
-    /// zero, a field is above its bound ([`MAX_CPUS`], [`MAX_GPUS`] also for the length of
-    /// `gpu_ids`, else what the database stores), `gpu_ids` has duplicates, or `total_gpus`
-    /// disagrees with `gpu_ids`.
+    /// Returns the message when no field is set, a positive-only field is zero, a field is above
+    /// its bound ([`MAX_CPUS`], [`MAX_GPUS`] also for the length of `gpu_ids`, else what the
+    /// database stores), `gpu_ids` has duplicates, or `total_gpus` disagrees with `gpu_ids`.
     pub fn validate(&self) -> Result<(), String> {
         if self.total_cpus.is_none()
             && self.total_gpus.is_none()
@@ -126,7 +125,12 @@ impl ResourceUpdateRequest {
             && self.reservation_max_gpus.is_none()
             && self.reservation_max_sec.is_none()
         {
-            return Err("At least one of total_cpus, total_gpus, gpu_ids, total_mem_mb, max_walltime_sec must be set.".into());
+            return Err(
+                "At least one of total_cpus, total_gpus, gpu_ids, total_mem_mb, \
+                 max_walltime_sec, enforce_mem, reservation_mode, reservation_max_gpus, \
+                 reservation_max_sec must be set."
+                    .into(),
+            );
         }
         for (name, value) in [
             ("total_cpus", self.total_cpus),

@@ -2,6 +2,7 @@
 
 use jiff::Timestamp;
 use qjob_core::reservation as core;
+use qjob_core::scope;
 use qjob_core::units::DB_INT_MAX;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -58,6 +59,16 @@ pub enum WaitReason {
     ExceedsReservation,
     /// It asks for more than the shared pool holds.
     ExceedsShared,
+}
+
+impl From<scope::WaitReason> for WaitReason {
+    fn from(reason: scope::WaitReason) -> Self {
+        match reason {
+            scope::WaitReason::ReservationPending => Self::ReservationPending,
+            scope::WaitReason::ExceedsReservation => Self::ExceedsReservation,
+            scope::WaitReason::ExceedsShared => Self::ExceedsShared,
+        }
+    }
 }
 
 /// A running job that keeps a pending reservation from activating.

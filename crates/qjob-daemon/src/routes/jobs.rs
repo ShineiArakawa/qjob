@@ -13,12 +13,15 @@ use qjob_api::problem::Problem;
 use qjob_core::directive::{DirectiveError, Directives, parse_text};
 use qjob_core::gpu_blocks::max_contiguous_run;
 use qjob_core::job::{JobId, JobStatus};
+use qjob_core::reservation::Reservation;
+use qjob_core::schedule::{Limits, QueuedJob};
+use qjob_core::scope::{reservation_limits, wait_reason};
 use qjob_core::units::{DB_INT_MAX, py_repr};
 use qjob_db::{
-    JobFilter, JobRow, JobSort, NewJob, ResourceRow, get_job, get_resources, insert_job, list_jobs,
-    lock_job, mark_cancelled_queued, mark_cancelling,
+    JobFilter, JobRow, JobSort, NewJob, ReservationRow, get_job, get_resources, insert_job,
+    list_jobs, list_reservations, lock_job, mark_cancelled_queued, mark_cancelling,
 };
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use super::support::{account_uid, blocking};
 use crate::auth::CurrentUser;
@@ -27,6 +30,7 @@ use crate::extract::{Json, Path, Query};
 use crate::inspect::{InspectError, Inspection, Inspector, Script, WorkdirFault};
 use crate::jobenv::lookup_user;
 use crate::logs::{LogError, read_tail};
+use crate::reservations::{core_reservations, node_limits};
 use crate::state::AppState;
 
 /// Primary-key collisions tolerated before giving up; a fresh ID is drawn each time.
@@ -40,7 +44,8 @@ fn not_found(id: &str) -> ApiError {
 /// Submit a job
 ///
 /// Reads the script on the server as the caller, parses its `#QJOB` lines, applies `overrides`
-/// on top and queues the job as the caller.
+/// on top and queues the job as the caller. The request must fit the caller's reservation, or
+/// for a caller in none, the node.
 #[utoipa::path(
     post,
     path = "/jobs",
@@ -54,7 +59,8 @@ fn not_found(id: &str) -> ApiError {
          or the caller may not reach it.",
          body = Problem, content_type = "application/problem+json"),
         (status = UNPROCESSABLE_ENTITY,
-         description = "A directive is malformed or the request exceeds the configured resources.",
+         description = "A directive is malformed or the request exceeds the configured resources \
+         (for a member of a reservation, the reservation).",
          body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -82,8 +88,15 @@ pub(super) async fn submit_job(
         refuse_control_characters("Job name", name)?;
     }
     refuse_control_characters("Script path", &script.to_string_lossy())?;
-    let resources = get_resources(&state.pool).await?;
-    fit_to_resources(&mut directives, &resources)?;
+    let scopes = Scopes::read(&mut *state.pool.acquire().await?).await?;
+    match scopes.home(&user.name) {
+        Some((row, reservation)) => fit_to_limits(
+            &mut directives,
+            &reservation_limits(&scopes.node, reservation),
+            Some(&row.name),
+        ),
+        None => fit_to_limits(&mut directives, &scopes.node, None),
+    }?;
 
     let workdir = match (inspection.workdir, given_workdir) {
         (Some(Ok(dir)), _) => dir,
@@ -122,7 +135,7 @@ pub(super) async fn submit_job(
     };
     let row = insert_with_fresh_id(&state.pool, new).await?;
     state.engine.wake();
-    Ok((StatusCode::CREATED, Json(job_response(&row))))
+    Ok((StatusCode::CREATED, Json(scopes.response(&row))))
 }
 
 /// Looks at the script and the working directory as `user` sees them; `~` in the working
@@ -148,45 +161,54 @@ async fn inspect(
     })
 }
 
-/// Refuses a request beyond the configured resources; a job without a walltime gets the
-/// configured maximum.
-fn fit_to_resources(directives: &mut Directives, resources: &ResourceRow) -> Result<(), ApiError> {
+/// Refuses a request beyond `limits`, the node's or those of `reservation`, which the message
+/// then names; a job without a walltime gets the configured maximum.
+fn fit_to_limits(
+    directives: &mut Directives,
+    limits: &Limits,
+    reservation: Option<&str>,
+) -> Result<(), ApiError> {
+    let within = reservation.map_or_else(String::new, |name| {
+        format!(" in reservation {}", py_repr(name))
+    });
     let too_big = |detail: String| Err(ApiError::Unprocessable(detail));
-    if directives.cpus < 1 || directives.cpus > resources.total_cpus {
+    let cpus = limits.cpu_ids.len();
+    if directives.cpus < 1 || directives.cpus as usize > cpus {
         return too_big(format!(
-            "Requested CPU count {} is out of bounds (1\u{2013}{}).",
-            directives.cpus, resources.total_cpus
+            "Requested CPU count {} is out of bounds (1\u{2013}{cpus}){within}.",
+            directives.cpus
         ));
     }
-    let total_gpus = resources.gpu_ids.len();
+    let total_gpus = limits.gpu_ids.len();
     if directives.gpus as usize > total_gpus {
         return too_big(format!(
-            "Requested GPU count {} is out of bounds (0\u{2013}{total_gpus}).",
+            "Requested GPU count {} is out of bounds (0\u{2013}{total_gpus}){within}.",
             directives.gpus
         ));
     }
-    let max_block = max_contiguous_run(resources.gpu_ids.iter().copied());
+    let max_block = max_contiguous_run(limits.gpu_ids.iter().copied());
     if directives.gpus as usize > max_block {
-        let mut sorted = resources.gpu_ids.clone();
+        let mut sorted = limits.gpu_ids.clone();
         sorted.sort_unstable();
         let ids: Vec<String> = sorted.iter().map(u32::to_string).collect();
         return too_big(format!(
             "Requested GPU count {} exceeds the largest block of consecutive GPU IDs ({max_block}) \
-             among the managed GPU IDs [{}]. Multi-GPU jobs are placed on consecutive GPU IDs only.",
+             among the managed GPU IDs [{}]{within}. Multi-GPU jobs are placed on consecutive GPU \
+             IDs only.",
             directives.gpus,
             ids.join(", ")
         ));
     }
-    if directives.mem_mb < 1 || directives.mem_mb > resources.total_mem_mb {
+    if directives.mem_mb < 1 || directives.mem_mb > limits.total_mem_mb {
         return too_big(format!(
-            "Requested memory {} MB is out of bounds (1\u{2013}{} MB).",
-            directives.mem_mb, resources.total_mem_mb
+            "Requested memory {} MB is out of bounds (1\u{2013}{} MB){within}.",
+            directives.mem_mb, limits.total_mem_mb
         ));
     }
     // Without a configured maximum, the database's bound applies.
-    let max = resources.max_walltime_sec.unwrap_or(DB_INT_MAX);
+    let max = limits.max_walltime_sec.unwrap_or(DB_INT_MAX);
     match directives.walltime_sec {
-        None => directives.walltime_sec = resources.max_walltime_sec,
+        None => directives.walltime_sec = limits.max_walltime_sec,
         Some(asked) if asked > max => {
             return too_big(format!(
                 "Requested walltime {asked}s exceeds the maximum allowed {max}s."
@@ -323,8 +345,9 @@ pub(super) async fn list(
         offset,
     };
     let (rows, total) = list_jobs(&state.pool, &filter).await?;
+    let scopes = Scopes::read(&mut *state.pool.acquire().await?).await?;
     Ok(Json(JobListResponse {
-        jobs: rows.iter().map(job_response).collect(),
+        jobs: rows.iter().map(|row| scopes.response(row)).collect(),
         total: u64::try_from(total).unwrap_or_default(),
         limit: query.limit,
         offset: query.offset,
@@ -356,7 +379,9 @@ pub(super) async fn get(
     _user: CurrentUser,
     Path(job_id): Path<String>,
 ) -> Result<Json<JobResponse>, ApiError> {
-    Ok(Json(job_response(&find(&state.pool, &job_id).await?)))
+    let job = find(&state.pool, &job_id).await?;
+    let scopes = Scopes::read(&mut *state.pool.acquire().await?).await?;
+    Ok(Json(scopes.response(&job)))
 }
 
 /// Cancel a job
@@ -412,13 +437,14 @@ pub(super) async fn cancel_job(
             py_repr(row.status.as_str())
         )));
     }
+    let scopes = Scopes::read(&mut tx).await?;
     tx.commit().await?;
     if queued {
         state.engine.wake();
     } else {
         state.engine.cancel(id);
     }
-    Ok(Json(job_response(&row)))
+    Ok(Json(scopes.response(&row)))
 }
 
 /// Get a job's log
@@ -519,31 +545,87 @@ async fn read_log(path: String, username: String, max_bytes: u64) -> Result<Stri
     .await?
 }
 
-/// The API representation of a job row.
-fn job_response(row: &JobRow) -> JobResponse {
-    JobResponse {
-        id: row.id.to_string(),
-        user: row.username.clone(),
-        name: row.name.clone(),
-        status: row.status,
-        req_cpus: row.req_cpus,
-        req_gpus: row.req_gpus,
-        req_mem_mb: row.req_mem_mb,
-        priority: row.priority,
-        submitted_at: Some(row.submitted_at),
-        started_at: row.started_at,
-        finished_at: row.finished_at,
-        exit_code: row.exit_code,
-        log_stdout: row.log_stdout.clone(),
-        log_stderr: row.log_stderr.clone(),
-        workdir: row.workdir.clone(),
+/// The node and its reservations, read once per request to check and describe jobs.
+struct Scopes {
+    node: Limits,
+    rows: Vec<ReservationRow>,
+    /// `rows` as the core sees them, in the same order.
+    reservations: Vec<Reservation>,
+}
+
+impl Scopes {
+    async fn read(conn: &mut PgConnection) -> Result<Self, ApiError> {
+        let resources = get_resources(&mut *conn).await?;
+        let rows = list_reservations(&mut *conn).await?;
+        Ok(Self {
+            node: node_limits(&resources),
+            reservations: core_reservations(&rows),
+            rows,
+        })
+    }
+
+    /// The reservation `user` is a member of.
+    fn home(&self, user: &str) -> Option<(&ReservationRow, &Reservation)> {
+        self.rows
+            .iter()
+            .zip(&self.reservations)
+            .find(|(_, reservation)| reservation.members.contains(user))
+    }
+
+    /// The API representation of a job row.
+    ///
+    /// A queued job belongs to its user's reservation and may say why it waits; any other job
+    /// names the reservation that started it, while that exists.
+    fn response(&self, row: &JobRow) -> JobResponse {
+        let (reservation, wait_reason) = if row.status == JobStatus::Queued {
+            let reason = wait_reason(&queued(row), &row.username, &self.node, &self.reservations);
+            (
+                self.home(&row.username).map(|(home, _)| home.name.clone()),
+                reason.map(Into::into),
+            )
+        } else {
+            let started_by = row
+                .reservation_id
+                .and_then(|id| self.rows.iter().find(|r| r.id == id));
+            (started_by.map(|r| r.name.clone()), None)
+        };
+        JobResponse {
+            id: row.id.to_string(),
+            user: row.username.clone(),
+            name: row.name.clone(),
+            status: row.status,
+            req_cpus: row.req_cpus,
+            req_gpus: row.req_gpus,
+            req_mem_mb: row.req_mem_mb,
+            priority: row.priority,
+            submitted_at: Some(row.submitted_at),
+            started_at: row.started_at,
+            finished_at: row.finished_at,
+            exit_code: row.exit_code,
+            log_stdout: row.log_stdout.clone(),
+            log_stderr: row.log_stderr.clone(),
+            workdir: row.workdir.clone(),
+            walltime_sec: row.walltime_sec,
+            assigned_cpus: row.assigned_cpus.clone(),
+            assigned_gpus: row.assigned_gpus.clone(),
+            fail_reason: row.fail_reason,
+            peak_mem_mb: row.peak_mem_mb,
+            script_path: Some(row.script_path.clone()),
+            reservation,
+            wait_reason,
+        }
+    }
+}
+
+/// A queued job as the scheduler sees it.
+fn queued(row: &JobRow) -> QueuedJob {
+    QueuedJob {
+        id: row.id.clone(),
+        cpus: row.req_cpus,
+        gpus: row.req_gpus,
+        mem_mb: row.req_mem_mb,
         walltime_sec: row.walltime_sec,
-        assigned_cpus: row.assigned_cpus.clone(),
-        assigned_gpus: row.assigned_gpus.clone(),
-        fail_reason: row.fail_reason,
-        peak_mem_mb: row.peak_mem_mb,
-        script_path: Some(row.script_path.clone()),
-        reservation: None,
-        wait_reason: None,
+        priority: row.priority,
+        submitted_at: row.submitted_at,
     }
 }
