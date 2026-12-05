@@ -13,7 +13,7 @@ pub mod submit;
 
 use std::fmt::Display;
 use std::future::Future;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, BufRead, ErrorKind, Write};
 use std::process::ExitCode;
 
 use qjob_client::{Client, ClientConfig, ClientError};
@@ -112,6 +112,21 @@ pub fn print_out(text: &str) -> Outcome {
 pub fn println_styled(line: impl Display) -> Outcome {
     let mut out = anstream::stdout().lock();
     quiet_pipe(writeln!(out, "{line}").and_then(|()| out.flush()))
+}
+
+/// Asks `question` with ` [y/N] ` on stdout and reads the answer from stdin; only `y` or
+/// `yes` is a yes.
+pub fn confirm(question: &str) -> Result<bool, Failure> {
+    print_out(&format!("{question} [y/N] "))?;
+    let mut answer = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut answer)
+        .map_err(Failure::msg)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 /// Turns a write result into an outcome: a closed pipe is no failure.

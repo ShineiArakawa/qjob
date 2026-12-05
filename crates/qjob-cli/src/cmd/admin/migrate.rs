@@ -1,13 +1,11 @@
 //! `qjob admin migrate`.
 
-use std::io::{self, BufRead};
-
 use qjob_db::{
     SchedulerLock, SchemaStatus, can_create_schema, legacy_tables_present, migrate, schema_status,
 };
 use sqlx::PgPool;
 
-use super::super::{Failure, Outcome, block_on, print_out, println_out, println_styled};
+use super::super::{Failure, Outcome, block_on, confirm, println_out, println_styled};
 use super::{connect, db_url};
 use crate::cli::MigrateArgs;
 use crate::env::Env;
@@ -55,7 +53,7 @@ async fn migrate_database(url: &str, args: &MigrateArgs) -> Outcome {
     }
 
     if !pending.is_empty() {
-        if !args.yes && !confirmed()? {
+        if !args.yes && !confirm("Apply these migrations?")? {
             return Err(Failure::Message("Aborted. Nothing was changed.".into()));
         }
         apply(url, &pool).await?;
@@ -72,20 +70,6 @@ async fn migrate_database(url: &str, args: &MigrateArgs) -> Outcome {
         )?;
     }
     Ok(())
-}
-
-/// Asks on stdout and reads the answer from stdin; only `y` or `yes` is a yes.
-fn confirmed() -> Result<bool, Failure> {
-    print_out("Apply these migrations? [y/N] ")?;
-    let mut answer = String::new();
-    io::stdin()
-        .lock()
-        .read_line(&mut answer)
-        .map_err(Failure::msg)?;
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
 }
 
 /// Applies the migrations while holding the scheduler's lock.

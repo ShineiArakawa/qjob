@@ -1,7 +1,5 @@
 //! `qjob reservation`.
 
-use std::io::{self, BufRead};
-
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use qjob_api::reservation::{
@@ -12,7 +10,7 @@ use qjob_core::units::py_repr;
 
 use super::admin::resources::{parse_gpu_ids, parse_mem};
 use super::{
-    Failure, Outcome, api_message, block_on, client, print_out, println_out, println_styled,
+    Failure, Outcome, api_message, block_on, client, confirm, println_out, println_styled,
 };
 use crate::cli::{DeadlineArgs, ReservationCommand, ReservationCreateArgs, ReservationUpdateArgs};
 use crate::env::Env;
@@ -168,7 +166,7 @@ async fn update(
 async fn leave(client: &Client, yes: bool) -> Outcome {
     let (me, reservation) = mine(client).await?;
     let name = reservation.name;
-    if !yes && !confirmed(&format!("Leave reservation {}?", py_repr(&name)))? {
+    if !yes && !confirm(&format!("Leave reservation {}?", py_repr(&name)))? {
         return Err(aborted());
     }
     let request = ReservationUpdateRequest {
@@ -191,7 +189,7 @@ async fn release(client: &Client, name: Option<&str>, yes: bool) -> Outcome {
         Some(name) => name.to_owned(),
         None => mine(client).await?.1.name,
     };
-    if !yes && !confirmed(&format!("Release reservation {}?", py_repr(&name)))? {
+    if !yes && !confirm(&format!("Release reservation {}?", py_repr(&name)))? {
         return Err(aborted());
     }
     if !client
@@ -233,20 +231,6 @@ fn print_result(verb: &str, reservation: &ReservationResponse) -> Outcome {
         shown(&reservation.name)
     ))?;
     println_out(&reservation_detail(reservation))
-}
-
-/// Asks on stdout and reads the answer from stdin; only `y` or `yes` is a yes.
-fn confirmed(question: &str) -> Result<bool, Failure> {
-    print_out(&format!("{question} [y/N] "))?;
-    let mut answer = String::new();
-    io::stdin()
-        .lock()
-        .read_line(&mut answer)
-        .map_err(Failure::msg)?;
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
 }
 
 fn aborted() -> Failure {
