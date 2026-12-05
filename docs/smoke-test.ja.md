@@ -2,18 +2,18 @@
 
 English: [smoke-test.md](smoke-test.md)
 
-実機で root 権限を必要とする確認の手順です。対象は、権限降格、`cpuset`、システムユニット、再起動、保持プロセスが死んだあとの復旧、logind、SSH ログアウトです。開発環境には root 権限がないため、これらは自動テストでは確かめられません。各ステップに、コピーして実行するコマンドと、期待される結果を示します。
+実機で root 権限を必要とする確認の手順です。対象は、権限降格、`cpuset`、システムユニット、再起動、保持プロセスが死んだあとの復旧、2 人のユーザーの間の予約、logind、SSH ログアウトです。開発環境には root 権限がないため、これらは自動テストでは確かめられません。各ステップに、コピーして実行するコマンドと、期待される結果を示します。
 
 > **警告: この手順の大部分はシステムを変更します。**
 >
 > - **パート A**(ステップ 1–3)は、何もインストールせず、何も変更しません。インストール済みのサービスとそのユニット、本番のデータベースにも触れません。ただし、次のものを起動・作成します。root でテストを実行するコンテナ(ステップ 1)、ホスト上で root として実行するテスト一式(ステップ 2)、cgroup を委譲したシステムの一時ユニット `qjob-smoke-cgroup.service` と、テストが作成して削除する `qjob-test-jobs-root-*` という名前のユニット(ステップ 3)、専用のデータベースを持ち、テスト用データベースを作成・削除する使い捨ての PostgreSQL ロールです。テストは root とユーザー `nobody` のプロセスを起動します。ホストが空いているときに実行してください。
-> - **パート B**(ステップ 4–14)は、systemd のユニットをインストールし、systemd-logind のドロップインを書き込み、サービスを起動・停止し、制限を設定します。**Python 版のユニット(`qjob-server.service`、`qjob-scheduler.service`)が存在する間は、`qjob admin install` は実行を拒否します。そして、`qjob admin uninstall` はそれらのユニットを削除します。したがって、Python 版が稼働しているホストでパート B を実行すると、本番の qjob の運用が止まります。また、Python 版のスケジューラを停止すると、実行中のジョブは終了させられます。** パート B は、計画した保守時間の中で、実行中のジョブも待機中のジョブもないときにだけ実施してください。実施する前に、末尾の「Python 版への切り戻し」を読んでください。
+> - **パート B**(ステップ 4–15)は、systemd のユニットをインストールし、systemd-logind のドロップインを書き込み、サービスを起動・停止し、制限を設定します。**Python 版のユニット(`qjob-server.service`、`qjob-scheduler.service`)が存在する間は、`qjob admin install` は実行を拒否します。そして、`qjob admin uninstall` はそれらのユニットを削除します。したがって、Python 版が稼働しているホストでパート B を実行すると、本番の qjob の運用が止まります。また、Python 版のスケジューラを停止すると、実行中のジョブは終了させられます。** パート B は、計画した保守時間の中で、実行中のジョブも待機中のジョブもないときにだけ実施してください。実施する前に、末尾の「Python 版への切り戻し」を読んでください。
 > - パート B では、本番のデータに触れないよう、ステップが許す限りテスト用データベースとテスト用ポート(8100)を使います。ただし、ユニット、logind のドロップイン、cgroup はシステム全体に効くもので、本番と切り離せません。
-> - ステップ 5–13 には 2 つ目の端末が必要です。ステップ 5 以降は、自分のシェルとテスト用アカウントのシェルを並べて開いておきます(ステップ 11 では両方を使います)。ステップ 13 には、テスト用アカウントとしてホストに SSH でログインできることが必要です。ステップ 14 で、パート B がインストールしたものを削除します。
+> - ステップ 5–14 には 2 つ目の端末が必要です。ステップ 5 以降は、自分のシェルとテスト用アカウントのシェルを並べて開いておきます(ステップ 11 と 12 では両方を使います)。ステップ 12 には、2 つ目のテスト用アカウントのシェルのために、3 つ目の端末が必要です。ステップ 14 には、テスト用アカウントとしてホストに SSH でログインできることが必要です。ステップ 15 で、パート B がインストールしたものを削除します。
 
-前提条件: `jq`、`curl`、`docker`(ステップ 1 だけ)、`systemd-run`、`busctl`、`loginctl`、`pgrep`、`ssh`(ステップ 13 用。テスト用アカウントへの自分の公開鍵は、アカウントを作成したあと、ステップ 4 でインストールします)、`sudo`、Rust ツールチェーン、`sudo -u postgres` で `psql` を実行できる PostgreSQL。
+前提条件: `jq`、`curl`、`docker`(ステップ 1 だけ)、`systemd-run`、`busctl`、`loginctl`、`pgrep`、`ssh`(ステップ 14 用。テスト用アカウントへの自分の公開鍵は、アカウントを作成したあと、ステップ 4 でインストールします)、`sudo`、Rust ツールチェーン、`sudo -u postgres` で `psql` を実行できる PostgreSQL。
 
-以下での約束事: `qjobsmoke` は**ステップ 4 で作成する専用のテスト用アカウント**です(実在の利用者ではありません。ステップ 5 でこのアカウントのトークンファイルを上書きするためです)。このアカウントでジョブを投入します。`/srv/qjob` は永続的なディレクトリ(`/tmp` ではない)、`qjob_smoke` はテスト用データベース、`QJOB` はテスト対象の実行ファイルです。
+以下での約束事: `qjobsmoke` は**ステップ 4 で作成する専用のテスト用アカウント**です(実在の利用者ではありません。ステップ 5 でこのアカウントのトークンファイルを上書きするためです)。このアカウントでジョブを投入します。`qjobsmoke2` は、同じときに作成する 2 つ目のテスト用アカウントで、ステップ 12 の予約に使います。`/srv/qjob` は永続的なディレクトリ(`/tmp` ではない)、`qjob_smoke` はテスト用データベース、`QJOB` はテスト対象の実行ファイルです。
 
 ```bash
 cd /path/to/qjob                      # Rust 版のチェックアウト
@@ -122,19 +122,20 @@ unset DATABASE_URL KEEP
 
 ### 4. テスト用データベースとマイグレーション
 
-まず、専用のテスト用アカウントを作成します(その名前がすでに使われていれば、確認で止まります)。次に、テスト用データベースと、そのための env ファイルを作成します。デーモンがこのファイルを読むので、`QJOB_ADMIN_USERS` にはこのテストの管理者を指定します。
+まず、専用のテスト用アカウントを 2 つ作成します(どちらかの名前がすでに使われていれば、確認で止まります)。次に、テスト用データベースと、そのための env ファイルを作成します。デーモンがこのファイルを読むので、`QJOB_ADMIN_USERS` にはこのテストの管理者を指定します。
 
 ```bash
-if id qjobsmoke >/dev/null 2>&1; then
-  echo "STOP: the account qjobsmoke already exists; do not continue (step 14 would remove it). Choose another name everywhere." >&2
+if id qjobsmoke >/dev/null 2>&1 || id qjobsmoke2 >/dev/null 2>&1; then
+  echo "STOP: the account qjobsmoke or qjobsmoke2 already exists; do not continue (step 15 would remove it). Choose other names everywhere." >&2
 else
   sudo useradd -m -s /bin/bash -c qjob-smoke-test-account qjobsmoke && echo "created qjobsmoke"
+  sudo useradd -m -s /bin/bash -c qjob-smoke-test-account qjobsmoke2 && echo "created qjobsmoke2"
 fi
 ```
 
-`STOP` と表示された場合は、ここで中止し、これ以降のコマンドを一切実行しないでください。そうでなければ、`created qjobsmoke` と表示されています。アカウントのコメント欄が、この手順で作成したことを示す印になります。ステップ 14 では、この印のあるアカウントだけを削除します。
+`STOP` と表示された場合は、ここで中止し、これ以降のコマンドを一切実行しないでください。そうでなければ、`created qjobsmoke` と `created qjobsmoke2` が表示されています。アカウントのコメント欄が、この手順で作成したことを示す印になります。ステップ 15 では、この印のあるアカウントだけを削除します。
 
-ステップ 13 の SSH ログインに使うため、ここでこのアカウントに自分の SSH 公開鍵をインストールします(`/path/to/your_key.pub` は、このホスト上にある自分の公開鍵ファイルに置き換えます)。ステップ 14 と同じく、この印のあるアカウントにだけインストールします。
+ステップ 14 の SSH ログインに使うため、ここで qjobsmoke に自分の SSH 公開鍵をインストールします(`/path/to/your_key.pub` は、このホスト上にある自分の公開鍵ファイルに置き換えます)。ステップ 15 と同じく、この印のあるアカウントにだけインストールします。
 
 ```bash
 if getent passwd qjobsmoke | grep -q ':qjob-smoke-test-account:'; then
@@ -149,9 +150,9 @@ fi
 
 ```bash
 if sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'qjob_smoke' UNION ALL SELECT 1 FROM pg_database WHERE datname = 'qjob_smoke'" | grep -q 1; then
-  echo "STOP: a PostgreSQL role or database qjob_smoke already exists; do not continue (step 14 would drop it)." >&2
+  echo "STOP: a PostgreSQL role or database qjob_smoke already exists; do not continue (step 15 would drop it)." >&2
 elif sudo test -e /srv/qjob/smoke -o -e /srv/qjob/smoke.env; then
-  echo "STOP: /srv/qjob/smoke or /srv/qjob/smoke.env already exists; do not continue (step 14 would remove it)." >&2
+  echo "STOP: /srv/qjob/smoke or /srv/qjob/smoke.env already exists; do not continue (step 15 would remove it)." >&2
 else
   sudo -u postgres psql -v ON_ERROR_STOP=1 \
     -c "CREATE ROLE qjob_smoke LOGIN PASSWORD 'smokepass'" \
@@ -161,7 +162,7 @@ else
 fi
 ```
 
-`STOP` と表示された場合は、ここで中止し、これ以降のコマンドを一切実行しないでください。そうでなければ、`created qjob_smoke` と表示されています。ロールとデータベースに付けたコメントは、この手順で作成したことを示す印です。ステップ 14 では、この印のあるものだけを削除します。`/srv/qjob` がすでにあれば、そのまま使います(パーミッションは変更しません)。
+`STOP` と表示された場合は、ここで中止し、これ以降のコマンドを一切実行しないでください。そうでなければ、`created qjob_smoke` と表示されています。ロールとデータベースに付けたコメントは、この手順で作成したことを示す印です。ステップ 15 では、この印のあるものだけを削除します。`/srv/qjob` がすでにあれば、そのまま使います(パーミッションは変更しません)。
 
 ```bash
 sudo mkdir -p /srv/qjob
@@ -413,7 +414,98 @@ $QJOB dash --refresh 1        # 自分のシェルから sudo kill -TERM <pid> �
 
 期待される結果: ダッシュボードには、ヘッダ、`Resources`/`Statistics`、`Running`、`Queued`、`Recently Completed`、フッタが表示され、毎秒更新されます。3 つのどの場合も、端末は正常な状態でシェルのプロンプトに戻ります(`stty -a` に `echo` と `icanon` が出ます)。どれか 1 つでも、終了後に端末が壊れていれば失敗です。`reset` を実行し、そのことを報告してください。
 
-### 12. logind
+### 12. 予約がほかのユーザーのジョブを待ち、そのあとメンバーのジョブを受け持つ
+
+このステップには 2 人のユーザーが登場します。このテストの管理者である qjobsmoke が GPU でジョブを動かし、一般のユーザーである qjobsmoke2 が、`self` モードでその GPU を予約します。予約は、そのジョブを待ち、ジョブが終わると有効になり、qjobsmoke2 のジョブを予約の GPU と CPU だけで動かし、期限が来ると、そのジョブを止めずに自分で終わらなければなりません。GPU ID は 2 つあれば足ります(ステップ 5 の `--gpus 2`)。確かめるのは `CUDA_VISIBLE_DEVICES` とジョブの `cpuset` だけなので、実際の GPU でなくてもかまいません。
+
+自分のシェルで、qjobsmoke2 にトークンとディレクトリを用意します。
+
+```bash
+sudo "$QJOB" --env-file /srv/qjob/smoke.env admin create-token qjobsmoke2
+sudo install -d -m 0755 -o qjobsmoke2 -g "$(id -gn qjobsmoke2)" /srv/qjob/smoke/other
+```
+
+期待される結果: `Token for qjobsmoke2: ...` と、qjobsmoke2 の `~/.config/qjob/token` を保存先とする `Token saved to` の行が表示されます。
+
+テスト用アカウントのシェルで、上限付きで利用者が予約できるようにし、GPU を 10 分間使うジョブを起動します。
+
+```bash
+$QJOB admin set-resources --reservation-mode self --reservation-max-gpus 1 --reservation-max-time 1h
+printf '#!/usr/bin/env bash\n#QJOB --name hold --gpus 1 --cpus 2 --mem 256M --walltime 00:10:00\nsleep 600\n' > hold.sh
+$QJOB submit hold.sh
+HOLD=<id>
+$QJOB status $HOLD
+```
+
+期待される結果: `set-resources` は `Resources updated.` を表示します。`hold` は `running` です。その `GPUs` 行(`GPUs         : 1 (IDs g)`)の GPU ID と、CPU ID を控えます。
+
+3 つ目の端末で qjobsmoke2 のシェルを開き、このステップの終わりまで開いたままにします。`G` に控えた GPU ID `g` を設定し、上限で拒否される要求を 3 つと、許される要求を 1 つ試します。
+
+```bash
+sudo -u qjobsmoke2 -H bash --login
+export QJOB_API_URL=http://127.0.0.1:8100
+export QJOB=/usr/local/bin/qjob
+cd /srv/qjob/smoke/other
+G=<g>
+$QJOB reservation create --gpus 2 --for 10m
+$QJOB reservation create --gpu-ids $G --for 2h
+$QJOB reservation create --gpu-ids $G --forever
+$QJOB reservation create --gpu-ids $G --for 3m
+```
+
+期待される結果: 最初の 3 つは終了ステータス 1 で終わり、それぞれ `error: Requested GPU count 2 exceeds the limit of 1 per reservation.`、`error: Requested duration 7200 s exceeds the limit of 3600 s per reservation.`、`error: Only administrators may make a reservation without end.` を表示します。4 つ目は `Created reservation qjobsmoke2` と予約の内容を表示します。内容は、`Status       : pending`、`GPUs         : g (1 in use, free: —)`、GPU `g` の分け前の CPU(NUMA ノードが 1 つのホストで `--cpus 8 --gpus 2` なら 4 つ)、`Until        : 3m after ready`、`Waiting for  :` 行、`Estimate     : ready by` 行です。`Waiting for  :` 行は、qjobsmoke のジョブ `hold` と、その GPU `g`、その CPU のうち予約に入っているものを示し、`ends by` にジョブの起動の 10 分後を示します。`Estimate     : ready by` も同じ時刻です。
+
+引き続き qjobsmoke2 のシェルで、予約にジョブを投入します。
+
+```bash
+cat > rsv.sh <<'EOF'
+#!/usr/bin/env bash
+#QJOB --name rsv --gpus 1 --cpus 1 --mem 256M --walltime 00:10:00
+echo "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
+echo "cpuset: $(cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/cpuset.cpus.effective)"
+sleep 400
+EOF
+$QJOB submit rsv.sh
+RSV=<id>
+sleep 5
+$QJOB status $RSV
+$QJOB reservation list
+```
+
+期待される結果: `submit` は、`Submitted job <id>` の下に `Reservation: qjobsmoke2 (pending, ready by <time> at the latest)` を表示します。もう一方の GPU は空いていますが、ジョブは `queued` のままです。`status` には `Reservation  : qjobsmoke2` と `Waiting      : reservation is pending` が表示されます。一覧には予約が `pending` で表示され、その下に `waiting for job <hold の ID> (qjobsmoke): GPU g, ...` と `ready by <time> at the latest` が表示されます。
+
+テスト用アカウントのシェルで、GPU を使っているジョブを終わらせます。
+
+```bash
+$QJOB cancel $HOLD
+sleep 10
+$QJOB resources
+```
+
+期待される結果: `resources` の最後に `SCOPE` の表が表示されます。表には、`shared` 行(もう一方の GPU と、予約されていない CPU)と、`qjobsmoke2` 行(GPU `g` とその CPU。使用中は `GPU 1/1`)があります。
+
+qjobsmoke2 のシェルで、次を実行します。
+
+```bash
+$QJOB reservation show
+$QJOB status $RSV
+$QJOB log $RSV
+```
+
+期待される結果: `show` は、`Status       : active` と、キャンセルの数秒後の `Activated` の時刻と、その 3 分後の `Until` を表示します。ジョブは `running` で、`GPUs         : 1 (IDs g)` と表示され、`CPUs` 行には予約の CPU のうちの 1 つが表示されます。ログには、`CUDA_VISIBLE_DEVICES=g` と、ちょうどその CPU を示す `cpuset:` 行が出ます。
+
+引き続き qjobsmoke2 のシェルで、予約が終わるまで待ちます。
+
+```bash
+sleep 200
+$QJOB reservation list
+$QJOB status $RSV
+$QJOB cancel $RSV
+```
+
+期待される結果: `No reservations.` と表示されます。ジョブは、キャンセルするまで `running` のままです(予約の終了は、そのジョブを止めません)。自分のシェルで `sudo journalctl -u qjob --since "15 min ago" --no-pager | grep reservation` を実行すると、`qjobsmoke2` について `created the reservation`、`activated the reservation: ...`、`removed the reservation: its deadline has passed` が表示されます。この 15 分間のジャーナルに `ERROR` 行はありません。最後に、qjobsmoke2 のシェルで `exit` を実行して抜けます。`exit` は、必ずその端末でだけ実行してください。
+
+### 13. logind
 
 自分のシェルで、次を実行します。
 
@@ -425,7 +517,7 @@ sudo journalctl -u qjob --since "10 min ago" --no-pager | grep -i RemoveIPC || e
 
 期待される結果: `b false` と表示されます。ファイルには `[Login]` と `RemoveIPC=no` があります。ジャーナルに `RemoveIPC` の警告はありません(実効値がまだ `yes` だと、デーモンは起動時に警告を出します)。
 
-### 13. 投入者がログアウトしてもジョブが生き残る
+### 14. 投入者がログアウトしてもジョブが生き残る
 
 このステップでは、「ログアウトすると一時ディレクトリのファイルが消え、ジョブが止まる」という現象を再現します。SSH によるログインが必要で、qjobsmoke のほかのセッションがあってはいけません。`loginctl list-sessions` と `who` で確かめ、qjobsmoke の端末、`tmux` と `screen` のセッションを閉じてください。`sudo -u qjobsmoke` で開いたシェルはログインセッションに数えられませんが、これも閉じてください。
 
@@ -454,11 +546,11 @@ export QJOB_API_URL=http://127.0.0.1:8100
 /usr/local/bin/qjob log <id>
 ```
 
-期待される結果: `Status       : done`、`Exit code    : 0` で、ログは `written by the job` です。ジョブが `cat: ... No such file or directory` で失敗した場合は、最後のセッションが終わったときに logind がファイルを削除しています。ステップ 12 と `loginctl show-session` を確かめてください。
+期待される結果: `Status       : done`、`Exit code    : 0` で、ログは `written by the job` です。ジョブが `cat: ... No such file or directory` で失敗した場合は、最後のセッションが終わったときに logind がファイルを削除しています。ステップ 13 と `loginctl show-session` を確かめてください。
 
-### 14. 後片付け
+### 15. 後片付け
 
-テスト用アカウントのシェルがまだ開いている場合だけ(ステップ 13 で閉じるよう求めています)、そのシェルで `exit` を実行して抜けます。`exit` は必ずそのシェルで実行し、自分のシェルでは決して実行しないでください。自分のシェルには `$QJOB` が設定されています。続いて、自分のシェルで、`QJOB` がテスト対象の実行ファイルを指していることを確認します。
+テスト用アカウントのシェルがまだ開いている場合だけ(ステップ 14 で閉じるよう求めています)、そのシェルで `exit` を実行して抜けます。`exit` は必ずそのシェルで実行し、自分のシェルでは決して実行しないでください。自分のシェルには `$QJOB` が設定されています。続いて、自分のシェルで、`QJOB` がテスト対象の実行ファイルを指していることを確認します。
 
 ```bash
 if [ -x "${QJOB:-}" ] && "$QJOB" --version | grep -q '^qjob 2\.'; then
@@ -500,21 +592,23 @@ fi
 最後に、テスト用アカウントを削除します。アカウントのプロセスが動いている間は `userdel` が失敗するので、先に自分のシェルで確かめます。
 
 ```bash
-pgrep -u qjobsmoke -l || echo "no process of qjobsmoke"
+pgrep -u qjobsmoke,qjobsmoke2 -l || echo "no process of qjobsmoke or qjobsmoke2"
 ```
 
-期待される結果: `no process of qjobsmoke` と表示されます。プロセスが表示された場合(シェル、SSH セッション、最後のログアウトのあとも数秒残るこのアカウントの `systemd --user`)は、それらを閉じるか、`sudo pkill -KILL -u qjobsmoke` で終了させてから、もう一度確かめます。そのうえで、自分のシェルで次を実行します。
+期待される結果: `no process of qjobsmoke or qjobsmoke2` と表示されます。プロセスが表示された場合(シェル、SSH セッション、最後のログアウトのあとも数秒残るアカウントの `systemd --user`)は、それらを閉じるか、`sudo pkill -KILL -u qjobsmoke,qjobsmoke2` で終了させてから、もう一度確かめます。そのうえで、自分のシェルで次を実行します。
 
 ```bash
-if getent passwd qjobsmoke | grep -q ':qjob-smoke-test-account:'; then
-  sudo userdel -r qjobsmoke
-else
-  echo "qjobsmoke was not created by step 4 of this procedure: not removed" >&2
-fi
-id qjobsmoke
+for account in qjobsmoke qjobsmoke2; do
+  if getent passwd "$account" | grep -q ':qjob-smoke-test-account:'; then
+    sudo userdel -r "$account"
+  else
+    echo "$account was not created by step 4 of this procedure: not removed" >&2
+  fi
+done
+id qjobsmoke; id qjobsmoke2
 ```
 
-期待される結果: `id: 'qjobsmoke': no such user` と表示されます(終了ステータス 1)。アカウントとそのホームディレクトリは削除されています。
+期待される結果: `id: 'qjobsmoke': no such user` と `id: 'qjobsmoke2': no such user` が表示されます(終了ステータス 1)。アカウントとそのホームディレクトリは削除されています。
 
 ---
 
@@ -522,8 +616,8 @@ id qjobsmoke
 
 パート B は Python 版のユニットを置き換えます。テストが失敗し、本番を元に戻す必要がある場合は、次のようにします。
 
-1. `sudo "$QJOB" admin uninstall --yes` を実行します(ステップ 14)。
-2. **Python 版**の実行ファイルで、そのユニットを入れ直します。ユニットにその実行ファイルのパスが書き込まれるよう、フルパスで指定します。Python 版の README のとおり、`sudo /path/to/python/qjob admin install --svc-env-file /absolute/path/to/.env` と `sudo /path/to/python/qjob admin up` を実行します。Python 版のテーブルは一度も変更されていない(Rust 版は `qjob` スキーマの中で動く)ので、データを復元する必要はありません。また、テストではアカウント `qjobsmoke`(`userdel -r` で削除される)だけを使ったので、実在の利用者のトークンファイル `~/.config/qjob/token` は上書きされていません(代わりに実在のアカウントを使った場合は、バックアップしておいたそのアカウントのトークンファイルを戻すか、Python 版の `api_tokens` テーブルにあるそのアカウントの行を削除し、Python 版の `create-token` で新しいトークンを発行してください)。Python 版のサービスを停止した時点で実行中だったジョブは失われています。
+1. `sudo "$QJOB" admin uninstall --yes` を実行します(ステップ 15)。
+2. **Python 版**の実行ファイルで、そのユニットを入れ直します。ユニットにその実行ファイルのパスが書き込まれるよう、フルパスで指定します。Python 版の README のとおり、`sudo /path/to/python/qjob admin install --svc-env-file /absolute/path/to/.env` と `sudo /path/to/python/qjob admin up` を実行します。Python 版のテーブルは一度も変更されていない(Rust 版は `qjob` スキーマの中で動く)ので、データを復元する必要はありません。また、テストではアカウント `qjobsmoke` と `qjobsmoke2`(`userdel -r` で削除される)だけを使ったので、実在の利用者のトークンファイル `~/.config/qjob/token` は上書きされていません(代わりに実在のアカウントを使った場合は、バックアップしておいたそのアカウントのトークンファイルを戻すか、Python 版の `api_tokens` テーブルにあるそのアカウントの行を削除し、Python 版の `create-token` で新しいトークンを発行してください)。Python 版のサービスを停止した時点で実行中だったジョブは失われています。
 
 ## 結果の記録
 

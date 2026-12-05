@@ -5,7 +5,8 @@ description: >
   inference or generation, long evaluations, any `python` / `uv run` command that
   touches CUDA — on a host where the `qjob` scheduler is installed. Also use when the
   user mentions qjob, a job queue, submitting / queueing / scheduling a run, checking
-  job status or logs, cancelling a job, or asks how much GPU / CPU / memory is free.
+  job status or logs, cancelling a job, reserving GPUs, or asks how much GPU / CPU /
+  memory is free.
   Consult it before starting such a command directly in the shell.
 ---
 
@@ -27,7 +28,11 @@ Once per session, before relying on anything below:
 ```bash
 command -v qjob && qjob --version   # 2.x prints "qjob 2.<minor>.<patch>", e.g. "qjob 2.0.0"
 qjob resources     # TOTAL / USED / FREE; free GPU IDs; memory limit; max walltime
+qjob reservation list   # who has reserved which GPUs until when; "No reservations." if none
 ```
+
+Run `qjob reservation list` again before each submission that needs GPUs: reservations
+change where a job may run (see *Reservations*).
 
 `qjob 1.x.y` is the older Python version, which this file does not describe: there
 `--mem` is not enforced, jobs have no `Fail reason` or `Peak memory`, and stopping or
@@ -59,8 +64,9 @@ medium-length work benefits:
 
 Skip qjob for short CPU-only work: unit tests, analysis scripts, plotting, `--help`,
 `nvidia-smi`. A sub-minute GPU smoke test may run directly only when `qjob resources`
-shows **every** GPU free and `qjob status --all-users --state queued` shows nobody
-waiting; otherwise submit it with `--priority high` and a short `--walltime`.
+shows **every** GPU free, `qjob reservation list` shows `No reservations.`, and
+`qjob status --all-users --state queued` shows nobody waiting; otherwise submit it with
+`--priority high` and a short `--walltime`.
 
 ## Workflow
 
@@ -165,6 +171,34 @@ the kill, checkpoint periodically. A SIGTERM handler helps only if all of these 
 overtakes a fresh `normal` (50) after 6 hours. Use `high` to slip a short job into a
 long queue, not as a default.
 
+## Reservations
+
+A reservation sets GPU IDs, CPU IDs, and memory aside for its members until a deadline.
+The members' jobs run only inside it; everyone else's jobs run only in the rest, the
+*shared pool*. `qjob reservation list` shows `NAME OWNER MEMBERS STATE GPUS CPUS MEM
+UNTIL`, one reservation per line; `qjob reservation show [NAME]` shows one in detail
+(without `NAME`: the one you belong to).
+
+- **You are a member** (your user name is in `MEMBERS`): every job you submit goes into
+  that reservation, with no way to opt out, and must fit it: its CPU count, its longest
+  run of consecutive GPU IDs, its memory. A job that does not is rejected at submit
+  (`… is out of bounds (…) in reservation '<name>'.`). While the reservation is
+  `pending` (waiting for other users' jobs on its IDs to end), your jobs wait even if
+  other GPUs are free.
+- **You are not a member**: size the request for the shared pool, the `shared` row of the
+  `SCOPE` table that `qjob resources` adds when reservations exist. The first table of
+  `qjob resources` covers the whole node, so a GPU it lists as free may be reserved.
+  A job bigger than the shared pool is accepted but waits until a reservation ends.
+- **Never start GPU work directly on a reserved GPU** that is not yours.
+- **Create, change, or release a reservation only when the user asks for it.** It takes
+  GPUs away from everyone else until its deadline. Then: `qjob reservation create --gpus N
+  --for 1d` (or `--gpu-ids 2,3`; `--until 2026-12-12T18:00` is local time; `--for` counts
+  from when it becomes active), `qjob reservation update`, `qjob reservation release`.
+  Here a bare `--mem` number is **megabytes**. Depending on the host's settings, only
+  admins may create one; other users are limited in GPUs and duration and get at most
+  their GPUs' share of CPUs and memory. `release` and `leave` ask for confirmation;
+  pass `--yes` only once the user has confirmed.
+
 ## Waiting without blocking
 
 Never sit in a foreground polling loop. Two patterns:
@@ -210,7 +244,8 @@ qjob cancel <id> [<id> ...]        # queued: dropped; running: SIGTERM, all kill
 ```
 
 Lists show `ID USER NAME STATUS CPU GPU PRI SCRIPT` (`PRI` is the base priority, `SCRIPT`
-the script's absolute path), newest first unless `--sort` says otherwise. Times are
+the script's absolute path; an `RSV` column with the reservation comes before `SCRIPT`
+when a listed job belongs to one), newest first unless `--sort` says otherwise. Times are
 printed in UTC (`2026-05-01 12:00:00+00:00`); a `--since` date or time without an offset
 is local time. `qjob status <id>` prints `ID`, `Name`, `User`, `Status`, `CPUs`, `GPUs`,
 `Memory` (the request), `Walltime`, `Priority`, `Submitted`, `Started`, `Finished`,
@@ -219,6 +254,16 @@ is local time. `qjob status <id>` prints `ID`, `Name`, `User`, `Status`, `CPUs`,
 missing values). Once started,
 `CPUs` / `GPUs` add the assigned IDs (`GPUs         : 2 (IDs 2,3)`, as `nvidia-smi`
 numbers them). `Exit code` is `-N` when signal N ended the main process.
+
+A job in a reservation adds a `Reservation` row after `Status`, and a queued job that
+waits for more than its turn adds a `Waiting` row that says why:
+
+| `Waiting` | Meaning → what to do |
+| --- | --- |
+| `reservation is pending` | Its reservation waits for other users' jobs on its IDs to end; the job starts once it is active. `qjob reservation show` gives `Estimate : ready by <time> at the latest`, or `no estimate` when a job it waits for has no walltime. Nothing to fix; tell the user. |
+| `does not fit the reservation` | The job asks for more than its reservation holds (it was made smaller after submission). Cancel and resubmit smaller, or ask the user to have the reservation enlarged. |
+| `does not fit the shared pool` | The job asks for more than the reservations leave unreserved now. It starts when a reservation ends or shrinks; or cancel and resubmit smaller. |
+| no `Waiting` row | Ordinary queueing behind other jobs. |
 
 `qjob log` exits 0 with `Log not yet available for job '<id>' (status: queued).` before
 the job starts; a log over 1 MiB starts with `[log truncated: …]`. `qjob cancel` cancels

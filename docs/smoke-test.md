@@ -2,18 +2,18 @@
 
 日本語: [smoke-test.ja.md](smoke-test.ja.md)
 
-This is the procedure for the checks that need root on the real host: privilege dropping, `cpuset`, system units, restarts, the recovery after the holder process dies, logind and SSH logout. The automated tests cannot do these, because the development environment has no root. Each step gives the commands to copy and the result to expect.
+This is the procedure for the checks that need root on the real host: privilege dropping, `cpuset`, system units, restarts, the recovery after the holder process dies, reservations between two users, logind and SSH logout. The automated tests cannot do these, because the development environment has no root. Each step gives the commands to copy and the result to expect.
 
 > **WARNING: most of this procedure changes the system.**
 >
 > - **Part A** (steps 1 to 3) does not install or change anything, and does not touch the installed services, their units or the production database. It does start things: a container that runs tests as root (step 1), the test suite run as root on the host (step 2), a transient system unit `qjob-smoke-cgroup.service` with delegated cgroups and units named `qjob-test-jobs-root-*` that the tests create and remove (step 3), and a throw-away PostgreSQL role with a database of its own, which creates and drops test databases. The tests start processes as root and as the user `nobody`. Run it when the host is quiet.
-> - **Part B** (steps 4 to 14) installs systemd units, writes a systemd-logind drop-in, starts and stops services, and sets limits. **`qjob admin install` refuses to run while the units of the Python version (`qjob-server.service`, `qjob-scheduler.service`) exist, and `qjob admin uninstall` removes them. Running Part B on a host that runs the Python version therefore takes the production qjob out of service, and stopping its scheduler terminates the jobs that are running.** Do Part B only in the planned maintenance window, with no running or queued job, and read "Going back" at the end first.
+> - **Part B** (steps 4 to 15) installs systemd units, writes a systemd-logind drop-in, starts and stops services, and sets limits. **`qjob admin install` refuses to run while the units of the Python version (`qjob-server.service`, `qjob-scheduler.service`) exist, and `qjob admin uninstall` removes them. Running Part B on a host that runs the Python version therefore takes the production qjob out of service, and stopping its scheduler terminates the jobs that are running.** Do Part B only in the planned maintenance window, with no running or queued job, and read "Going back" at the end first.
 > - Part B uses a test database and a test port (8100) wherever a step allows it, so that it does not touch production data. The units, the logind drop-in and the cgroups are system-wide and cannot be separated from production.
-> - Steps 5 to 13 need a second terminal: from step 5 on, your own shell and a shell of the test account are open side by side (step 11 uses both). Step 13 needs an SSH login to the host as the test account. Step 14 removes what Part B installed.
+> - Steps 5 to 14 need a second terminal: from step 5 on, your own shell and a shell of the test account are open side by side (steps 11 and 12 use both). Step 12 needs a third terminal, for a shell of a second test account. Step 14 needs an SSH login to the host as the test account. Step 15 removes what Part B installed.
 
-Prerequisites: `jq`, `curl`, `docker` (step 1 only), `systemd-run`, `busctl`, `loginctl`, `pgrep`, `ssh` (step 13; your public key for the test account is installed in step 4, after the account is created), `sudo`, the Rust toolchain, and PostgreSQL with `psql` run through `sudo -u postgres`.
+Prerequisites: `jq`, `curl`, `docker` (step 1 only), `systemd-run`, `busctl`, `loginctl`, `pgrep`, `ssh` (step 14; your public key for the test account is installed in step 4, after the account is created), `sudo`, the Rust toolchain, and PostgreSQL with `psql` run through `sudo -u postgres`.
 
-Conventions used below: `qjobsmoke` is a **dedicated test account created in step 4** (not a real user: step 5 overwrites her token file), who submits jobs, `/srv/qjob` is a persistent directory (not `/tmp`), `qjob_smoke` is the test database, and `QJOB` is the executable under test.
+Conventions used below: `qjobsmoke` is a **dedicated test account created in step 4** (not a real user: step 5 overwrites her token file), who submits jobs, and `qjobsmoke2` a second one, created with her, for the reservation of step 12; `/srv/qjob` is a persistent directory (not `/tmp`), `qjob_smoke` is the test database, and `QJOB` is the executable under test.
 
 ```bash
 cd /path/to/qjob                      # the checkout of the Rust version
@@ -122,19 +122,20 @@ Before you begin: no job is running or queued, you have a backup of the producti
 
 ### 4. A test database and the migration
 
-First create the dedicated test account (the check stops you if the name is taken), then the test database and an env file for it. The daemon will read this file, so `QJOB_ADMIN_USERS` names the admin of the test.
+First create the two dedicated test accounts (the check stops you if a name is taken), then the test database and an env file for it. The daemon will read this file, so `QJOB_ADMIN_USERS` names the admin of the test.
 
 ```bash
-if id qjobsmoke >/dev/null 2>&1; then
-  echo "STOP: the account qjobsmoke already exists; do not continue (step 14 would remove it). Choose another name everywhere." >&2
+if id qjobsmoke >/dev/null 2>&1 || id qjobsmoke2 >/dev/null 2>&1; then
+  echo "STOP: the account qjobsmoke or qjobsmoke2 already exists; do not continue (step 15 would remove it). Choose other names everywhere." >&2
 else
   sudo useradd -m -s /bin/bash -c qjob-smoke-test-account qjobsmoke && echo "created qjobsmoke"
+  sudo useradd -m -s /bin/bash -c qjob-smoke-test-account qjobsmoke2 && echo "created qjobsmoke2"
 fi
 ```
 
-If it printed `STOP`, do not run anything below. Otherwise it printed `created qjobsmoke`; the account's comment field marks it as created here, and step 14 removes only an account that has this mark.
+If it printed `STOP`, do not run anything below. Otherwise it printed `created qjobsmoke` and `created qjobsmoke2`; the accounts' comment field marks them as created here, and step 15 removes only an account that has this mark.
 
-Install your SSH public key for this account now, for the SSH login of step 13 (`/path/to/your_key.pub` stands for your public key file on this host). As in step 14, it is installed only for an account that has this mark:
+Install your SSH public key for qjobsmoke now, for the SSH login of step 14 (`/path/to/your_key.pub` stands for your public key file on this host). As in step 15, it is installed only for an account that has this mark:
 
 ```bash
 if getent passwd qjobsmoke | grep -q ':qjob-smoke-test-account:'; then
@@ -149,9 +150,9 @@ Then the test role and database, and the test directory, with the same kind of c
 
 ```bash
 if sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'qjob_smoke' UNION ALL SELECT 1 FROM pg_database WHERE datname = 'qjob_smoke'" | grep -q 1; then
-  echo "STOP: a PostgreSQL role or database qjob_smoke already exists; do not continue (step 14 would drop it)." >&2
+  echo "STOP: a PostgreSQL role or database qjob_smoke already exists; do not continue (step 15 would drop it)." >&2
 elif sudo test -e /srv/qjob/smoke -o -e /srv/qjob/smoke.env; then
-  echo "STOP: /srv/qjob/smoke or /srv/qjob/smoke.env already exists; do not continue (step 14 would remove it)." >&2
+  echo "STOP: /srv/qjob/smoke or /srv/qjob/smoke.env already exists; do not continue (step 15 would remove it)." >&2
 else
   sudo -u postgres psql -v ON_ERROR_STOP=1 \
     -c "CREATE ROLE qjob_smoke LOGIN PASSWORD 'smokepass'" \
@@ -161,7 +162,7 @@ else
 fi
 ```
 
-If it printed `STOP`, do not run anything below; otherwise it printed `created qjob_smoke`. The comments mark the role and the database as created here; step 14 drops only what has this mark. An existing `/srv/qjob` is used as it is (its mode is not changed):
+If it printed `STOP`, do not run anything below; otherwise it printed `created qjob_smoke`. The comments mark the role and the database as created here; step 15 drops only what has this mark. An existing `/srv/qjob` is used as it is (its mode is not changed):
 
 ```bash
 sudo mkdir -p /srv/qjob
@@ -413,7 +414,98 @@ For the third, use your shell, in the other terminal: find the PID with `pgrep -
 
 Expected: the dashboard shows the header, `Resources`/`Statistics`, `Running`, `Queued`, `Recently Completed` and a footer, and refreshes every second; in all three cases the shell prompt comes back with a normal terminal (`stty -a` shows `echo` and `icanon`). A broken terminal after any of them is a failure; run `reset` and report it.
 
-### 12. logind
+### 12. A reservation waits for another user's job, then holds its members' jobs
+
+Two users take part: qjobsmoke, the admin of the test, runs a job on a GPU, and qjobsmoke2, an ordinary user, reserves that GPU in `self` mode. The reservation must wait for the job, become active when it ends, run qjobsmoke2's job on its own GPU and CPUs only, and end by itself without stopping that job. Two GPU IDs are enough (`--gpus 2` in step 5); they need not be real GPUs, because only `CUDA_VISIBLE_DEVICES` and the job's `cpuset` are checked.
+
+In your shell, give qjobsmoke2 a token and a directory:
+
+```bash
+sudo "$QJOB" --env-file /srv/qjob/smoke.env admin create-token qjobsmoke2
+sudo install -d -m 0755 -o qjobsmoke2 -g "$(id -gn qjobsmoke2)" /srv/qjob/smoke/other
+```
+
+Expected: `Token for qjobsmoke2: ...` and `Token saved to` qjobsmoke2's `~/.config/qjob/token`.
+
+In the test account's shell, let users reserve, with limits, and start a job that holds a GPU for ten minutes:
+
+```bash
+$QJOB admin set-resources --reservation-mode self --reservation-max-gpus 1 --reservation-max-time 1h
+printf '#!/usr/bin/env bash\n#QJOB --name hold --gpus 1 --cpus 2 --mem 256M --walltime 00:10:00\nsleep 600\n' > hold.sh
+$QJOB submit hold.sh
+HOLD=<id>
+$QJOB status $HOLD
+```
+
+Expected: `set-resources` prints `Resources updated.`; `hold` is `running`. Note the GPU ID of its `GPUs` line (`GPUs         : 1 (IDs g)`) and its CPU IDs.
+
+Open a shell for qjobsmoke2 in a third terminal; keep it until the end of this step. Set `G` to the GPU ID `g` you noted, then try three requests that the limits refuse, and one that they allow:
+
+```bash
+sudo -u qjobsmoke2 -H bash --login
+export QJOB_API_URL=http://127.0.0.1:8100
+export QJOB=/usr/local/bin/qjob
+cd /srv/qjob/smoke/other
+G=<g>
+$QJOB reservation create --gpus 2 --for 10m
+$QJOB reservation create --gpu-ids $G --for 2h
+$QJOB reservation create --gpu-ids $G --forever
+$QJOB reservation create --gpu-ids $G --for 3m
+```
+
+Expected: the first three exit with status 1 and print `error: Requested GPU count 2 exceeds the limit of 1 per reservation.`, `error: Requested duration 7200 s exceeds the limit of 3600 s per reservation.` and `error: Only administrators may make a reservation without end.` The fourth prints `Created reservation qjobsmoke2` and the reservation: `Status       : pending`, `GPUs         : g (1 in use, free: —)`, the CPUs of GPU `g`'s share (with `--cpus 8 --gpus 2` on a host with one NUMA node, four of them), `Until        : 3m after ready`, a `Waiting for  :` line that names the job `hold` of qjobsmoke, its GPU `g` and those of its CPUs that are in the reservation, and `ends by` ten minutes after its start, and `Estimate     : ready by` the same time.
+
+Still in qjobsmoke2's shell, submit a job into the reservation:
+
+```bash
+cat > rsv.sh <<'EOF'
+#!/usr/bin/env bash
+#QJOB --name rsv --gpus 1 --cpus 1 --mem 256M --walltime 00:10:00
+echo "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
+echo "cpuset: $(cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/cpuset.cpus.effective)"
+sleep 400
+EOF
+$QJOB submit rsv.sh
+RSV=<id>
+sleep 5
+$QJOB status $RSV
+$QJOB reservation list
+```
+
+Expected: `submit` prints `Reservation: qjobsmoke2 (pending, ready by <time> at the latest)` below `Submitted job <id>`. The job stays `queued`, though the other GPU is free: `status` shows `Reservation  : qjobsmoke2` and `Waiting      : reservation is pending`. The list shows the reservation `pending`, and below it `waiting for job <hold id> (qjobsmoke): GPU g, ...` and `ready by <time> at the latest`.
+
+In the test account's shell, end the job that holds the GPU:
+
+```bash
+$QJOB cancel $HOLD
+sleep 10
+$QJOB resources
+```
+
+Expected: `resources` ends with a `SCOPE` table with a `shared` row (the other GPU and the CPUs that are not reserved) and a `qjobsmoke2` row (GPU `g`, its CPUs, `GPU 1/1` in use).
+
+In qjobsmoke2's shell:
+
+```bash
+$QJOB reservation show
+$QJOB status $RSV
+$QJOB log $RSV
+```
+
+Expected: `show` prints `Status       : active`, an `Activated` time a few seconds after the cancel, and `Until` three minutes after it. The job is `running` with `GPUs         : 1 (IDs g)` and one CPU of the reservation's CPUs on its `CPUs` line. The log shows `CUDA_VISIBLE_DEVICES=g` and a `cpuset:` line with exactly that CPU.
+
+Wait until the reservation has ended, still in qjobsmoke2's shell:
+
+```bash
+sleep 200
+$QJOB reservation list
+$QJOB status $RSV
+$QJOB cancel $RSV
+```
+
+Expected: `No reservations.`; the job is still `running` (the end of a reservation does not stop its jobs) until it is cancelled. In your shell, `sudo journalctl -u qjob --since "15 min ago" --no-pager | grep reservation` shows, for `qjobsmoke2`, `created the reservation`, `activated the reservation: ...` and `removed the reservation: its deadline has passed`; the journal of these 15 minutes has no `ERROR` line. Then leave qjobsmoke2's shell: type `exit` in that terminal only.
+
+### 13. logind
 
 In your shell:
 
@@ -425,7 +517,7 @@ sudo journalctl -u qjob --since "10 min ago" --no-pager | grep -i RemoveIPC || e
 
 Expected: `b false`; the file contains `[Login]` and `RemoveIPC=no`; no `RemoveIPC` warning in the journal (the daemon warns at start-up when the effective value is still `yes`).
 
-### 13. A job survives the logout of its submitter
+### 14. A job survives the logout of its submitter
 
 This reproduces "logging out removes the files in the temporary directory and the job stops". It needs a login by SSH and no other session of qjobsmoke (check with `loginctl list-sessions`, `who`, and close terminals, `tmux` and `screen` sessions of qjobsmoke; `sudo -u qjobsmoke` shells do not count as login sessions but close them too).
 
@@ -454,11 +546,11 @@ export QJOB_API_URL=http://127.0.0.1:8100
 /usr/local/bin/qjob log <id>
 ```
 
-Expected: `Status       : done`, `Exit code    : 0`, and the log is `written by the job`. If the job failed with `cat: ... No such file or directory`, logind removed the file when the last session ended; check step 12 and `loginctl show-session`.
+Expected: `Status       : done`, `Exit code    : 0`, and the log is `written by the job`. If the job failed with `cat: ... No such file or directory`, logind removed the file when the last session ended; check step 13 and `loginctl show-session`.
 
-### 14. Clean up
+### 15. Clean up
 
-If a shell of the test account is still open (step 13 asked you to close them), leave it: type `exit` in that shell only, never in yours, which holds `$QJOB`. Then, in your shell, check that `QJOB` names the executable under test:
+If a shell of the test account is still open (step 14 asked you to close them), leave it: type `exit` in that shell only, never in yours, which holds `$QJOB`. Then, in your shell, check that `QJOB` names the executable under test:
 
 ```bash
 if [ -x "${QJOB:-}" ] && "$QJOB" --version | grep -q '^qjob 2\.'; then
@@ -497,24 +589,26 @@ fi
 
 Expected: `uninstall` stops both units and prints `Removed ...` for every file it removes (`Not found, skipping` for those that do not exist) and `Services uninstalled.`; no unit named `qjob*` remains; no logind drop-in remains; `DROP DATABASE` and `DROP ROLE` (the test database and role are gone); `removed /usr/local/bin/qjob`, after which `command -v qjob` no longer prints `/usr/local/bin/qjob`. The `RemoveIPC` setting returns to what it was before.
 
-Last, the test account. `userdel` fails while a process of the account runs, so check first, in your shell:
+Last, the test accounts. `userdel` fails while a process of the account runs, so check first, in your shell:
 
 ```bash
-pgrep -u qjobsmoke -l || echo "no process of qjobsmoke"
+pgrep -u qjobsmoke,qjobsmoke2 -l || echo "no process of qjobsmoke or qjobsmoke2"
 ```
 
-Expected: `no process of qjobsmoke`. If processes are listed (a shell, an SSH session, the account's `systemd --user` that lingers for a few seconds after its last logout), close them, or end them with `sudo pkill -KILL -u qjobsmoke`, and check again. Then, in your shell:
+Expected: `no process of qjobsmoke or qjobsmoke2`. If processes are listed (a shell, an SSH session, the account's `systemd --user` that lingers for a few seconds after its last logout), close them, or end them with `sudo pkill -KILL -u qjobsmoke,qjobsmoke2`, and check again. Then, in your shell:
 
 ```bash
-if getent passwd qjobsmoke | grep -q ':qjob-smoke-test-account:'; then
-  sudo userdel -r qjobsmoke
-else
-  echo "qjobsmoke was not created by step 4 of this procedure: not removed" >&2
-fi
-id qjobsmoke
+for account in qjobsmoke qjobsmoke2; do
+  if getent passwd "$account" | grep -q ':qjob-smoke-test-account:'; then
+    sudo userdel -r "$account"
+  else
+    echo "$account was not created by step 4 of this procedure: not removed" >&2
+  fi
+done
+id qjobsmoke; id qjobsmoke2
 ```
 
-Expected: `id: 'qjobsmoke': no such user` (exit status 1): the account and its home directory are gone.
+Expected: `id: 'qjobsmoke': no such user` and `id: 'qjobsmoke2': no such user` (exit status 1): the accounts and their home directories are gone.
 
 ---
 
@@ -522,8 +616,8 @@ Expected: `id: 'qjobsmoke': no such user` (exit status 1): the account and its h
 
 Part B replaces the Python units. If the test fails and you must restore production:
 
-1. `sudo "$QJOB" admin uninstall --yes` (step 14).
-2. With the **Python** executable (its full path, so that the units name it), install its units again: `sudo /path/to/python/qjob admin install --svc-env-file /absolute/path/to/.env` and `sudo /path/to/python/qjob admin up`, as that version's README describes. Its tables were never changed (the Rust version works in the `qjob` schema), so no data has to be restored, and because the test used only the account `qjobsmoke` (which `userdel -r` removes), no real user's token file `~/.config/qjob/token` was overwritten (if you used a real account instead, restore its backed-up token file, or delete its row in the Python `api_tokens` table and issue a new token with the Python `create-token`); jobs that were running when the Python services were stopped are gone.
+1. `sudo "$QJOB" admin uninstall --yes` (step 15).
+2. With the **Python** executable (its full path, so that the units name it), install its units again: `sudo /path/to/python/qjob admin install --svc-env-file /absolute/path/to/.env` and `sudo /path/to/python/qjob admin up`, as that version's README describes. Its tables were never changed (the Rust version works in the `qjob` schema), so no data has to be restored, and because the test used only the accounts `qjobsmoke` and `qjobsmoke2` (which `userdel -r` removes), no real user's token file `~/.config/qjob/token` was overwritten (if you used a real account instead, restore its backed-up token file, or delete its row in the Python `api_tokens` table and issue a new token with the Python `create-token`); jobs that were running when the Python services were stopped are gone.
 
 ## Result
 
