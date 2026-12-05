@@ -418,9 +418,10 @@ $QJOB dash --refresh 1        # 自分のシェルから sudo kill -TERM <pid> �
 
 このステップには 2 人のユーザーが登場します。このテストの管理者である qjobsmoke が GPU でジョブを動かし、一般のユーザーである qjobsmoke2 が、`self` モードでその GPU を予約します。予約は、そのジョブを待ち、ジョブが終わると有効になり、qjobsmoke2 のジョブを予約の GPU と CPU だけで動かし、期限が来ると、そのジョブを止めずに自分で終わらなければなりません。GPU ID は 2 つあれば足ります(ステップ 5 の `--gpus 2`)。確かめるのは `CUDA_VISIBLE_DEVICES` とジョブの `cpuset` だけなので、実際の GPU でなくてもかまいません。
 
-自分のシェルで、qjobsmoke2 にトークンとディレクトリを用意します。
+自分のシェルで、このステップを始めた時刻を記録してから(最後のジャーナルの確認は、この時刻から始めます。`STEP12` はこのシェルにだけあります)、qjobsmoke2 にトークンとディレクトリを用意します。
 
 ```bash
+STEP12=$(date '+%Y-%m-%d %H:%M:%S')
 sudo "$QJOB" --env-file /srv/qjob/smoke.env admin create-token qjobsmoke2
 sudo install -d -m 0755 -o qjobsmoke2 -g "$(id -gn qjobsmoke2)" /srv/qjob/smoke/other
 ```
@@ -503,7 +504,16 @@ $QJOB status $RSV
 $QJOB cancel $RSV
 ```
 
-期待される結果: `No reservations.` と表示されます。ジョブは、キャンセルするまで `running` のままです(予約の終了は、そのジョブを止めません)。自分のシェルで `sudo journalctl -u qjob --since "15 min ago" --no-pager | grep reservation` を実行すると、`qjobsmoke2` について `created the reservation`、`activated the reservation: ...`、`removed the reservation: its deadline has passed` が表示されます。この 15 分間のジャーナルに `ERROR` 行はありません。最後に、qjobsmoke2 のシェルで `exit` を実行して抜けます。`exit` は、必ずその端末でだけ実行してください。
+期待される結果: `No reservations.` と表示されます。ジョブは、キャンセルするまで `running` のままです(予約の終了は、そのジョブを止めません)。続いて、qjobsmoke2 のシェルで `exit` を実行して抜けます。`exit` は、必ずその端末でだけ実行してください。
+
+自分のシェルで、このステップの開始以降のデーモンのジャーナルを読みます。
+
+```bash
+sudo journalctl -u qjob --since "$STEP12" --no-pager | grep reservation
+sudo journalctl -u qjob --since "$STEP12" --no-pager | grep ERROR || echo "no ERROR line"
+```
+
+期待される結果: `qjobsmoke2` について `created the reservation`、`activated the reservation: ...`、`removed the reservation: its deadline has passed` が表示され、続いて `no ERROR line` が表示されます。
 
 ### 13. logind
 

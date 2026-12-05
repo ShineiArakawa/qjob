@@ -418,9 +418,10 @@ Expected: the dashboard shows the header, `Resources`/`Statistics`, `Running`, `
 
 Two users take part: qjobsmoke, the admin of the test, runs a job on a GPU, and qjobsmoke2, an ordinary user, reserves that GPU in `self` mode. The reservation must wait for the job, become active when it ends, run qjobsmoke2's job on its own GPU and CPUs only, and end by itself without stopping that job. Two GPU IDs are enough (`--gpus 2` in step 5); they need not be real GPUs, because only `CUDA_VISIBLE_DEVICES` and the job's `cpuset` are checked.
 
-In your shell, give qjobsmoke2 a token and a directory:
+In your shell, note when this step starts (the journal checks at its end begin there; `STEP12` exists only in this shell), then give qjobsmoke2 a token and a directory:
 
 ```bash
+STEP12=$(date '+%Y-%m-%d %H:%M:%S')
 sudo "$QJOB" --env-file /srv/qjob/smoke.env admin create-token qjobsmoke2
 sudo install -d -m 0755 -o qjobsmoke2 -g "$(id -gn qjobsmoke2)" /srv/qjob/smoke/other
 ```
@@ -503,7 +504,16 @@ $QJOB status $RSV
 $QJOB cancel $RSV
 ```
 
-Expected: `No reservations.`; the job is still `running` (the end of a reservation does not stop its jobs) until it is cancelled. In your shell, `sudo journalctl -u qjob --since "15 min ago" --no-pager | grep reservation` shows, for `qjobsmoke2`, `created the reservation`, `activated the reservation: ...` and `removed the reservation: its deadline has passed`; the journal of these 15 minutes has no `ERROR` line. Then leave qjobsmoke2's shell: type `exit` in that terminal only.
+Expected: `No reservations.`; the job is still `running` (the end of a reservation does not stop its jobs) until it is cancelled. Then leave qjobsmoke2's shell: type `exit` in that terminal only.
+
+In your shell, read the daemon's journal from the start of this step on:
+
+```bash
+sudo journalctl -u qjob --since "$STEP12" --no-pager | grep reservation
+sudo journalctl -u qjob --since "$STEP12" --no-pager | grep ERROR || echo "no ERROR line"
+```
+
+Expected: for `qjobsmoke2`, `created the reservation`, `activated the reservation: ...` and `removed the reservation: its deadline has passed`; then `no ERROR line`.
 
 ### 13. logind
 
