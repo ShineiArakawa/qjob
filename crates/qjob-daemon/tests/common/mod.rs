@@ -102,20 +102,30 @@ impl TestApp {
         token: Option<&str>,
         body: Option<serde_json::Value>,
     ) -> (StatusCode, HeaderMap, serde_json::Value) {
-        let mut builder = Request::builder().method(method).uri(path);
-        if let Some(token) = token {
-            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
-        }
-        let request = match body {
-            Some(json) => builder
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json.to_string())),
-            None => builder.body(Body::empty()),
-        }
-        .unwrap();
+        let request = request(method, path, token, body);
         let (status, headers, bytes) = send(&mut self.router, request).await;
         (status, headers, parse_json(&bytes))
     }
+}
+
+/// A request with an optional bearer token and JSON body.
+pub fn request(
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    match body {
+        Some(json) => builder
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(json.to_string())),
+        None => builder.body(Body::empty()),
+    }
+    .unwrap()
 }
 
 /// Stores a fresh token for `username` and returns the raw token.

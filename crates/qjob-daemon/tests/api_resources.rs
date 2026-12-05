@@ -725,9 +725,23 @@ async fn openapi_lists_all_paths(pool: PgPool) {
         "/jobs/{job_id}",
         "/jobs/{job_id}/log",
         "/resources",
+        "/reservations",
+        "/reservations/{name}",
         "/health",
     ] {
         assert!(paths.contains_key(path), "{path} is missing");
     }
     assert!(paths["/resources"]["get"].is_object() && paths["/resources"]["put"].is_object());
+    for (path, method) in [
+        ("/reservations", "get"),
+        ("/reservations", "post"),
+        ("/reservations/{name}", "get"),
+        ("/reservations/{name}", "patch"),
+        ("/reservations/{name}", "delete"),
+    ] {
+        assert!(
+            paths[path][method].is_object(),
+            "{method} {path} is missing"
+        );
+    }
 }

@@ -4,6 +4,7 @@ mod auth;
 mod docs;
 mod health;
 mod jobs;
+mod reservations;
 mod resources;
 mod support;
 
@@ -63,6 +64,15 @@ fn api() -> OpenApiRouter<AppState> {
         .routes(routes!(
             resources::get_resources,
             resources::update_resources
+        ))
+        .routes(routes!(
+            reservations::list_reservations,
+            reservations::create_reservation
+        ))
+        .routes(routes!(
+            reservations::get_reservation,
+            reservations::update_reservation,
+            reservations::release_reservation
         ))
         .routes(routes!(auth::create_token))
         .routes(routes!(auth::whoami))
