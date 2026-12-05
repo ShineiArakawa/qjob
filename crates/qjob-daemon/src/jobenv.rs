@@ -6,18 +6,19 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, OsString};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::process::Child;
-use std::sync::Mutex;
+use std::process::{Child, ChildStdout};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Gid, Pid, User, getgrouplist};
-use qjob_spawn::{Credentials, Output, SpawnSpec, spawn};
+use qjob_spawn::{Credentials, Output, SpawnSpec, pidfd_open, spawn};
 
 /// A user as the password and group databases describe it.
 #[derive(Clone, Debug)]
@@ -185,8 +186,9 @@ pub struct JobEnv {
     login_defs: PathBuf,
     probe_timeout: Duration,
     cache: Mutex<HashMap<String, Cached>>,
-    /// Held across a probe so concurrent launches for one user probe once.
-    probing: tokio::sync::Mutex<()>,
+    /// One lock per user, held across a probe so concurrent launches for a user probe once
+    /// while other users are not held up.
+    probing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl JobEnv {
@@ -210,7 +212,7 @@ impl JobEnv {
             login_defs,
             probe_timeout,
             cache: Mutex::new(HashMap::new()),
-            probing: tokio::sync::Mutex::new(()),
+            probing: Mutex::new(HashMap::new()),
         }
     }
 
@@ -226,7 +228,14 @@ impl JobEnv {
         if let Some(path) = self.cached(&user.name) {
             return path;
         }
-        let _guard = self.probing.lock().await;
+        let lock = Arc::clone(
+            self.probing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(user.name.clone())
+                .or_default(),
+        );
+        let _guard = lock.lock().await;
         if let Some(path) = self.cached(&user.name) {
             return path;
         }
@@ -359,60 +368,86 @@ fn can_probe(shell: &Path) -> bool {
 
 /// Runs the probe and returns the `PATH` it reported, or `None` on any failure.
 ///
-/// Blocking. The shell leads its own session; whenever it has to be abandoned its whole process
-/// group is killed and the shell is reaped.
+/// Blocking. The shell leads its own session, so after the probe ends, successfully or not, its
+/// whole process group is killed and the shell is reaped. The kill comes first, while the shell
+/// is still unreaped and its group ID cannot have been reused.
 fn run_probe(spec: &SpawnSpec, timeout: Duration) -> Option<String> {
     let deadline = Instant::now() + timeout;
     let mut child = spawn(spec).ok()?;
-    let output = read_limited(&mut child, deadline);
-    let status = output
-        .as_ref()
-        .and_then(|_| wait_until(&mut child, deadline));
-    if status.is_none() {
-        kill_group(&child);
-        let _ = child.wait();
-    }
+    let output = observe(&mut child, deadline);
+    kill_group(&child);
+    let status = child.wait().ok();
+    let output = output?;
     if !status?.success() {
         return None;
     }
-    parse_probe_output(&output?)
+    parse_probe_output(&output)
 }
 
-/// Reads the shell's stdout up to EOF, [`PROBE_OUTPUT_LIMIT`] bytes or `deadline`.
+/// Collects the shell's output until the shell exits, without reaping it.
 ///
-/// Returns `None` when the limit or the deadline was hit first.
-fn read_limited(child: &mut Child, deadline: Instant) -> Option<Vec<u8>> {
+/// Ends at the shell's exit (then only what already sits in the pipe is read, so a background
+/// child holding the pipe open does not matter), at `deadline`, or when the output passes
+/// [`PROBE_OUTPUT_LIMIT`]; the last two return `None`.
+fn observe(child: &mut Child, deadline: Instant) -> Option<Vec<u8>> {
     let mut stdout = child.stdout.take()?;
+    let pidfd = pidfd_open(child.id()).ok()?;
     let mut data = Vec::new();
     let mut buffer = [0_u8; 4096];
+    let mut pipe_open = true;
     loop {
         let remaining = deadline.checked_duration_since(Instant::now())?;
         let timeout = PollTimeout::try_from(remaining).unwrap_or(PollTimeout::MAX);
-        let mut fds = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
-        if poll(&mut fds, timeout).ok()? == 0 {
-            return None;
+        let mut fds = vec![PollFd::new(pidfd.as_fd(), PollFlags::POLLIN)];
+        if pipe_open {
+            fds.push(PollFd::new(stdout.as_fd(), PollFlags::POLLIN));
         }
-        let read = stdout.read(&mut buffer).ok()?;
-        if read == 0 {
+        match poll(&mut fds, timeout) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(Errno::EINTR) => continue,
+            Err(_) => return None,
+        }
+        let ready =
+            |fd: Option<&PollFd>| fd.and_then(PollFd::revents).is_some_and(|r| !r.is_empty());
+        if ready(fds.first()) {
+            drain(&mut stdout, &mut data)?;
             return Some(data);
         }
-        data.extend_from_slice(&buffer[..read]);
-        if data.len() > PROBE_OUTPUT_LIMIT {
-            return None;
+        if ready(fds.get(1)) {
+            match stdout.read(&mut buffer) {
+                Ok(0) => pipe_open = false,
+                Ok(read) => data.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+            if data.len() > PROBE_OUTPUT_LIMIT {
+                return None;
+            }
         }
     }
 }
 
-/// Waits for the shell to exit, giving up at `deadline`.
-fn wait_until(child: &mut Child, deadline: Instant) -> Option<std::process::ExitStatus> {
+/// Appends what is in the pipe right now to `data` without waiting for more.
+fn drain(stdout: &mut ChildStdout, data: &mut Vec<u8>) -> Option<()> {
+    let mut buffer = [0_u8; 4096];
     loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Some(status);
+        let mut fds = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, PollTimeout::ZERO) {
+            Ok(0) => return Some(()),
+            Ok(_) => {}
+            Err(Errno::EINTR) => continue,
+            Err(_) => return None,
         }
-        if Instant::now() >= deadline {
+        match stdout.read(&mut buffer) {
+            Ok(0) => return Some(()),
+            Ok(read) => data.extend_from_slice(&buffer[..read]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+        if data.len() > PROBE_OUTPUT_LIMIT {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -423,15 +458,14 @@ fn kill_group(child: &Child) {
     }
 }
 
-/// Takes the value of the last marker line; rejects empty values and NULs.
+/// Takes the value of the marker line, which must be the last non-empty line of the output.
+///
+/// The value is the rest of that line; an empty one, or one with a CR or NUL, is rejected.
 fn parse_probe_output(output: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(output).ok()?;
-    let value = text
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix(PROBE_MARKER))?
-        .trim();
-    (!value.is_empty() && !value.contains('\0')).then(|| value.to_owned())
+    let line = text.split('\n').rfind(|line| !line.is_empty())?;
+    let value = line.strip_prefix(PROBE_MARKER)?;
+    (!value.is_empty() && !value.contains(['\r', '\0'])).then(|| value.to_owned())
 }
 
 /// Reads `ENV_SUPATH` (for root) or `ENV_PATH` from a `login.defs` file.
@@ -488,11 +522,11 @@ pub fn log_paths(script: &Path, job_id: &str) -> (PathBuf, PathBuf) {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
-    use nix::sys::signal::kill;
-    use nix::unistd::{Pid, User, getuid};
+    use nix::unistd::{User, getuid};
 
     use super::*;
 
@@ -521,9 +555,35 @@ mod tests {
 
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let prelude = "[ -n \"$QJOB_TEST_WARM\" ] && exit 0";
+        fs::write(&path, format!("#!/bin/sh\n{prelude}\n{body}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        warm_up(&path);
         path
+    }
+
+    /// Executes `path` once, retrying on `ETXTBSY`.
+    ///
+    /// A fork in another test thread can briefly hold a copy of the write descriptor of a
+    /// script written just now, which makes its first exec fail. Once one exec succeeds the
+    /// copies are gone.
+    fn warm_up(path: &Path) {
+        for _ in 0..200 {
+            let result = std::process::Command::new(path)
+                .env_clear()
+                .env("QJOB_TEST_WARM", "1")
+                .status();
+            match result {
+                Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => {
+                    other.unwrap();
+                    return;
+                }
+            }
+        }
+        panic!("{} stayed busy", path.display());
     }
 
     fn defs_file(dir: &Path, content: &str) -> PathBuf {
@@ -541,8 +601,25 @@ mod tests {
         )
     }
 
+    /// Whether `pid` is a live process; a zombie that nobody reaped yet counts as gone.
     fn pid_exists(pid: i32) -> bool {
-        kill(Pid::from_raw(pid), None).is_ok()
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        stat.rsplit(')')
+            .next()
+            .is_some_and(|rest| !rest.trim_start().starts_with('Z'))
+    }
+
+    /// Waits up to two seconds for `pid` to disappear.
+    fn assert_gone(pid: i32) {
+        for _ in 0..200 {
+            if !pid_exists(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("process {pid} is still alive");
     }
 
     fn pid_in(file: &Path) -> i32 {
@@ -844,7 +921,7 @@ mod tests {
             let shell = write_script(
                 dir.path(),
                 "fakesh",
-                "printf '__QJOB_PATH__=/first\\n__QJOB_PATH__=/last\\ntrailer\\n'",
+                "printf '__QJOB_PATH__=/first\\n__QJOB_PATH__=/last\\n'",
             );
             let env = probing(dir.path(), Duration::from_secs(5));
             assert_eq!(
@@ -908,7 +985,7 @@ mod tests {
                 .await;
             assert_eq!(path, "/defs/bin");
             assert!(started.elapsed() < Duration::from_secs(4));
-            assert!(!pid_exists(pid_in(&pidfile)));
+            assert_gone(pid_in(&pidfile));
         }
 
         #[tokio::test]
@@ -919,18 +996,153 @@ mod tests {
                 dir.path(),
                 "fakesh",
                 &format!(
-                    "echo $$ > {}\n/usr/bin/yes\nprintf '__QJOB_PATH__=/late\\n'",
+                    "echo $$ > {}\n/usr/bin/head -c 200000 /dev/zero | /usr/bin/tr '\\0' x\n\
+                     printf '\\n__QJOB_PATH__=/late\\n'\n/usr/bin/sleep 60",
                     pidfile.display()
                 ),
             );
-            let env = probing(dir.path(), Duration::from_secs(5));
+            let env = probing(dir.path(), Duration::from_secs(10));
             let started = Instant::now();
             let path = env
                 .path_for(&user(dir.path(), shell.to_str().unwrap()))
                 .await;
             assert_eq!(path, "/defs/bin");
-            assert!(started.elapsed() < Duration::from_secs(3));
-            assert!(!pid_exists(pid_in(&pidfile)));
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_gone(pid_in(&pidfile));
+        }
+
+        #[tokio::test]
+        async fn background_descendant_is_killed_after_success() {
+            let dir = tempfile::tempdir().unwrap();
+            let bg = dir.path().join("bg");
+            let shell = write_script(
+                dir.path(),
+                "fakesh",
+                &format!(
+                    "/usr/bin/sleep 60 >/dev/null 2>&1 &\necho $! > {}\n\
+                     printf '\\n__QJOB_PATH__=/probe/bin\\n'",
+                    bg.display()
+                ),
+            );
+            let env = probing(dir.path(), Duration::from_secs(5));
+            let path = env
+                .path_for(&user(dir.path(), shell.to_str().unwrap()))
+                .await;
+            assert_eq!(path, "/probe/bin");
+            assert_gone(pid_in(&bg));
+        }
+
+        #[tokio::test]
+        async fn background_child_holding_the_pipe_does_not_fail_the_probe() {
+            let dir = tempfile::tempdir().unwrap();
+            let bg = dir.path().join("bg");
+            let shell = write_script(
+                dir.path(),
+                "fakesh",
+                &format!(
+                    "/usr/bin/sleep 60 &\necho $! > {}\nprintf '\\n__QJOB_PATH__=/probe/bin\\n'",
+                    bg.display()
+                ),
+            );
+            let env = probing(dir.path(), Duration::from_secs(10));
+            let started = Instant::now();
+            let path = env
+                .path_for(&user(dir.path(), shell.to_str().unwrap()))
+                .await;
+            assert_eq!(path, "/probe/bin");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_gone(pid_in(&bg));
+        }
+
+        #[tokio::test]
+        async fn shell_that_closes_stdout_and_keeps_running_hits_the_deadline() {
+            let dir = tempfile::tempdir().unwrap();
+            let pidfile = dir.path().join("pid");
+            let shell = write_script(
+                dir.path(),
+                "fakesh",
+                &format!(
+                    "echo $$ > {}\nexec 1>&-\n/usr/bin/sleep 60",
+                    pidfile.display()
+                ),
+            );
+            let env = probing(dir.path(), Duration::from_secs(1));
+            let started = Instant::now();
+            let path = env
+                .path_for(&user(dir.path(), shell.to_str().unwrap()))
+                .await;
+            assert_eq!(path, "/defs/bin");
+            assert!(started.elapsed() < Duration::from_secs(4));
+            assert_gone(pid_in(&pidfile));
+        }
+
+        #[tokio::test]
+        async fn trickling_output_without_marker_hits_the_deadline() {
+            let dir = tempfile::tempdir().unwrap();
+            let pidfile = dir.path().join("pid");
+            let shell = write_script(
+                dir.path(),
+                "fakesh",
+                &format!(
+                    "echo $$ > {}\nwhile :; do printf x; /usr/bin/sleep 1; done",
+                    pidfile.display()
+                ),
+            );
+            let env = probing(dir.path(), Duration::from_secs(2));
+            let started = Instant::now();
+            let path = env
+                .path_for(&user(dir.path(), shell.to_str().unwrap()))
+                .await;
+            assert_eq!(path, "/defs/bin");
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert_gone(pid_in(&pidfile));
+        }
+
+        #[tokio::test]
+        async fn slow_probe_of_one_user_does_not_block_another() {
+            let dir = tempfile::tempdir().unwrap();
+            let slow = write_script(dir.path(), "slow", "/usr/bin/sleep 60");
+            let fast = write_script(dir.path(), "fast", "printf '\\n__QJOB_PATH__=/fast\\n'");
+            let env = std::sync::Arc::new(probing(dir.path(), Duration::from_secs(3)));
+            let mut slow_user = user(dir.path(), slow.to_str().unwrap());
+            slow_user.name = "slowpoke".into();
+            let background = tokio::spawn({
+                let env = std::sync::Arc::clone(&env);
+                async move { env.path_for(&slow_user).await }
+            });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let started = Instant::now();
+            assert_eq!(
+                env.path_for(&user(dir.path(), fast.to_str().unwrap()))
+                    .await,
+                "/fast"
+            );
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert_eq!(background.await.unwrap(), "/defs/bin");
+        }
+
+        #[test]
+        fn marker_must_be_the_last_non_empty_line() {
+            let parse = |text: &str| parse_probe_output(text.as_bytes());
+            assert_eq!(
+                parse("banner\n\n__QJOB_PATH__=/a:/b\n").as_deref(),
+                Some("/a:/b")
+            );
+            assert_eq!(parse("__QJOB_PATH__=/a:/b\n\n\n").as_deref(), Some("/a:/b"));
+            assert_eq!(parse("__QJOB_PATH__=/a\n/b\n"), None);
+            assert_eq!(parse("__QJOB_PATH__=/a\r\n"), None);
+            assert_eq!(parse("__QJOB_PATH__=/a\0b\n"), None);
+            assert_eq!(parse("__QJOB_PATH__=\n"), None);
+            assert_eq!(parse("__QJOB_PATH__= /a \n").as_deref(), Some(" /a "));
+            assert_eq!(parse(""), None);
         }
     }
 
