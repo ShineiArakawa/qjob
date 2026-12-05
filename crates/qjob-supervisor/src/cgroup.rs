@@ -72,17 +72,15 @@ fn parse_controllers(subtree_control: &str) -> Controllers {
 /// Enables `cpuset` and `memory` in `root` and creates `supervisor/`.
 ///
 /// Each controller is written separately because one unavailable controller fails
-/// the whole write. Availability is judged from the file content read back.
+/// the whole write. Failed writes are ignored, as the kernel refuses an unavailable
+/// controller with `ENOENT`; availability is judged from the file content read back.
 ///
 /// # Errors
-/// Fails if `root` has no writable `cgroup.subtree_control` or `supervisor/` cannot be created.
+/// Fails if `root` has no readable `cgroup.subtree_control` or `supervisor/` cannot be created.
 pub fn prepare_root(root: &Path) -> io::Result<Controllers> {
     let control = root.join("cgroup.subtree_control");
     for name in ["+cpuset", "+memory"] {
-        match write_file(&control, name, false) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        let _ = write_file(&control, name, false);
     }
     let content = fs::read_to_string(&control)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", control.display())))?;
