@@ -2333,6 +2333,7 @@ dependencies = [
  "qjob-core",
  "qjob-daemon",
  "qjob-db",
+ "qjob-spawn",
  "qjob-supervisor",
  "ratatui",
  "serde_json",

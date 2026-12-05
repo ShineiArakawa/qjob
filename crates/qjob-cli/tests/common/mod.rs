@@ -1,6 +1,8 @@
 //! Helpers for tests that run the `qjob` binary.
 #![allow(dead_code)]
 
+pub mod daemon;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;

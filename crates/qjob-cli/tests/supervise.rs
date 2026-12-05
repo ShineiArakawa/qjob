@@ -1,15 +1,18 @@
-//! Runs `qjob internal supervise` on real jobs, without a cgroup or a privilege drop.
+//! Runs `qjob internal supervise` on real jobs without a cgroup; only the root-only test
+//! drops privileges.
 
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
 
 use common::{Finished, JobDir};
 use nix::sys::signal::Signal;
+use nix::unistd::{Uid, User, geteuid};
+use qjob_spawn::Credentials;
 use qjob_supervisor::procfs;
 use qjob_supervisor::protocol::{EndReason, JobResult, RESULT_FILE, SPEC_FILE, SUPERVISOR_FILE};
 
@@ -256,4 +259,70 @@ fn sighup_and_sigpipe_are_ignored() {
     let result = finished_ok(&job, &supervisor.wait());
     assert_eq!(result.exit_code, Some(0));
     assert_eq!(result.reason, None);
+}
+
+/// Sorted numbers of a line such as `id -G` prints, after an optional `label:`.
+fn sorted_ids(line: &str) -> Vec<u32> {
+    let numbers = line.split_once(':').map_or(line, |(_, rest)| rest);
+    let mut ids: Vec<u32> = numbers
+        .split_whitespace()
+        .map(|id| id.parse().unwrap())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// A uid and gid without a passwd entry: the job runs as exactly them and their groups, its
+/// logs are theirs, and the state files stay root's and private.
+#[test]
+#[ignore = "requires root"]
+fn runs_as_a_numeric_identity() {
+    const UID: u32 = 54_321;
+    const GID: u32 = 54_322;
+    const EXTRA_GROUP: u32 = 54_323;
+    assert!(geteuid().is_root(), "run as root");
+    assert!(User::from_uid(Uid::from_raw(UID)).unwrap().is_none());
+    // Script and logs where the identity may write; the state files stay in the job directory.
+    let work = tempfile::tempdir().unwrap();
+    std::os::unix::fs::chown(work.path(), Some(UID), Some(GID)).unwrap();
+    let script = work.path().join("ids.sh");
+    fs::write(
+        &script,
+        "id -u; id -g; id -G; grep -E '^(Uid|Gid|Groups):' /proc/self/status\n",
+    )
+    .unwrap();
+    let mut job = JobDir::new("echo never");
+    job.spec.script_path = script;
+    job.spec.workdir = work.path().to_path_buf();
+    job.spec.log_stdout = work.path().join("ids.stdout.log");
+    job.spec.log_stderr = work.path().join("ids.stderr.log");
+    job.spec.credentials = Some(Credentials {
+        uid: UID,
+        gid: GID,
+        groups: vec![GID, EXTRA_GROUP],
+    });
+    job.write_spec();
+
+    let result = finished_ok(&job, &job.run());
+
+    let errors = fs::read_to_string(&job.spec.log_stderr).unwrap();
+    assert_eq!(result.exit_code, Some(0), "{errors}");
+    let output = fs::read_to_string(&job.spec.log_stdout).unwrap();
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), 6, "{output}");
+    assert_eq!(lines[0], UID.to_string());
+    assert_eq!(lines[1], GID.to_string());
+    assert_eq!(sorted_ids(lines[2]), [GID, EXTRA_GROUP]);
+    assert_eq!(sorted_ids(lines[3]), [UID; 4]);
+    assert_eq!(sorted_ids(lines[4]), [GID; 4]);
+    assert_eq!(sorted_ids(lines[5]), [GID, EXTRA_GROUP]);
+    for log in [&job.spec.log_stdout, &job.spec.log_stderr] {
+        let meta = fs::metadata(log).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (UID, GID), "{}", log.display());
+    }
+    for file in [SUPERVISOR_FILE, RESULT_FILE] {
+        let meta = fs::metadata(job.dir.path().join(file)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{file}");
+        assert_eq!((meta.uid(), meta.gid()), (0, 0), "{file}");
+    }
 }
