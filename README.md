@@ -204,7 +204,7 @@ sudo qjob --env-file /srv/qjob/.env admin daemon --host 127.0.0.1 --port 8000 \
   --state-dir /var/lib/qjob
 ```
 
-Without `--job-cgroup` there is no job cgroup: jobs get CPU affinity only, there are no memory limits, and a process that a job leaves behind after calling `setsid` is not found when the job ends. A manually started daemon still lets jobs survive its own stop. Only one daemon may run per database: it holds a PostgreSQL advisory lock, and a second daemon (or a Python scheduler) exits instead of dispatching jobs concurrently.
+`--job-cgroup` must name the cgroup of the jobs unit (`qjob-jobs.service`), in which the holder (`qjob internal hold`) runs in `holder/`; with any other cgroup the daemon ends as soon as it would start a job. Without `--job-cgroup` there is no job cgroup: jobs get CPU affinity only, there are no memory limits, and a process that a job leaves behind after calling `setsid` is not found when the job ends. A manually started daemon still lets jobs survive its own stop. Only one daemon may run per database: it holds a PostgreSQL advisory lock, and a second daemon (or a Python scheduler) exits instead of dispatching jobs concurrently.
 
 `--state-dir` (`QJOB_STATE_DIR`) is where the daemon keeps the start instructions and the results of the jobs that are running. It defaults to `/var/lib/qjob` for root and to `$XDG_STATE_HOME/qjob` otherwise; the systemd unit gives it a private `StateDirectory`.
 
@@ -514,7 +514,7 @@ Every job is watched by its own small supervisor process, which runs in the cgro
 - Stopping or restarting the daemon (`systemctl restart qjob`, `qjob admin down`, an upgrade of the executable) never signals a job. Jobs keep running under `qjob-jobs.service`, their limits stay in force, and queued jobs wait until the next start. Results of jobs that finished in the meantime are collected at the next start.
 - `qjob admin down --kill-jobs`, or stopping `qjob-jobs.service`, terminates all running jobs; they end `failed` with reason `terminated`. A host shutdown does the same.
 - A job cannot prevent its result from being recorded by killing all of its own processes or by running out of memory, because its supervisor is outside its cgroup.
-- If the jobs unit stops while the daemon runs (for example because its resident process died), systemd terminates the running jobs; they are recorded at the next start, `failed` with reason `terminated` (or `lost` when a supervisor was killed before it could write the result). Queued jobs stay queued: before a scheduling pass starts jobs, the daemon checks that the jobs unit can take them. The daemon then exits with an error, and systemd restarts it and, through `Requires=`, the jobs unit; the queued jobs start once both are back. The daemon never silently carries on without limits.
+- If the jobs unit stops while the daemon runs (for example because its resident process died), systemd terminates the running jobs; they are recorded `failed` with reason `terminated` (or `lost` when a supervisor was killed before it could write the result), by the running daemon if it sees their supervisors end, otherwise at its next start. Queued jobs stay queued: before a scheduling pass starts jobs, the daemon checks that the jobs unit can take them. The daemon then exits with an error, and systemd restarts it and, through `Requires=`, the jobs unit; the queued jobs start once both are back. The daemon never silently carries on without limits.
 - The same holds for any failure of the host to start a job's supervisor, such as a state directory that cannot be written or a missing executable: no job is failed for it. The job, and the other jobs that its scheduling pass was about to start, go back to the queue, and the daemon exits with an error at once. A failure that lasts gives a restart loop that loses no job (`journalctl -u qjob` shows the cause).
 
 On start, the daemon compares the database with what is actually running and corrects the difference: a job that the database calls running but whose supervisor is gone is marked `failed` with reason `lost`.
@@ -632,7 +632,7 @@ curl -H "Authorization: Bearer $(cat ~/.config/qjob/token)" \
 | `QJOB_ADMIN_USERS` | Comma-separated admin usernames. | `root` |
 | `QJOB_JOB_PATH` | PATH given to every job, bypassing the per-user login-shell probe. | none |
 | `QJOB_STATE_DIR` | State directory of the daemon (same as `--state-dir`). | `/var/lib/qjob` for root, else `$XDG_STATE_HOME/qjob` |
-| `QJOB_JOB_CGROUP` | Delegated cgroup v2 directory in which jobs run (same as `--job-cgroup`). | none |
+| `QJOB_JOB_CGROUP` | Delegated cgroup v2 directory in which jobs run (same as `--job-cgroup`): the cgroup of the jobs unit, whose `holder/` holds `qjob internal hold`. | none |
 | `QJOB_TLS_CERT`, `QJOB_TLS_KEY` | PEM certificate chain and private key; the daemon serves HTTPS when both are set. | none |
 
 `QJOB_DB_POOL_ENABLED` and `QJOB_DB_MAX_OVERFLOW` of the Python version are accepted and ignored: the pool is always used.
@@ -662,12 +662,12 @@ The `--env-file` option (default `.env`) loads variables from a file if it exist
 | `dash` | connects to the database at start-up | uses only the API; no database URL needed |
 | Shell completion | typer's options | `qjob completions <shell>` |
 | API errors | JSON `{"detail": ...}` | RFC 9457 `application/problem+json`, with the same `detail` text and status codes, except that a missing or malformed `Authorization` header answers `Invalid or missing token.` instead of `Not authenticated` |
-| `PUT /resources` | | refuses values the database cannot store (above 2147483647), `total_gpus` above 1024 and `total_cpus` above 8192 (422); a job's walltime is bounded the same way when no maximum is set |
+| `PUT /resources` | | refuses values the database cannot store (above 2147483647), more than 1024 GPUs (`total_gpus` or the length of `gpu_ids`) and `total_cpus` above 8192 (422); a job's walltime is bounded the same way when no maximum is set |
 | API | | TLS, `/health`, `/openapi.json` (3.1), `/docs` |
 | Environment | | `QJOB_TLS_CERT`, `QJOB_TLS_KEY`, `QJOB_CA_CERT`, `QJOB_STATE_DIR`, `QJOB_JOB_CGROUP` added; `QJOB_DB_POOL_ENABLED`, `QJOB_DB_MAX_OVERFLOW` ignored; `DATABASE_URL` and the `PG*` connection variables of the daemon no longer reach jobs |
-| Env file of the CLI | exported into the environment (`load_dotenv`) | read but not exported: entries other than `QJOB_*` have no effect on the `qjob` process, so proxy or CA variables for the client (`HTTPS_PROXY`, `SSL_CERT_FILE`, ...) must be set in the real environment. The daemon still passes its env file's entries to jobs |
+| Env file of the CLI | exported into the environment (`load_dotenv`) | read but not exported: `qjob` takes from it, when the real environment lacks them, only the variables it reads itself (the `QJOB_*` settings, `HOME`, the user name variables `LOGNAME`, `USER`, `LNAME` and `USERNAME`, `XDG_STATE_HOME`, and `TMPDIR`/`XDG_RUNTIME_DIR` for the warnings of `submit`); other entries have no effect on the `qjob` process, so proxy or CA variables for the client (`HTTPS_PROXY`, `SSL_CERT_FILE`, ...) must be set in the real environment. The daemon still passes its env file's entries to jobs |
 | Env file errors | a line that cannot be parsed is skipped with a warning | the same for the default `.env`; a file named with `--env-file` must parse completely (exit code 78 for `admin daemon`) |
-| Env file syntax | python-dotenv | dotenvy: `$NAME` is expanded also without braces (python-dotenv expands only `${NAME}`), and the name ends at the first character that is not a letter or digit (`$MY_VAR` is `$MY` followed by `_VAR`); an unquoted value must not contain spaces; outside single quotes a backslash must start an escape dotenvy knows. Write values that contain `$`, spaces or backslashes in single quotes: dotenvy takes them literally, and so does python-dotenv unless the value contains `${`, `\\` or `\'` |
+| Env file syntax | python-dotenv | dotenvy: `$NAME` is expanded also without braces (python-dotenv expands only `${NAME}`), and the name ends at the first character that is not a letter or digit (`$MY_VAR` is `$MY` followed by `_VAR`); an unquoted value must not contain spaces; outside single quotes a backslash must start an escape dotenvy knows. Write values that contain `$`, spaces or backslashes in single quotes: dotenvy takes them literally, and so does python-dotenv unless the value contains `${`, `\\` or `\'`. A single-quoted value must not end with a backslash (`'abc\'`): dotenvy then reads the following lines into the entry and rejects it with them, and python-dotenv cannot read it either |
 | Version | 1.4.0 | 2.0.0 |
 
 ## Performance
@@ -677,18 +677,18 @@ Measured with `scripts/measure.sh` on a release build (`lto = "fat"`, `codegen-u
 | Measurement | Result | Target |
 | --- | ---: | ---: |
 | Daemon resident memory (RSS), idle | 12.9 MB | 50 MB |
-| Supervisor resident memory (RSS), one running job | 6.9 MB | 5 MB |
-| `qjob status`, mean of 100 calls | 5.7 ms | 20 ms |
+| Supervisor resident memory (RSS), one running job | 6.7 MB | 5 MB |
+| `qjob status`, mean of 100 calls | 5.5 ms | 20 ms |
 
 The 5 MB target for the supervisor's RSS is **not met**. RSS counts every resident page the process maps, including the pages of the shared `qjob` executable, which all supervisors (and the daemon and the CLI) map from the same file. Two more numbers from `/proc/<pid>/smaps_rollup` show what an additional job really costs:
 
 | Process | RSS | Pss | Private | Anonymous |
 | --- | ---: | ---: | ---: | ---: |
-| Daemon, idle | 12.9 MB | 10.2 MB | 10.1 MB | 2.6 MB |
-| Supervisor, one job running | 6.9 MB | 2.7 MB | 0.7 MB | 0.6 MB |
-| Supervisor, two jobs running | 6.9 MB | 2.1 MB | 0.7 MB | 0.6 MB |
+| Daemon, idle | 12.9 MB | 10.1 MB | 10.1 MB | 2.6 MB |
+| Supervisor, one job running | 6.7 MB | 2.6 MB | 0.8 MB | 0.7 MB |
+| Supervisor, two jobs running | 6.7 MB | 2.0 MB | 0.8 MB | 0.7 MB |
 
-Pss (proportional set size) divides each shared page by the number of processes that map it, so it is the share of the machine's memory that the process accounts for; the Pss of the first supervisor fell from 2.7 to 2.1 MB when a second one started. Private memory (private clean plus private dirty pages) is what is freed when only that process exits, and anonymous memory is its own heap and stack. Each additional running job therefore costs well under 1 MB of memory that no other process shares, plus its share of the common pages.
+Pss (proportional set size) divides each shared page by the number of processes that map it, so it is the share of the machine's memory that the process accounts for; the Pss of the first supervisor fell from 2.6 to 2.0 MB when a second one started. Private memory (private clean plus private dirty pages) is what is freed when only that process exits, and anonymous memory is its own heap and stack. Each additional running job therefore costs well under 1 MB of memory that no other process shares, plus its share of the common pages.
 
 Run `cargo build --release && scripts/dev-env.sh scripts/measure.sh` to repeat the measurement. It never touches an installed qjob or port 8000, and removes its database and temporary files when it ends.
 
