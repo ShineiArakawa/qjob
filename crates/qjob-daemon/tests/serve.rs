@@ -474,6 +474,33 @@ async fn vanished_job_cgroup_stops_the_daemon(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn job_cgroup_that_cannot_take_jobs_stops_the_daemon_at_once(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let id = small_job(&pool, tmp.path()).await;
+    let mut config = config(&pool, tmp.path());
+    // Prepared, but with no holder and no `cgroup.procs`: no job can be placed in it.
+    let root = fake_cgroup(tmp.path());
+    config.job_cgroup = Some(root.clone());
+    let url = config.db_url.clone();
+    let mut daemon = Daemon::start(config).await;
+
+    // The poll interval is an hour: only the engine's end can stop the daemon this soon.
+    let error = daemon
+        .finished()
+        .await
+        .expect_err("the daemon kept running with a job cgroup that cannot take jobs");
+
+    assert!(matches!(error, DaemonError::Other(_)), "{error:?}");
+    let message = format!("{error:#}");
+    assert!(message.contains(root.to_str().unwrap()), "{message}");
+    assert!(daemon.notices.all().iter().any(|m| m == "STOPPING=1"));
+    assert!(lock_is_free(&url).await);
+    let job = row(&pool, &id).await;
+    assert_eq!((job.status, job.started_at), (JobStatus::Queued, None));
+}
+
+#[sqlx::test(migrations = false)]
 async fn lost_lock_stops_the_daemon(pool: PgPool) {
     qjob_db::migrate(&pool).await.unwrap();
     let tmp = tempfile::tempdir().unwrap();

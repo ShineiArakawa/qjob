@@ -10,9 +10,10 @@ use qjob_core::schedule::{AGING_FACTOR, Limits, PlanInput, QueuedJob, RunningJob
 use qjob_db::{
     JobRow, ResourceRow, active_jobs, get_job, lock_resources, mark_running, queued_jobs,
 };
+use qjob_supervisor::cgroup::check_ready;
 use tracing::{debug, error, warn};
 
-use super::Engine;
+use super::{Engine, PassError};
 
 /// Queued jobs already warned about as unsatisfiable, under one resource configuration.
 #[derive(Debug, Default)]
@@ -47,8 +48,30 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Fails when the plan cannot be read or recorded; a job that cannot be launched is logged.
-    pub async fn tick(&mut self) -> anyhow::Result<()> {
+    /// [`PassError::Transient`] when the plan cannot be read or recorded. [`PassError::Fatal`]
+    /// when the job cgroup cannot take jobs, before anything is marked, or when the host fails a
+    /// launch; the jobs of the pass not launched yet then go back to the queue. A job that
+    /// cannot be launched for its own reasons is logged.
+    pub async fn tick(&mut self) -> Result<(), PassError> {
+        let started = self.mark_planned().await?;
+        debug!(started = started.len(), "scheduling pass");
+        for (launched, job) in started.iter().enumerate() {
+            match self.launch_started(job).await {
+                Ok(()) => {}
+                Err(PassError::Transient(error)) => warn!(job = %job.id, "{error:#}"),
+                Err(fatal) => {
+                    for job in &started[launched + 1..] {
+                        self.unstart(job).await;
+                    }
+                    return Err(fatal);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Plans the pass and marks its jobs running in one transaction; returns them as marked.
+    async fn mark_planned(&mut self) -> Result<Vec<JobRow>, PassError> {
         let mut tx = self.deps.pool.begin().await.context("planning")?;
         let resources = lock_resources(&mut tx)
             .await
@@ -82,6 +105,9 @@ impl Engine {
             aging_factor: AGING_FACTOR,
         });
         self.warn_unsatisfiable(&resources, &queued, &plan.unsatisfiable);
+        if !plan.starts.is_empty() {
+            self.check_cgroup().await.map_err(PassError::Fatal)?;
+        }
 
         let mut started = Vec::with_capacity(plan.starts.len());
         for start in plan.starts {
@@ -105,38 +131,42 @@ impl Engine {
             }
         }
         tx.commit().await.context("recording the started jobs")?;
-        debug!(started = started.len(), "scheduling pass");
-
-        for job in &started {
-            self.launch_started(job).await;
-        }
-        Ok(())
+        Ok(started)
     }
 
-    /// Launches a job this pass marked running, as recorded in `planned`; failures are logged.
+    /// Checks that the job cgroup, if any, can take jobs.
+    async fn check_cgroup(&self) -> anyhow::Result<()> {
+        let Some(root) = self.deps.cgroup.as_ref().map(|root| root.path.clone()) else {
+            return Ok(());
+        };
+        let shown = root.display().to_string();
+        tokio::task::spawn_blocking(move || check_ready(&root))
+            .await?
+            .with_context(|| format!("the job cgroup {shown} cannot take jobs"))
+    }
+
+    /// Launches a job this pass marked running, as recorded in `planned`.
     ///
     /// The job is read again in case it was cancelled meanwhile; if that read fails, it is
     /// launched as planned rather than left running without a supervisor.
-    async fn launch_started(&mut self, planned: &JobRow) {
+    async fn launch_started(&mut self, planned: &JobRow) -> Result<(), PassError> {
         let id = &planned.id;
         let fresh = match get_job(&self.deps.pool, id).await {
             Ok(Some(job)) if job.status.is_active() => Some(job),
             Ok(Some(job)) => {
                 debug!(job = %id, status = job.status.as_str(), "not starting an ended job");
-                return;
+                return Ok(());
             }
             Ok(None) => {
                 warn!(job = %id, "the job vanished before it could start");
-                return;
+                return Ok(());
             }
             Err(error) => {
                 warn!(job = %id, "cannot read the job again, starting it as planned: {error}");
                 None
             }
         };
-        if let Err(error) = self.launch(fresh.as_ref().unwrap_or(planned)).await {
-            warn!(job = %id, "{error:#}");
-        }
+        self.launch(fresh.as_ref().unwrap_or(planned)).await
     }
 
     fn warn_unsatisfiable(&mut self, resources: &ResourceRow, queued: &[JobRow], ids: &[JobId]) {

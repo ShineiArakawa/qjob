@@ -116,6 +116,34 @@ pub fn prepare_root(root: &Path) -> io::Result<Controllers> {
     Ok(parse_controllers(&content))
 }
 
+/// Checks that `root` can take jobs: `supervisor/cgroup.procs` exists and `holder/` is populated.
+///
+/// An empty `holder/` means that the unit's resident process is gone and systemd is about to
+/// stop the unit and everything in it.
+///
+/// # Errors
+/// Names the file that is missing or shows the holder gone.
+pub fn check_ready(root: &Path) -> io::Result<()> {
+    let procs = root.join(SUPERVISOR_GROUP).join("cgroup.procs");
+    fs::metadata(&procs)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", procs.display())))?;
+    let events = root.join(HOLDER_GROUP).join("cgroup.events");
+    let Some(text) = read_optional(&events)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} does not exist", events.display()),
+        ));
+    };
+    if flat_value(&text, "populated")? == Some(1) {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{} shows no holder process",
+            events.display()
+        )))
+    }
+}
+
 /// Formats CPU numbers as a cpuset list, e.g. `[0, 1, 2, 3, 8]` as `"0-3,8"`.
 #[must_use]
 pub fn format_cpu_list(cpus: &[u32]) -> String {
@@ -655,6 +683,25 @@ mod tests {
         assert!(error.contains(control.to_str().unwrap()), "{error}");
         assert!(error.contains("Permission denied"), "{error}");
         assert!(!tmp.path().join(SUPERVISOR_GROUP).exists());
+    }
+
+    #[test]
+    fn check_ready_needs_the_supervisor_group_and_a_holder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let procs = root.join("supervisor/cgroup.procs");
+        let events = root.join("holder/cgroup.events");
+        let error = |root: &Path| check_ready(root).unwrap_err().to_string();
+        assert!(error(root).contains(procs.to_str().unwrap()));
+        fs::create_dir(root.join("supervisor")).unwrap();
+        fs::write(&procs, "").unwrap();
+        assert!(error(root).contains(events.to_str().unwrap()));
+        fs::create_dir(root.join("holder")).unwrap();
+        fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+        assert!(error(root).contains(events.to_str().unwrap()));
+        fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+        check_ready(root).unwrap();
+        assert!(error(&root.join("gone")).contains("gone"));
     }
 
     #[test]

@@ -144,13 +144,14 @@ pub async fn wait_for_file(path: &Path) {
     }
 }
 
-/// Shuts the engine down and waits for `run` to return.
-pub async fn stop(handle: &EngineHandle, run: JoinHandle<()>) {
+/// Shuts the engine down and waits for `run` to return without an error.
+pub async fn stop(handle: &EngineHandle, run: JoinHandle<anyhow::Result<()>>) {
     tokio::time::timeout(LIMIT, handle.shutdown())
         .await
         .expect("the engine did not stop");
     tokio::time::timeout(LIMIT, run)
         .await
         .expect("the engine kept running after it answered")
+        .unwrap()
         .unwrap();
 }

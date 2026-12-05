@@ -10,13 +10,13 @@ use std::slice;
 use std::time::{Duration, Instant};
 
 use common::engine_setup::{
-    CPUS, JOB_PATH, LIMIT, current_user, deps, engine, engine_with, fake_dir, running_job, stop,
-    wait_finished, wait_for_file,
+    CPUS, JOB_PATH, LIMIT, cancelling_job, current_user, deps, engine, engine_with, fake_dir,
+    running_job, stop, wait_finished, wait_for_file,
 };
 use common::fake_supervisor::{Behavior, FINISHED_AT, Live, PEAK_MEM_MB};
 use jiff::Timestamp;
 use qjob_core::job::{FailReason, JobId, JobStatus};
-use qjob_daemon::engine::{CgroupRoot, Event, Outcome, decide};
+use qjob_daemon::engine::{CgroupRoot, Event, Outcome, PassError, decide};
 use qjob_daemon::jobenv::log_paths;
 use qjob_db::{
     JobRow, active_jobs, get_job, lock_job, lock_resources, mark_cancelling, update_resources,
@@ -382,22 +382,82 @@ async fn unknown_user_is_spawn_failure(pool: PgPool) {
     assert_eq!(traces(tmp.path(), &job.id), Vec::<String>::new());
 }
 
+/// [`running_job`] for a user that does not exist, then marked cancelling.
+async fn cancelling_job_of_nobody(pool: &PgPool, tmp: &Path) -> JobRow {
+    let job = running_job(pool, tmp, |job| {
+        job.username = "no-such-user-for-qjob-tests".into();
+    })
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    assert!(mark_cancelling(&mut tx, &job.id).await.unwrap());
+    tx.commit().await.unwrap();
+    get_job(pool, &job.id).await.unwrap().unwrap()
+}
+
 #[sqlx::test(migrations = false)]
-async fn unwritable_state_dir_is_spawn_failure(pool: PgPool) {
+async fn cancelled_job_that_cannot_start_is_cancelled(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut engine, _handle) = engine(&pool, tmp.path(), Behavior::Exit(0));
+    let job = cancelling_job_of_nobody(&pool, tmp.path()).await;
+
+    engine.launch(&job).await.unwrap();
+
+    let row = get_job(&pool, &job.id).await.unwrap().unwrap();
+    assert_eq!((row.status, row.fail_reason), (JobStatus::Cancelled, None));
+    assert!(row.finished_at.is_some());
+    assert_eq!(engine.watched(), Vec::<JobId>::new());
+    assert_eq!(traces(tmp.path(), &job.id), Vec::<String>::new());
+}
+
+/// Fatal error of a launch that the host could not carry out.
+fn host_failure(result: Result<(), PassError>) -> String {
+    match result {
+        Err(PassError::Fatal(error)) => format!("{error:#}"),
+        other => panic!("expected a host failure, got {other:?}"),
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn unwritable_state_dir_returns_the_job_to_the_queue(pool: PgPool) {
     qjob_db::migrate(&pool).await.unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let (mut engine, _handle) = engine(&pool, tmp.path(), Behavior::Exit(0));
     let job = running_job(&pool, tmp.path(), |_| {}).await;
     let state = tmp.path().join("state");
     fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
-    engine.launch(&job).await.unwrap();
+    let launched = engine.launch(&job).await;
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
 
+    let error = host_failure(launched);
+    assert!(error.contains(job.id.as_str()), "{error}");
+    assert!(error.contains("state/jobs"), "{error}");
     let row = get_job(&pool, &job.id).await.unwrap().unwrap();
-    assert_eq!(row.status, JobStatus::Failed);
-    assert_eq!(row.fail_reason, Some(FailReason::Spawn));
+    assert_eq!(row.status, JobStatus::Queued);
+    assert_eq!((row.assigned_cpus, row.assigned_gpus), (vec![], vec![]));
+    assert_eq!(
+        (row.started_at, row.log_stdout, row.log_stderr),
+        (None, None, None)
+    );
     assert_eq!(engine.watched(), Vec::<JobId>::new());
     assert_eq!(traces(tmp.path(), &job.id), Vec::<String>::new());
+    assert!(!state.join("jobs").exists());
+}
+
+#[sqlx::test(migrations = false)]
+async fn cancelled_job_is_not_requeued_after_a_host_failure(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut deps = deps(&pool, tmp.path(), Behavior::Exit(0));
+    deps.supervisor_cmd = vec![tmp.path().join("no-such-supervisor").into_os_string()];
+    let (mut engine, _handle) = engine_with(deps);
+    let job = cancelling_job(&pool, tmp.path()).await;
+
+    host_failure(engine.launch(&job).await);
+
+    let row = get_job(&pool, &job.id).await.unwrap().unwrap();
+    assert_eq!((row.status, row.fail_reason), (JobStatus::Cancelled, None));
+    assert!(!engine.job_dir(&job.id).exists());
 }
 
 // Cancellation and shutdown

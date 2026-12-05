@@ -557,6 +557,32 @@ pub async fn set_log_paths<'e>(
     Ok(())
 }
 
+/// Returns a running job whose supervisor never started to the queue; returns whether it changed.
+///
+/// Undoes [`mark_running`] and puts back the log paths the job had before [`set_log_paths`].
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub async fn requeue_job<'e>(
+    ex: impl PgExecutor<'e>,
+    id: &JobId,
+    log_stdout: Option<&str>,
+    log_stderr: Option<&str>,
+) -> Result<bool, DbError> {
+    let result = sqlx::query!(
+        "UPDATE qjob.jobs SET status = 'queued', assigned_cpus = '{}', assigned_gpus = '{}',
+                              started_at = NULL, log_stdout = $2, log_stderr = $3
+         WHERE id = $1 AND status = 'running'",
+        id.as_str(),
+        log_stdout,
+        log_stderr,
+    )
+    .execute(ex)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// Moves a running job to cancelling; returns whether it changed.
 ///
 /// # Errors

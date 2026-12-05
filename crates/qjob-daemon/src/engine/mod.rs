@@ -93,6 +93,17 @@ impl EngineHandle {
     }
 }
 
+/// Why a scheduling pass or a launch failed.
+#[derive(Debug, thiserror::Error)]
+pub enum PassError {
+    /// Something a later pass may not meet again, such as a lost database connection.
+    #[error(transparent)]
+    Transient(#[from] anyhow::Error),
+    /// The host cannot start supervisors; the engine stops, and the daemon with it.
+    #[error(transparent)]
+    Fatal(anyhow::Error),
+}
+
 /// The delegated cgroup that holds the supervisors and the jobs.
 #[derive(Clone, Debug)]
 pub struct CgroupRoot {
@@ -181,20 +192,24 @@ impl Engine {
     /// Sends itself [`Event::Tick`] every `poll_interval`, the first a full interval after the
     /// start. A scheduling pass covers every [`Event::Wake`] queued before it, so those are
     /// dropped; the other events keep their order. Failures are logged and the loop goes on.
-    pub async fn run(mut self) {
+    ///
+    /// # Errors
+    ///
+    /// Ends at once with a pass's [`PassError::Fatal`].
+    pub async fn run(mut self) -> anyhow::Result<()> {
         let period = self.deps.poll_interval;
         let mut ticks = interval_at(Instant::now() + period, period);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut backlog = VecDeque::new();
         while let Some(event) = self.next_event(&mut backlog, &mut ticks).await {
             match event {
-                Event::Wake => self.schedule(&mut backlog).await,
+                Event::Wake => self.schedule(&mut backlog).await?,
                 Event::Tick => {
                     self.retry_pending().await;
                     if let Err(error) = self.reconcile().await {
                         warn!("cannot reconcile the jobs: {error:#}");
                     }
-                    self.schedule(&mut backlog).await;
+                    self.schedule(&mut backlog).await?;
                 }
                 Event::Cancel(id) => self.cancel(&id),
                 Event::SupervisorExited(id) => {
@@ -206,10 +221,11 @@ impl Engine {
                 }
                 Event::Shutdown(reply) => {
                     let _ = reply.send(());
-                    return;
+                    return Ok(());
                 }
             }
         }
+        Ok(())
     }
 
     /// The backlog's first event, else the next one queued or due on `ticks`; `None` once the
@@ -229,16 +245,19 @@ impl Engine {
     }
 
     /// Runs a scheduling pass, after moving the events queued so far to `backlog` minus the
-    /// wake-ups the pass covers.
-    async fn schedule(&mut self, backlog: &mut VecDeque<Event>) {
+    /// wake-ups the pass covers; only a fatal failure is returned.
+    async fn schedule(&mut self, backlog: &mut VecDeque<Event>) -> anyhow::Result<()> {
         while let Ok(event) = self.rx.try_recv() {
             if !matches!(event, Event::Wake) {
                 backlog.push_back(event);
             }
         }
-        if let Err(error) = self.tick().await {
-            warn!("cannot schedule the queue: {error:#}");
+        match self.tick().await {
+            Err(PassError::Transient(error)) => warn!("cannot schedule the queue: {error:#}"),
+            Err(PassError::Fatal(error)) => return Err(error),
+            Ok(()) => {}
         }
+        Ok(())
     }
 
     /// Sends SIGTERM to the supervisor of `id`; does nothing if none is running.

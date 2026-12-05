@@ -6,7 +6,7 @@ use qjob_db::{
     Finalization, JobCounts, JobFilter, JobRow, JobSort, NewJob, ResourceRow, active_jobs,
     count_jobs, finalize_job, get_job, get_resources, insert_job, insert_token, list_jobs,
     lock_job, lock_resources, mark_cancelled_queued, mark_cancelling, mark_running, migrate,
-    queued_jobs, update_resources, user_for_token_hash,
+    queued_jobs, requeue_job, set_log_paths, update_resources, user_for_token_hash,
 };
 use sqlx::PgPool;
 
@@ -219,6 +219,55 @@ async fn mark_cancelled_queued_only_affects_queued(pool: PgPool) {
     assert_eq!(job.finished_at, Some(now));
     let job = get_job(&pool, &running).await.unwrap().unwrap();
     assert_eq!((job.status, job.finished_at), (JobStatus::Running, None));
+}
+
+#[sqlx::test(migrations = false)]
+async fn requeue_job_undoes_the_start_of_a_running_job_only(pool: PgPool) {
+    migrate(&pool).await.unwrap();
+    let mut job = new_job("a");
+    job.log_stdout = Some("/logs/submitted.out".to_owned());
+    let queued = insert(&pool, job).await;
+    let mut tx = pool.begin().await.unwrap();
+    let started = ts("2026-01-02T03:04:05Z");
+    assert!(
+        mark_running(&mut tx, &queued.id, &[3, 1], &[0], started)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    set_log_paths(&pool, &queued.id, "/logs/a.out", "/logs/a.err")
+        .await
+        .unwrap();
+    let (stdout, stderr) = (queued.log_stdout.as_deref(), queued.log_stderr.as_deref());
+
+    assert!(
+        requeue_job(&pool, &queued.id, stdout, stderr)
+            .await
+            .unwrap()
+    );
+    let requeued = get_job(&pool, &queued.id).await.unwrap().unwrap();
+    assert_eq!(format!("{requeued:?}"), format!("{queued:?}"));
+    assert!(
+        !requeue_job(&pool, &queued.id, stdout, stderr)
+            .await
+            .unwrap()
+    );
+
+    for status in [
+        JobStatus::Cancelling,
+        JobStatus::Done,
+        JobStatus::Failed,
+        JobStatus::Cancelled,
+    ] {
+        let id = seed(&pool, "a", 50, status, "2026-01-01T00:00:00Z", None, None).await;
+        let before = get_job(&pool, &id).await.unwrap().unwrap();
+        assert!(
+            !requeue_job(&pool, &id, None, None).await.unwrap(),
+            "{status:?}"
+        );
+        let after = get_job(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(format!("{before:?}"), format!("{after:?}"));
+    }
 }
 
 fn failure() -> Finalization {

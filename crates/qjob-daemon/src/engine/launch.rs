@@ -9,55 +9,114 @@ use std::process::Child;
 
 use anyhow::Context;
 use jiff::Timestamp;
-use qjob_core::job::{FailReason, JobStatus};
-use qjob_db::{Finalization, JobRow, finalize_job, get_resources, set_log_paths};
+use qjob_core::job::{FailReason, JobId, JobStatus};
+use qjob_db::{
+    Finalization, JobRow, finalize_job, get_resources, lock_job, requeue_job, set_log_paths,
+};
 use qjob_spawn::{Credentials, Output, SpawnSpec, pidfd_open, spawn};
 use qjob_supervisor::cgroup::SUPERVISOR_GROUP;
 use qjob_supervisor::protocol::{CgroupSpec, JobSpec, LOG_FILE, SPEC_FILE, write_json};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
-use super::Engine;
+use super::{Engine, PassError};
 use crate::jobenv::{FALLBACK_PATH, log_paths, lookup_user};
 
 /// Seconds a job gets between SIGTERM and the kill.
 const TERM_GRACE_SEC: u32 = 10;
 
+/// Why a job's supervisor was not started.
+enum StartError {
+    /// The job itself cannot run, for example its user does not exist.
+    Job(anyhow::Error),
+    /// The host failed: database, state directory, job cgroup or supervisor executable.
+    Host(anyhow::Error),
+    /// The start broke off where a supervisor may already run; reconciliation settles the job.
+    Unknown(anyhow::Error),
+}
+
 impl Engine {
     /// Records the log paths of `job`, which the database already marks running, and starts
-    /// its supervisor.
+    /// its supervisor. Nothing of a job that does not start is left in the state directory.
     ///
-    /// A job that cannot be started is recorded as failed (`spawn`); nothing of it is left
-    /// in the state directory.
+    /// A job that cannot run is recorded as failed (`spawn`), or as cancelled once it is
+    /// cancelling. When the host fails, no supervisor exists: the job goes back to the queue
+    /// (a cancelling one is recorded as cancelled) and the failure is fatal.
     ///
     /// # Errors
     ///
-    /// Fails only when such a failure cannot be recorded in the database.
-    pub async fn launch(&mut self, job: &JobRow) -> anyhow::Result<()> {
+    /// [`PassError::Fatal`] when the host fails, or when the start breaks off and a supervisor
+    /// may run (the job is then left to [`Engine::reconcile`]); [`PassError::Transient`] when
+    /// the end of a job that cannot run cannot be recorded.
+    pub async fn launch(&mut self, job: &JobRow) -> Result<(), PassError> {
         match self.start(job).await {
             Ok((child, pidfd)) => {
                 info!(job = %job.id, pid = child.id(), "started the supervisor");
                 self.watch(&job.id, pidfd, Some(child));
                 Ok(())
             }
-            Err(error) => {
+            Err(StartError::Job(error)) => {
                 warn!(job = %job.id, "cannot start the job: {error:#}");
-                let failure = Finalization {
-                    status: JobStatus::Failed,
-                    fail_reason: Some(FailReason::Spawn),
-                    exit_code: None,
-                    finished_at: Timestamp::now(),
-                    peak_mem_mb: None,
-                };
-                finalize_job(&self.deps.pool, &job.id, &failure)
+                self.end_unstarted(&job.id)
                     .await
                     .with_context(|| format!("recording that job {} could not start", job.id))?;
                 self.handle.wake();
                 Ok(())
             }
+            Err(StartError::Host(error)) => {
+                self.unstart(job).await;
+                Err(PassError::Fatal(error.context(format!(
+                    "cannot start a supervisor for job {}",
+                    job.id
+                ))))
+            }
+            Err(StartError::Unknown(error)) => Err(PassError::Fatal(error.context(format!(
+                "starting the supervisor of job {} broke off",
+                job.id
+            )))),
         }
     }
 
-    async fn start(&self, job: &JobRow) -> anyhow::Result<(Child, OwnedFd)> {
+    /// Records a job that cannot run as failed (`spawn`), or as cancelled if it is cancelling.
+    async fn end_unstarted(&self, id: &JobId) -> anyhow::Result<()> {
+        let mut tx = self.deps.pool.begin().await?;
+        let Some(row) = lock_job(&mut tx, id).await? else {
+            return Ok(());
+        };
+        let (status, fail_reason) = if row.status == JobStatus::Cancelling {
+            (JobStatus::Cancelled, None)
+        } else {
+            (JobStatus::Failed, Some(FailReason::Spawn))
+        };
+        finalize_job(&mut *tx, id, &unstarted(status, fail_reason)).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Returns `job`, marked running by this pass but given no supervisor, to the queue; ends
+    /// it as cancelled if it is cancelling. Failures are logged.
+    pub(super) async fn unstart(&self, job: &JobRow) {
+        let id = &job.id;
+        let (stdout, stderr) = (job.log_stdout.as_deref(), job.log_stderr.as_deref());
+        let undone = async {
+            if requeue_job(&self.deps.pool, id, stdout, stderr).await? {
+                return Ok("returned the job to the queue");
+            }
+            let cancelled = unstarted(JobStatus::Cancelled, None);
+            if finalize_job(&self.deps.pool, id, &cancelled).await? {
+                return Ok("the job was cancelled before it could start");
+            }
+            anyhow::Ok("the job is no longer active")
+        };
+        match undone.await {
+            Ok(what) => info!(job = %id, "{what}"),
+            Err(error) => error!(
+                job = %id,
+                "cannot return the job to the queue; the next start records it as lost: {error:#}"
+            ),
+        }
+    }
+
+    async fn start(&self, job: &JobRow) -> Result<(Child, OwnedFd), StartError> {
         let spec = self.job_spec(job).await?;
         set_log_paths(
             &self.deps.pool,
@@ -66,22 +125,31 @@ impl Engine {
             &spec.log_stderr.to_string_lossy(),
         )
         .await
-        .context("recording the log paths")?;
+        .context("recording the log paths")
+        .map_err(StartError::Host)?;
         let dir = self.job_dir(&job.id);
-        let command = self.supervisor_command(&dir)?;
+        let command = self.supervisor_command(&dir).map_err(StartError::Host)?;
         let jobs = self.deps.state_dir.join("jobs");
-        tokio::task::spawn_blocking(move || start_supervisor(&jobs, &dir, &spec, &command)).await?
+        tokio::task::spawn_blocking(move || start_supervisor(&jobs, &dir, &spec, &command))
+            .await
+            .map_err(|error| StartError::Unknown(error.into()))?
+            .map_err(StartError::Host)
     }
 
-    async fn job_spec(&self, job: &JobRow) -> anyhow::Result<JobSpec> {
-        let mem_limit_mb = self.memory_limited().await?.then_some(job.req_mem_mb);
+    async fn job_spec(&self, job: &JobRow) -> Result<JobSpec, StartError> {
+        let mem_limit_mb = self
+            .memory_limited()
+            .await
+            .map_err(StartError::Host)?
+            .then_some(job.req_mem_mb);
         let (user, workdir, (log_stdout, log_stderr)) = {
             let job = job.clone();
-            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                let user = lookup_user(&job.username)?;
+            tokio::task::spawn_blocking(move || -> Result<_, StartError> {
+                let user = lookup_user(&job.username).map_err(StartError::Job)?;
                 Ok((user, workdir(&job), logs(&job)))
             })
-            .await??
+            .await
+            .map_err(|error| StartError::Host(error.into()))??
         };
         let path = self.deps.env.path_for(&user).await;
         let env = self.deps.env.build(
@@ -158,6 +226,17 @@ impl Engine {
             stdout: Output::Null,
             stderr: Output::File(dir.join(LOG_FILE)),
         })
+    }
+}
+
+/// The end of a job that never got a supervisor.
+fn unstarted(status: JobStatus, fail_reason: Option<FailReason>) -> Finalization {
+    Finalization {
+        status,
+        fail_reason,
+        exit_code: None,
+        finished_at: Timestamp::now(),
+        peak_mem_mb: None,
     }
 }
 

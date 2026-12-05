@@ -2,7 +2,8 @@
 
 mod common;
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::slice;
 use std::time::{Duration, Instant};
 
@@ -14,10 +15,11 @@ use common::fake_supervisor::{Behavior, Live};
 use common::logs::Logs;
 use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
 use qjob_core::job::{FailReason, JobId, JobStatus};
-use qjob_daemon::engine::{Engine, EngineHandle, Event};
+use qjob_daemon::engine::{CgroupRoot, Engine, EngineHandle, Event, PassError};
 use qjob_db::{
     JobRow, get_job, lock_resources, mark_cancelled_queued, queued_jobs, update_resources,
 };
+use qjob_supervisor::cgroup::Controllers;
 use sqlx::PgPool;
 use tokio::sync::oneshot;
 use tracing::{Instrument, Level};
@@ -359,6 +361,155 @@ async fn failed_launch_does_not_stop_the_others(pool: PgPool) {
     wind_down(&pool, engine, &handle, fakes).await;
 }
 
+// Host failures
+
+/// A directory standing in for a job cgroup that can take jobs.
+fn ready_cgroup(tmp: &Path) -> PathBuf {
+    let root = tmp.join("cgroup");
+    for group in ["supervisor", "holder"] {
+        fs::create_dir_all(root.join(group)).unwrap();
+    }
+    fs::write(root.join("supervisor/cgroup.procs"), "").unwrap();
+    fs::write(root.join("holder/cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+    root
+}
+
+fn fatal(result: Result<(), PassError>) -> String {
+    match result {
+        Err(PassError::Fatal(error)) => format!("{error:#}"),
+        other => panic!("expected a fatal error, got {other:?}"),
+    }
+}
+
+/// Asserts that job `id` is queued as submitted, with nothing of it in the state directory.
+async fn assert_queued(pool: &PgPool, tmp: &Path, id: &JobId) {
+    let job = row(pool, id).await;
+    assert_eq!(job.status, JobStatus::Queued);
+    assert_eq!((job.assigned_cpus, job.assigned_gpus), (vec![], vec![]));
+    assert_eq!(job.started_at, None);
+    assert_eq!((job.log_stdout, job.log_stderr), (None, None));
+    assert!(!tmp.join("state/jobs").join(id.as_str()).exists());
+}
+
+#[sqlx::test(migrations = false)]
+async fn unusable_job_cgroup_starts_nothing(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let root = ready_cgroup(tmp.path());
+    let mut deps = deps(&pool, tmp.path(), Behavior::UntilTerm);
+    deps.cgroup = Some(CgroupRoot {
+        path: root.clone(),
+        controllers: Controllers {
+            cpuset: false,
+            memory: false,
+        },
+    });
+    let (mut engine, handle) = engine_with(deps);
+    let ids = [
+        submit(&pool, tmp.path(), 1, 0).await,
+        submit(&pool, tmp.path(), 1, 0).await,
+    ];
+    let events = root.join("holder/cgroup.events");
+    let procs = root.join("supervisor/cgroup.procs");
+
+    fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+    let error = fatal(engine.tick().await);
+    assert!(error.contains(events.to_str().unwrap()), "{error}");
+    fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+    fs::remove_file(&procs).unwrap();
+    let error = fatal(engine.tick().await);
+    assert!(error.contains(procs.to_str().unwrap()), "{error}");
+    fs::remove_dir_all(&root).unwrap();
+    fatal(engine.tick().await);
+
+    for id in &ids {
+        assert_queued(&pool, tmp.path(), id).await;
+    }
+    assert_eq!(engine.watched(), Vec::<JobId>::new());
+    assert_eq!(fs::read_dir(fake_dir(tmp.path())).unwrap().count(), 1);
+
+    ready_cgroup(tmp.path());
+    engine.tick().await.unwrap();
+    let fakes = Fakes::of(tmp.path(), &ids).await;
+    for id in &ids {
+        assert_eq!(row(&pool, id).await.status, JobStatus::Running);
+    }
+    wind_down(&pool, engine, &handle, fakes).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_empty_pass_does_not_look_at_the_job_cgroup(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut deps = deps(&pool, tmp.path(), Behavior::UntilTerm);
+    deps.cgroup = Some(CgroupRoot {
+        path: tmp.path().join("no-such-cgroup"),
+        controllers: Controllers {
+            cpuset: false,
+            memory: false,
+        },
+    });
+    let (mut engine, _handle) = engine_with(deps);
+
+    engine.tick().await.unwrap();
+}
+
+#[sqlx::test(migrations = false)]
+async fn unusable_job_cgroup_ends_the_engine(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut deps = deps(&pool, tmp.path(), Behavior::UntilTerm);
+    deps.cgroup = Some(CgroupRoot {
+        path: tmp.path().join("no-such-cgroup"),
+        controllers: Controllers {
+            cpuset: false,
+            memory: false,
+        },
+    });
+    let (engine, handle) = engine_with(deps);
+    let id = submit(&pool, tmp.path(), 1, 0).await;
+
+    let run = tokio::spawn(engine.run());
+    handle.wake();
+    let ended = tokio::time::timeout(LIMIT, run)
+        .await
+        .expect("the engine kept running")
+        .unwrap();
+
+    let error = format!(
+        "{:#}",
+        ended.expect_err("the engine ended without an error")
+    );
+    assert!(error.contains("no-such-cgroup"), "{error}");
+    assert_queued(&pool, tmp.path(), &id).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn failed_supervisor_start_returns_the_pass_to_the_queue(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let mut deps = deps(&pool, tmp.path(), Behavior::UntilTerm);
+    let missing = tmp.path().join("no-such-supervisor");
+    deps.supervisor_cmd = vec![missing.clone().into_os_string()];
+    let (mut engine, _handle) = engine_with(deps);
+    let ids = [
+        submit(&pool, tmp.path(), 1, 1).await,
+        submit(&pool, tmp.path(), 1, 1).await,
+    ];
+
+    let error = fatal(engine.tick().await);
+
+    assert!(error.contains("starting the supervisor"), "{error}");
+    for id in &ids {
+        assert_queued(&pool, tmp.path(), id).await;
+    }
+    assert_eq!(engine.watched(), Vec::<JobId>::new());
+    let jobs = fs::read_dir(tmp.path().join("state/jobs")).unwrap().count();
+    assert_eq!(jobs, 0);
+}
+
 // The event loop
 
 #[sqlx::test(migrations = false)]
@@ -429,7 +580,11 @@ async fn queued_wakes_cost_one_pass(pool: PgPool) {
         .await
         .expect("the engine did not stop")
         .unwrap();
-    tokio::time::timeout(LIMIT, run).await.unwrap().unwrap();
+    tokio::time::timeout(LIMIT, run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     assert_eq!(row(&pool, &waiting).await.status, JobStatus::Running);
     fakes.add(tmp.path(), slice::from_ref(&waiting)).await;

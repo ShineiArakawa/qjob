@@ -156,8 +156,8 @@ pub async fn prepare(config: &DaemonConfig) -> Result<Prepared, DaemonError> {
 /// Reconciles the jobs, starts the engine and wakes it, serves (TLS when `config.tls` is
 /// set) and sends `READY=1` through `notify` once the server accepts. Every `poll_interval`
 /// it checks that the lock connection answers, that the job cgroup still exists and that the
-/// server and the engine still run, and sends `STATUS=`. A failed check stops the daemon like
-/// `shutdown` and is returned as an error. Stopping sends `STOPPING=1`, lets requests in
+/// server still runs, and sends `STATUS=`. A failed check, or the engine's end, stops the
+/// daemon like `shutdown` and is returned as an error. Stopping sends `STOPPING=1`, lets requests in
 /// flight finish for up to 10 seconds, stops the engine and releases the lock; supervisors
 /// and jobs are left running. An engine that does not stop within 10 seconds is left behind:
 /// jobs its current pass had marked running but not yet launched are recorded as lost by the
@@ -182,12 +182,12 @@ pub async fn serve(
     } = prepared;
     let cgroup_dir = cgroup.as_ref().map(|root| root.path.clone());
     let result = match start(config, &pool, cgroup, host, listener).await {
-        Ok(running) => {
+        Ok(mut running) => {
             notify(NotifyState::Ready);
             let checks = Checks {
                 lock: &mut lock,
                 cgroup: cgroup_dir.as_deref(),
-                running: &running,
+                running: &mut running,
             };
             let outcome = checks
                 .until(shutdown, config.poll_interval, &pool, &notify)
@@ -364,7 +364,8 @@ fn open_cgroup(path: PathBuf) -> Result<CgroupRoot, DaemonError> {
 /// The engine and the server, once both run.
 struct Running {
     engine: EngineHandle,
-    engine_task: JoinHandle<()>,
+    /// `None` once the engine's end has been seen.
+    engine_task: Option<JoinHandle<anyhow::Result<()>>>,
     server: Handle<SocketAddr>,
     server_task: JoinHandle<io::Result<()>>,
 }
@@ -420,7 +421,7 @@ async fn start(
     let server_task = spawn_server(listener, tls, app, server.clone());
     let running = Running {
         engine,
-        engine_task,
+        engine_task: Some(engine_task),
         server,
         server_task,
     };
@@ -452,6 +453,20 @@ fn spawn_server(
 }
 
 impl Running {
+    /// Waits until the engine ends by itself and returns why; never completes once that is seen.
+    async fn engine_end(&mut self) -> anyhow::Error {
+        let Some(task) = self.engine_task.as_mut() else {
+            return std::future::pending().await;
+        };
+        let ended = task.await;
+        self.engine_task = None;
+        match ended {
+            Ok(Ok(())) => anyhow!("the engine has stopped"),
+            Ok(Err(error)) => error.context("the engine has stopped"),
+            Err(error) => anyhow!("the engine has failed: {error}"),
+        }
+    }
+
     /// Stops serving, then the engine; supervisors and jobs are left alone.
     async fn stop(self) {
         self.server.graceful_shutdown(Some(DRAIN_TIMEOUT));
@@ -460,7 +475,9 @@ impl Running {
             Ok(Err(error)) => warn!("the HTTP server failed: {error}"),
             Err(error) => warn!("the HTTP server task failed: {error}"),
         }
-        let mut engine_task = self.engine_task;
+        let Some(mut engine_task) = self.engine_task else {
+            return;
+        };
         let engine = self.engine;
         let stopped = timeout(ENGINE_STOP_TIMEOUT, async {
             engine.shutdown().await;
@@ -468,8 +485,9 @@ impl Running {
         })
         .await;
         match stopped {
-            Ok(Ok(())) => info!("the engine has stopped"),
-            Ok(Err(error)) => error!("the engine failed: {error}"),
+            Ok(Ok(Ok(()))) => info!("the engine has stopped"),
+            Ok(Ok(Err(error))) => error!("the engine has stopped: {error:#}"),
+            Ok(Err(error)) => error!("the engine has failed: {error}"),
             Err(_) => {
                 error!(
                     "the engine did not stop within {ENGINE_STOP_TIMEOUT:?}; leaving it: jobs it \
@@ -486,12 +504,13 @@ impl Running {
 struct Checks<'a> {
     lock: &'a mut SchedulerLock,
     cgroup: Option<&'a Path>,
-    running: &'a Running,
+    running: &'a mut Running,
 }
 
 impl Checks<'_> {
     /// Reports the job counts, then checks and reports them again every `period`, until
-    /// `shutdown` completes or a check fails. Everything is raced against `shutdown`.
+    /// `shutdown` completes, a check fails or the engine ends. Everything is raced against
+    /// `shutdown`; between checks, also against the engine's end.
     async fn until(
         mut self,
         shutdown: impl Future<Output = ()>,
@@ -509,7 +528,12 @@ impl Checks<'_> {
         }
         loop {
             tokio::select! {
+                biased;
                 () = &mut shutdown => return Ok(()),
+                error = self.running.engine_end() => {
+                    error!("stopping: {error:#}");
+                    return Err(error.into());
+                }
                 _ = ticks.tick() => {}
             }
             let pass = async {
@@ -546,10 +570,6 @@ impl Checks<'_> {
         anyhow::ensure!(
             !self.running.server_task.is_finished(),
             "the HTTP server has stopped"
-        );
-        anyhow::ensure!(
-            !self.running.engine_task.is_finished(),
-            "the engine has stopped"
         );
         Ok(())
     }
