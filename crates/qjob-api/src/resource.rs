@@ -69,7 +69,7 @@ pub struct ResourceUpdateRequest {
     /// New GPU count (at most 1024).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_gpus: Option<u32>,
-    /// New GPU ID list (IDs up to 2147483647).
+    /// New GPU ID list (at most 1024 IDs, each up to 2147483647).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_ids: Option<Vec<u32>>,
     /// New memory in megabytes (1 to 2147483647).
@@ -89,8 +89,9 @@ impl ResourceUpdateRequest {
     /// # Errors
     ///
     /// Returns the message when no field is set (`enforce_mem` counts), a positive-only field is
-    /// zero, a field is above its bound ([`MAX_CPUS`], [`MAX_GPUS`], else what the database
-    /// stores), `gpu_ids` has duplicates, or `total_gpus` disagrees with `gpu_ids`.
+    /// zero, a field is above its bound ([`MAX_CPUS`], [`MAX_GPUS`] also for the length of
+    /// `gpu_ids`, else what the database stores), `gpu_ids` has duplicates, or `total_gpus`
+    /// disagrees with `gpu_ids`.
     pub fn validate(&self) -> Result<(), String> {
         if self.total_cpus.is_none()
             && self.total_gpus.is_none()
@@ -121,6 +122,11 @@ impl ResourceUpdateRequest {
             if value.is_some_and(|value| value > max) {
                 return Err(format!("{name} must be at most {max}."));
             }
+        }
+        if let Some(ids) = &self.gpu_ids
+            && !u32::try_from(ids.len()).is_ok_and(|count| count <= MAX_GPUS)
+        {
+            return Err(format!("gpu_ids must name at most {MAX_GPUS} GPUs."));
         }
         if let Some(ids) = &self.gpu_ids {
             let mut sorted = ids.clone();

@@ -120,6 +120,12 @@ fn validate_upper_bounds() {
         refused(json!({"total_gpus": 1025})),
         "total_gpus must be at most 1024."
     );
+    let ids = |n: u32| (0..n).collect::<Vec<u32>>();
+    assert!(update(json!({ "gpu_ids": ids(1024) })).validate().is_ok());
+    assert_eq!(
+        refused(json!({ "gpu_ids": ids(1025) })),
+        "gpu_ids must name at most 1024 GPUs."
+    );
     assert!(
         update(json!({"gpu_ids": [2_147_483_647]}))
             .validate()

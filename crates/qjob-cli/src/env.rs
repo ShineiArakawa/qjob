@@ -138,6 +138,8 @@ fn parse(text: &[u8]) -> (HashMap<String, OsString>, Vec<usize>) {
             Ok((name, value)) => {
                 entries.insert(name, OsString::from(value));
             }
+            // Bytes that are not UTF-8 fail the line being read, comment or not.
+            Err(dotenvy::Error::Io(_)) => bad.push(handed_out.get()),
             Err(_) => bad.push(statement_start(text, done).unwrap_or(handed_out.get())),
         }
         done = handed_out.get();
@@ -269,6 +271,13 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_is_not_utf8_is_reported_as_itself() {
+        let (entries, bad) = parse(b"A=1\n# caf\xe9\nB=2\n");
+        assert_eq!(bad, [2]);
+        assert_eq!((&entries["A"], &entries["B"]), (&"1".into(), &"2".into()));
+    }
+
+    #[test]
     fn an_unreadable_default_file_is_a_warning() {
         if nix::unistd::geteuid().is_root() {
             return;
@@ -321,5 +330,9 @@ mod tests {
         // Outside single quotes, `\` must start an escape that dotenvy knows.
         assert_eq!(parse(b"A=a\\b\n").1, [1]);
         assert_eq!(parse(b"A=\"a\\b\"\n").1, [1]);
+        // A single-quoted value must not end with `\`: the lines after it are read into it, and
+        // the entry fails with them.
+        let (entries, bad) = parse(b"A='x\\'\nB=2\n");
+        assert_eq!((entries.len(), bad), (0, vec![1]));
     }
 }

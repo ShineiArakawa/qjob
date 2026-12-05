@@ -357,6 +357,10 @@ async fn put_values_the_database_cannot_hold_returns_422(pool: PgPool) {
             json!({ "total_gpus": 4_294_967_295_u32 }),
             "total_gpus must be at most 1024.",
         ),
+        (
+            json!({ "gpu_ids": (0..1025).collect::<Vec<u32>>() }),
+            "gpu_ids must name at most 1024 GPUs.",
+        ),
     ];
     for (body, detail) in cases {
         let (status, headers, body) = admin_put(&mut app, body).await;
