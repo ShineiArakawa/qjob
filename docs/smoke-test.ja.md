@@ -6,7 +6,7 @@ English: [smoke-test.md](smoke-test.md)
 
 > **警告: この手順の大部分はシステムを変更します。**
 >
-> - **パート A**(ステップ 1–3)は、何もインストールせず、何も変更しません。インストール済みのサービスとそのユニット、本番のデータベースにも触れません。ただし、次のものを起動・作成します。root でテストを実行するコンテナ(ステップ 1)、ホスト上で root として実行するテスト一式(ステップ 2)、cgroup を委譲したシステムの一時ユニット `qjob-smoke-cgroup.service` と、テストが作成して削除する `qjob-test-jobs-root-*` という名前のユニット(ステップ 3)、テスト用データベースを作成・削除する使い捨ての PostgreSQL ロールです。テストは root とユーザー `nobody` のプロセスを起動します。ホストが空いているときに実行してください。
+> - **パート A**(ステップ 1–3)は、何もインストールせず、何も変更しません。インストール済みのサービスとそのユニット、本番のデータベースにも触れません。ただし、次のものを起動・作成します。root でテストを実行するコンテナ(ステップ 1)、ホスト上で root として実行するテスト一式(ステップ 2)、cgroup を委譲したシステムの一時ユニット `qjob-smoke-cgroup.service` と、テストが作成して削除する `qjob-test-jobs-root-*` という名前のユニット(ステップ 3)、専用のデータベースを持ち、テスト用データベースを作成・削除する使い捨ての PostgreSQL ロールです。テストは root とユーザー `nobody` のプロセスを起動します。ホストが空いているときに実行してください。
 > - **パート B**(ステップ 4–14)は、systemd のユニットをインストールし、systemd-logind のドロップインを書き込み、サービスを起動・停止し、制限を設定します。**Python 版のユニット(`qjob-server.service`、`qjob-scheduler.service`)が存在する間は、`qjob admin install` は実行を拒否します。そして、`qjob admin uninstall` はそれらのユニットを削除します。したがって、Python 版が稼働しているホストでパート B を実行すると、本番の qjob の運用が止まります。また、Python 版のスケジューラを停止すると、実行中のジョブは終了させられます。** パート B は、計画した保守時間の中で、実行中のジョブも待機中のジョブもないときにだけ実施してください。実施する前に、末尾の「Python 版への切り戻し」を読んでください。
 > - パート B では、本番のデータに触れないよう、ステップが許す限りテスト用データベースとテスト用ポート(8100)を使います。ただし、ユニット、logind のドロップイン、cgroup はシステム全体に効くもので、本番と切り離せません。
 > - ステップ 5–13 には 2 つ目の端末が必要です。ステップ 5 以降は、自分のシェルとテスト用アカウントのシェルを並べて開いておきます(ステップ 11 では両方を使います)。ステップ 13 には、テスト用アカウントとしてホストに SSH でログインできることが必要です。ステップ 14 で、パート B がインストールしたものを削除します。
@@ -47,29 +47,31 @@ all groups passed
 
 ### 2. `requires root` の印が付いたすべてのテスト(ホスト上で実行)
 
-データベースを使うテストには、データベースを作成できる PostgreSQL ロールが必要です。`sqlx::test` は、テストごとにデータベースを 1 つ作成し、削除します。使い捨てのロールを作成してください(本番のロールは決して使わないでください)。その名前がすでに使われていれば、次の確認で止まります。
+データベースを使うテストには、データベースを作成できる PostgreSQL ロールが必要です。`sqlx::test` は、テストごとにデータベースを 1 つ作成し、削除します。その管理情報(スキーマ `_sqlx_test`)は `DATABASE_URL` が指すデータベースに置かれます。ロールは `postgres` にスキーマを作れないので、ロール専用のデータベースが必要です。使い捨てのロールとそのデータベースを作成してください(本番のロールは決して使わないでください)。名前がすでに使われていれば、次の確認で止まります。
 
 ```bash
-if sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'qjobtest'" | grep -q 1; then
-  echo "STOP: the PostgreSQL role qjobtest already exists; do not continue (the end of Part A would drop it). Choose another name everywhere." >&2
+if sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'qjobtest' UNION ALL SELECT 1 FROM pg_database WHERE datname = 'qjobtest'" | grep -q 1; then
+  echo "STOP: a PostgreSQL role or database qjobtest already exists; do not continue (the end of Part A would drop it). Choose another name everywhere." >&2
 else
   sudo -u postgres psql -v ON_ERROR_STOP=1 \
     -c "CREATE ROLE qjobtest LOGIN CREATEDB PASSWORD 'testpass'" \
-    -c "COMMENT ON ROLE qjobtest IS 'qjob-smoke-test'" && echo "created qjobtest"
+    -c "COMMENT ON ROLE qjobtest IS 'qjob-smoke-test'" \
+    -c "CREATE DATABASE qjobtest OWNER qjobtest" \
+    -c "COMMENT ON DATABASE qjobtest IS 'qjob-smoke-test'" && echo "created qjobtest"
 fi
-export DATABASE_URL=postgres://qjobtest:testpass@127.0.0.1:5432/postgres
+export DATABASE_URL=postgres://qjobtest:testpass@127.0.0.1:5432/qjobtest
 ```
 
-`STOP` と表示された場合は、ここで中止し、これ以降のコマンドを一切実行しないでください。ロールに付けたコメントは、この手順で作成したことを示す印です。パート A の最後では、この印のあるロールだけを削除します。
+`STOP` と表示された場合は、ここで中止し、これ以降のコマンドを一切実行しないでください。ロールとデータベースに付けたコメントは、この手順で作成したことを示す印です。パート A の最後では、この印のあるロールだけを、そのデータベースとともに削除します。
 
-root では何もビルドしないよう、ビルドは自分のユーザーで行います。そのあと同じ環境のまま、root で実行します。こうすれば、root が再コンパイルすることも、`target/` に root 所有のファイルを残すこともありません。ユーザーマネージャの中で実行する 7 つの cgroup テスト(`scripts/test-cgroup.sh`)と、root で実行する 2 つの cgroup テスト(ステップ 3)は、ここでは飛ばします。
+root では何もビルドしないよう、ビルドは自分のユーザーで行い、そのあと root で実行します。どちらのコマンドも、同じ変数を引き継ぐ `sudo` を通すので、ビルドは root と同じ環境で行われます。こうしないと、ビルドスクリプトが監視していて `sudo` が落とす変数(たとえば `aws-lc-sys` が監視する `PKG_CONFIG_PATH`)のせいで、root が再コンパイルし、`target/` に root 所有のファイルを残します。ユーザーマネージャの中で実行する 7 つの cgroup テスト(`scripts/test-cgroup.sh`)と、root で実行する 2 つの cgroup テスト(ステップ 3)は、ここでは飛ばします。
 
 ```bash
 export SQLX_OFFLINE=true RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}
-cargo test --workspace --no-run
+KEEP=DATABASE_URL,SQLX_OFFLINE,PATH,RUSTUP_HOME,CARGO_HOME,CARGO_TARGET_DIR
+sudo --preserve-env=$KEEP -u "$USER" env HOME="$HOME" cargo test --workspace --no-run
 git status --short target | head -n 1                 # target/ は無視対象。コミットするものはない
-sudo --preserve-env=DATABASE_URL,SQLX_OFFLINE,PATH,RUSTUP_HOME,CARGO_HOME,CARGO_TARGET_DIR \
-  env HOME="$HOME" CARGO_NET_OFFLINE=true \
+sudo --preserve-env=$KEEP env HOME="$HOME" CARGO_NET_OFFLINE=true \
   cargo test --workspace -- --ignored \
   --skip holder_moves_into_subgroup --skip memory_limit_kills_the_job \
   --skip peak_memory_is_recorded --skip page_cache_does_not_inflate_the_peak \
@@ -79,7 +81,7 @@ sudo --preserve-env=DATABASE_URL,SQLX_OFFLINE,PATH,RUSTUP_HOME,CARGO_HOME,CARGO_
 find target ! -user "$USER" | head -n 3               # 何も出力されないこと(root 所有のものがない)
 ```
 
-期待される結果: どの `test result:` 行も `ok` で、`0 failed` です。また、成功したテストの中に次のテストが含まれています: `credentials_are_dropped`、`runs_as_a_numeric_identity`、`root_writes_the_file_as_the_account`、`root_does_not_follow_a_planted_symlink_into_root_territory`、`root_does_not_write_through_a_symlinked_token_file`。
+期待される結果: root での実行は何もコンパイルしません(`Compiling` 行が出ない)。どの `test result:` 行も `ok` で、`0 failed` です。また、成功したテストの中に次のテストが含まれています: `credentials_are_dropped`、`runs_as_a_numeric_identity`、`root_writes_the_file_as_the_account`、`root_does_not_follow_a_planted_symlink_into_root_territory`、`root_does_not_write_through_a_symlinked_token_file`。`find` がパスを表示した場合は、`sudo chown -R "$USER": target` で所有者を戻し、root での実行の `Compiling` 行を報告してください。
 
 ### 3. root で実行する 2 つの cgroup テスト
 
@@ -96,18 +98,21 @@ sudo --preserve-env=DATABASE_URL systemd-run --wait --collect --pipe --quiet --s
 
 期待される結果: `test result: ok. 2 passed; 0 failed; ...` と表示され、終了ステータスは 0 です。テストは `qjob-test-jobs-root-*` という名前のユニットを自分で作成します。テストの終了後に `systemctl list-units 'qjob-test-*'` を実行しても、そのユニットは 1 つも表示されません。
 
-パート A を終え、ロールがもう不要になったら、ロールを削除します。
+パート A を終え、ロールとそのデータベースがもう不要になったら、それらを削除します。ロールが所有するデータベースは、どれもステップ 2 かテストが作成したものです。`qjobtest` と、失敗したテストが残した `_sqlx_test_*` がこれにあたります。
 
 ```bash
 if sudo -u postgres psql -tAc "SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = 'qjobtest'" | grep -qx qjob-smoke-test; then
+  for db in $(sudo -u postgres psql -tAc "SELECT datname FROM pg_database WHERE datdba = 'qjobtest'::regrole"); do
+    sudo -u postgres dropdb "$db" && echo "dropped database $db"
+  done
   sudo -u postgres psql -c "DROP OWNED BY qjobtest" -c "DROP ROLE qjobtest"
 else
   echo "qjobtest was not created by step 2 of this procedure: not dropped" >&2
 fi
-unset DATABASE_URL
+unset DATABASE_URL KEEP
 ```
 
-期待される結果: `DROP OWNED` と `DROP ROLE` が表示されます。そのあと `sudo -u postgres psql -tAc "SELECT count(*) FROM pg_roles WHERE rolname = 'qjobtest'"` を実行すると、`0` が表示されます。
+期待される結果: `dropped database qjobtest`(残っていた `_sqlx_test_*` があれば、それぞれ 1 行ずつ)、`DROP OWNED`、`DROP ROLE` が表示されます。そのあと `sudo -u postgres psql -tAc "SELECT count(*) FROM pg_roles WHERE rolname = 'qjobtest'"` を実行すると、`0` が表示されます。
 
 ---
 
@@ -453,7 +458,19 @@ export QJOB_API_URL=http://127.0.0.1:8100
 
 ### 14. 後片付け
 
-テスト用アカウントのシェルがまだ開いている場合だけ(ステップ 13 で閉じるよう求めています)、そのシェルで `exit` を実行して抜けます。`exit` は必ずそのシェルで実行し、自分のシェルでは決して実行しないでください。自分のシェルには `$QJOB` が設定されています。続いて、自分のシェルで次を実行します。
+テスト用アカウントのシェルがまだ開いている場合だけ(ステップ 13 で閉じるよう求めています)、そのシェルで `exit` を実行して抜けます。`exit` は必ずそのシェルで実行し、自分のシェルでは決して実行しないでください。自分のシェルには `$QJOB` が設定されています。続いて、自分のシェルで、`QJOB` がテスト対象の実行ファイルを指していることを確認します。
+
+```bash
+if [ -x "${QJOB:-}" ] && "$QJOB" --version | grep -q '^qjob 2\.'; then
+  echo "QJOB=$QJOB"
+else
+  echo "STOP: QJOB does not name the Rust qjob; run: export QJOB=/usr/local/bin/qjob, then this check again" >&2
+fi
+```
+
+`STOP` と表示された場合は、確認が `QJOB=...` と表示するまで、これ以降のコマンドを実行しないでください。そのまま進むと `sudo "$QJOB"` は何も実行せず、ユニットはテスト用データベースを開いたまま動き続け、ファイルだけが削除されます。
+
+次のブロックは、ユニットが削除されたあとでだけ、テスト用ディレクトリと実行ファイルを削除します。実行ファイルを削除するのは、`PATH` で `/usr/local/bin` が先にあるユーザーが、本番の Python 版に対して 2.x の client を実行してしまうのを防ぐためです。
 
 ```bash
 sudo "$QJOB" admin uninstall --yes
@@ -470,10 +487,15 @@ if sudo -u postgres psql -tAc "SELECT shobj_description(oid, 'pg_authid') FROM p
 else
   echo "the role qjob_smoke was not created by step 4 of this procedure: not dropped" >&2
 fi
-sudo rm -rf /srv/qjob/smoke /srv/qjob/smoke.env
+if [ -e /etc/systemd/system/qjob.service ] || [ -e /etc/systemd/system/qjob-jobs.service ]; then
+  echo "the qjob units are still installed: /srv/qjob/smoke and $QJOB kept; run uninstall again" >&2
+else
+  sudo rm -rf /srv/qjob/smoke /srv/qjob/smoke.env
+  sudo rm "$QJOB" && echo "removed $QJOB"
+fi
 ```
 
-期待される結果: `uninstall` は両方のユニットを停止し、削除したファイルごとに `Removed ...` を(存在しないファイルには `Not found, skipping` を)表示し、`Services uninstalled.` を表示します。`qjob*` という名前のユニットは残っていません。logind のドロップインも残っていません。`DROP DATABASE` と `DROP ROLE` が表示されます(テスト用のデータベースとロールは削除されています)。`RemoveIPC` の設定は元の値に戻ります。
+期待される結果: `uninstall` は両方のユニットを停止し、削除したファイルごとに `Removed ...` を(存在しないファイルには `Not found, skipping` を)表示し、`Services uninstalled.` を表示します。`qjob*` という名前のユニットは残っていません。logind のドロップインも残っていません。`DROP DATABASE` と `DROP ROLE` が表示されます(テスト用のデータベースとロールは削除されています)。`removed /usr/local/bin/qjob` が表示され、そのあと `command -v qjob` は `/usr/local/bin/qjob` を表示しません。`RemoveIPC` の設定は元の値に戻ります。
 
 最後に、テスト用アカウントを削除します。アカウントのプロセスが動いている間は `userdel` が失敗するので、先に自分のシェルで確かめます。
 

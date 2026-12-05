@@ -6,7 +6,7 @@ This is the procedure for the checks that need root on the real host: privilege 
 
 > **WARNING: most of this procedure changes the system.**
 >
-> - **Part A** (steps 1 to 3) does not install or change anything, and does not touch the installed services, their units or the production database. It does start things: a container that runs tests as root (step 1), the test suite run as root on the host (step 2), a transient system unit `qjob-smoke-cgroup.service` with delegated cgroups and units named `qjob-test-jobs-root-*` that the tests create and remove (step 3), and a throw-away PostgreSQL role that creates and drops test databases. The tests start processes as root and as the user `nobody`. Run it when the host is quiet.
+> - **Part A** (steps 1 to 3) does not install or change anything, and does not touch the installed services, their units or the production database. It does start things: a container that runs tests as root (step 1), the test suite run as root on the host (step 2), a transient system unit `qjob-smoke-cgroup.service` with delegated cgroups and units named `qjob-test-jobs-root-*` that the tests create and remove (step 3), and a throw-away PostgreSQL role with a database of its own, which creates and drops test databases. The tests start processes as root and as the user `nobody`. Run it when the host is quiet.
 > - **Part B** (steps 4 to 14) installs systemd units, writes a systemd-logind drop-in, starts and stops services, and sets limits. **`qjob admin install` refuses to run while the units of the Python version (`qjob-server.service`, `qjob-scheduler.service`) exist, and `qjob admin uninstall` removes them. Running Part B on a host that runs the Python version therefore takes the production qjob out of service, and stopping its scheduler terminates the jobs that are running.** Do Part B only in the planned maintenance window, with no running or queued job, and read "Going back" at the end first.
 > - Part B uses a test database and a test port (8100) wherever a step allows it, so that it does not touch production data. The units, the logind drop-in and the cgroups are system-wide and cannot be separated from production.
 > - Steps 5 to 13 need a second terminal: from step 5 on, your own shell and a shell of the test account are open side by side (step 11 uses both). Step 13 needs an SSH login to the host as the test account. Step 14 removes what Part B installed.
@@ -47,29 +47,31 @@ and the exit status is 0. The command fails if a test fails or a group runs no t
 
 ### 2. All tests marked `requires root`, on the host
 
-The tests that use a database need a PostgreSQL role that may create databases; `sqlx::test` creates and drops one database per test. Create a throw-away role (never use the production role); the check stops you if the name is taken:
+The tests that use a database need a PostgreSQL role that may create databases; `sqlx::test` creates and drops one database per test. It keeps its bookkeeping (the schema `_sqlx_test`) in the database that `DATABASE_URL` names, so the role needs a database of its own: it may not create a schema in `postgres`. Create a throw-away role and its database (never use the production role); the check stops you if a name is taken:
 
 ```bash
-if sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'qjobtest'" | grep -q 1; then
-  echo "STOP: the PostgreSQL role qjobtest already exists; do not continue (the end of Part A would drop it). Choose another name everywhere." >&2
+if sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'qjobtest' UNION ALL SELECT 1 FROM pg_database WHERE datname = 'qjobtest'" | grep -q 1; then
+  echo "STOP: a PostgreSQL role or database qjobtest already exists; do not continue (the end of Part A would drop it). Choose another name everywhere." >&2
 else
   sudo -u postgres psql -v ON_ERROR_STOP=1 \
     -c "CREATE ROLE qjobtest LOGIN CREATEDB PASSWORD 'testpass'" \
-    -c "COMMENT ON ROLE qjobtest IS 'qjob-smoke-test'" && echo "created qjobtest"
+    -c "COMMENT ON ROLE qjobtest IS 'qjob-smoke-test'" \
+    -c "CREATE DATABASE qjobtest OWNER qjobtest" \
+    -c "COMMENT ON DATABASE qjobtest IS 'qjob-smoke-test'" && echo "created qjobtest"
 fi
-export DATABASE_URL=postgres://qjobtest:testpass@127.0.0.1:5432/postgres
+export DATABASE_URL=postgres://qjobtest:testpass@127.0.0.1:5432/qjobtest
 ```
 
-If it printed `STOP`, do not run anything below. The comment on the role marks it as created here; the end of Part A drops only a role with this mark.
+If it printed `STOP`, do not run anything below. The comments mark the role and the database as created here; the end of Part A drops only a role with this mark, together with its databases.
 
-Build as yourself, so that nothing is built as root, then run as root with the same environment, so that root neither recompiles nor leaves root-owned files in `target/`. The seven cgroup tests that run in the user's service manager (`scripts/test-cgroup.sh`) and the two root cgroup tests (step 3) are skipped here:
+Build as yourself, so that nothing is built as root, then run as root. Both commands go through `sudo` with the same preserved variables, so that the build sees the environment root will see. A variable that a build script watches and `sudo` drops (for example `PKG_CONFIG_PATH`, which `aws-lc-sys` watches) would otherwise make root recompile and leave root-owned files in `target/`. The seven cgroup tests that run in the user's service manager (`scripts/test-cgroup.sh`) and the two root cgroup tests (step 3) are skipped here:
 
 ```bash
 export SQLX_OFFLINE=true RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}
-cargo test --workspace --no-run
+KEEP=DATABASE_URL,SQLX_OFFLINE,PATH,RUSTUP_HOME,CARGO_HOME,CARGO_TARGET_DIR
+sudo --preserve-env=$KEEP -u "$USER" env HOME="$HOME" cargo test --workspace --no-run
 git status --short target | head -n 1                 # target/ is ignored; nothing to commit
-sudo --preserve-env=DATABASE_URL,SQLX_OFFLINE,PATH,RUSTUP_HOME,CARGO_HOME,CARGO_TARGET_DIR \
-  env HOME="$HOME" CARGO_NET_OFFLINE=true \
+sudo --preserve-env=$KEEP env HOME="$HOME" CARGO_NET_OFFLINE=true \
   cargo test --workspace -- --ignored \
   --skip holder_moves_into_subgroup --skip memory_limit_kills_the_job \
   --skip peak_memory_is_recorded --skip page_cache_does_not_inflate_the_peak \
@@ -79,7 +81,7 @@ sudo --preserve-env=DATABASE_URL,SQLX_OFFLINE,PATH,RUSTUP_HOME,CARGO_HOME,CARGO_
 find target ! -user "$USER" | head -n 3               # expect no output: nothing root-owned
 ```
 
-Expected: every `test result:` line says `ok` with `0 failed`, and these tests are among the passed ones: `credentials_are_dropped`, `runs_as_a_numeric_identity`, `root_writes_the_file_as_the_account`, `root_does_not_follow_a_planted_symlink_into_root_territory`, `root_does_not_write_through_a_symlinked_token_file`.
+Expected: the root run compiles nothing (no `Compiling` line), every `test result:` line says `ok` with `0 failed`, and these tests are among the passed ones: `credentials_are_dropped`, `runs_as_a_numeric_identity`, `root_writes_the_file_as_the_account`, `root_does_not_follow_a_planted_symlink_into_root_territory`, `root_does_not_write_through_a_symlinked_token_file`. If `find` prints paths, give them back with `sudo chown -R "$USER": target` and report the `Compiling` lines of the root run.
 
 ### 3. The two root cgroup tests
 
@@ -96,18 +98,21 @@ sudo --preserve-env=DATABASE_URL systemd-run --wait --collect --pipe --quiet --s
 
 Expected: `test result: ok. 2 passed; 0 failed; ...` and exit status 0. The tests create their own units named `qjob-test-jobs-root-*`; `systemctl list-units 'qjob-test-*'` shows none afterwards.
 
-Drop the role when you are done with Part A and do not need it any more:
+Drop the role and its databases when you are done with Part A and do not need them any more. Every database the role owns was created by step 2 or by the tests: `qjobtest`, and any `_sqlx_test_*` that a failed test left behind.
 
 ```bash
 if sudo -u postgres psql -tAc "SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = 'qjobtest'" | grep -qx qjob-smoke-test; then
+  for db in $(sudo -u postgres psql -tAc "SELECT datname FROM pg_database WHERE datdba = 'qjobtest'::regrole"); do
+    sudo -u postgres dropdb "$db" && echo "dropped database $db"
+  done
   sudo -u postgres psql -c "DROP OWNED BY qjobtest" -c "DROP ROLE qjobtest"
 else
   echo "qjobtest was not created by step 2 of this procedure: not dropped" >&2
 fi
-unset DATABASE_URL
+unset DATABASE_URL KEEP
 ```
 
-Expected: `DROP OWNED` and `DROP ROLE`; `sudo -u postgres psql -tAc "SELECT count(*) FROM pg_roles WHERE rolname = 'qjobtest'"` then prints `0`.
+Expected: `dropped database qjobtest` (and one line for each leftover `_sqlx_test_*`), `DROP OWNED` and `DROP ROLE`; `sudo -u postgres psql -tAc "SELECT count(*) FROM pg_roles WHERE rolname = 'qjobtest'"` then prints `0`.
 
 ---
 
@@ -453,7 +458,19 @@ Expected: `Status       : done`, `Exit code    : 0`, and the log is `written by 
 
 ### 14. Clean up
 
-If a shell of the test account is still open (step 13 asked you to close them), leave it: type `exit` in that shell only, never in yours, which holds `$QJOB`. Then, in your shell:
+If a shell of the test account is still open (step 13 asked you to close them), leave it: type `exit` in that shell only, never in yours, which holds `$QJOB`. Then, in your shell, check that `QJOB` names the executable under test:
+
+```bash
+if [ -x "${QJOB:-}" ] && "$QJOB" --version | grep -q '^qjob 2\.'; then
+  echo "QJOB=$QJOB"
+else
+  echo "STOP: QJOB does not name the Rust qjob; run: export QJOB=/usr/local/bin/qjob, then this check again" >&2
+fi
+```
+
+If it printed `STOP`, do not run anything below until the check prints `QJOB=...`. Otherwise `sudo "$QJOB"` runs nothing, the units keep running with the test database open, and only the files are removed.
+
+The block below removes the test directory and the executable only once the units are gone. The executable has to go because a user whose `PATH` lists `/usr/local/bin` first would otherwise run the 2.x client against the production installation of the Python version.
 
 ```bash
 sudo "$QJOB" admin uninstall --yes
@@ -470,10 +487,15 @@ if sudo -u postgres psql -tAc "SELECT shobj_description(oid, 'pg_authid') FROM p
 else
   echo "the role qjob_smoke was not created by step 4 of this procedure: not dropped" >&2
 fi
-sudo rm -rf /srv/qjob/smoke /srv/qjob/smoke.env
+if [ -e /etc/systemd/system/qjob.service ] || [ -e /etc/systemd/system/qjob-jobs.service ]; then
+  echo "the qjob units are still installed: /srv/qjob/smoke and $QJOB kept; run uninstall again" >&2
+else
+  sudo rm -rf /srv/qjob/smoke /srv/qjob/smoke.env
+  sudo rm "$QJOB" && echo "removed $QJOB"
+fi
 ```
 
-Expected: `uninstall` stops both units and prints `Removed ...` for every file it removes (`Not found, skipping` for those that do not exist) and `Services uninstalled.`; no unit named `qjob*` remains; no logind drop-in remains; `DROP DATABASE` and `DROP ROLE` (the test database and role are gone). The `RemoveIPC` setting returns to what it was before.
+Expected: `uninstall` stops both units and prints `Removed ...` for every file it removes (`Not found, skipping` for those that do not exist) and `Services uninstalled.`; no unit named `qjob*` remains; no logind drop-in remains; `DROP DATABASE` and `DROP ROLE` (the test database and role are gone); `removed /usr/local/bin/qjob`, after which `command -v qjob` no longer prints `/usr/local/bin/qjob`. The `RemoveIPC` setting returns to what it was before.
 
 Last, the test account. `userdel` fails while a process of the account runs, so check first, in your shell:
 
