@@ -7,3 +7,23 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+qjob-api.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+axum-server.workspace = true
+jiff.workspace = true
+qjob-core.workspace = true
+rcgen.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

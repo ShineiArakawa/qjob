@@ -329,6 +329,14 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_api.py::TestUpdateResources::test_zero_mem_returns_422` | `qjob-daemon/tests/api_resources.rs::put_rejects_invalid_bodies_with_422` | Asserts the whole `detail`, `total_mem_mb` case |
 | `tests/test_api.py::TestUpdateResources::test_partial_update_preserves_other_fields` | `qjob-daemon/tests/api_resources.rs::put_partial_update_preserves_other_fields` |  |
 | `tests/test_api.py::TestUpdateResources::test_crud_rejects_invalid_resource_limits` | `qjob-daemon/tests/api_resources.rs::put_rejects_invalid_bodies_with_422` | The Python test called `crud.set_resources`; Rust has no such layer, so the same limits are checked through `PUT` (`ResourceUpdateRequest::validate`) |
+| `tests/test_api.py::TestServiceHttpClient::test_list_jobs_parses_response` | `qjob-client/tests/client.rs::list_parses_the_response` | Canned response instead of a real database |
+| `tests/test_api.py::TestServiceHttpClient::test_list_jobs_filters_by_states` | `qjob-client/tests/client.rs::list_query_carries_every_filter_as_the_daemon_parses_it` | The client sends `state`; filtering itself is tested in the daemon |
+| `tests/test_api.py::TestServiceHttpClient::test_list_jobs_filters_by_since` | `qjob-client/tests/client.rs::list_query_carries_every_filter_as_the_daemon_parses_it` | The client sends `since` as RFC 3339; filtering itself is tested in the daemon |
+| `tests/test_api.py::TestServiceHttpClient::test_list_jobs_sorts_by_priority` | `qjob-client/tests/client.rs::list_query_carries_every_filter_as_the_daemon_parses_it` | The client sends `sort`; ordering itself is tested in the daemon |
+| `tests/test_api.py::TestServiceHttpClient::test_get_job_returns_none_for_404` | `qjob-client/tests/client.rs::not_found_is_none` | Also covers `cancel` |
+| `tests/test_api.py::TestServiceHttpClient::test_cancel_job_raises_permission_error` | `qjob-client/tests/client.rs::other_error_statuses_of_job_and_cancel_are_errors` | Python raised `PermissionError`; Rust returns `ClientError::Api { status: 403, .. }` |
+| `tests/test_api.py::TestServiceHttpClient::test_get_resources_returns_resource_info` | `qjob-client/tests/client.rs::bearer_token_is_sent` | `GET /resources` decoded into `ResourceResponse` |
+| `tests/test_api.py::TestServiceHttpClient::test_get_resources_parses_free_gpu_fields` | `qjob-client/tests/client.rs::resources_parse_the_free_gpu_fields` | Canned response instead of a real database |
 
 ## Python test counts
 
