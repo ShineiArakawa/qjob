@@ -10,6 +10,9 @@ use qjob_core::topology::{NumaNode, Topology};
 const MAX_CPUS: usize = 65536;
 
 /// Reads the topology below `root` (normally `/`). Whatever cannot be read counts as unknown.
+///
+/// Memory-only (CPU-less) nodes are kept, so a host with one CPU node plus a memory-only node
+/// counts as multi-node for the "unknown GPU node" rule.
 #[must_use]
 pub fn detect(root: &Path) -> Topology {
     let system = root.join("sys/devices/system");
@@ -25,12 +28,27 @@ pub fn detect(root: &Path) -> Topology {
             .collect();
         cpus_by_node.insert(id, cpus);
     }
-    let on_disk = numbered_entries(&cpu_dir, "cpu");
-    if cpus_by_node.is_empty() && !on_disk.is_empty() {
+    let online = read_trimmed(&cpu_dir.join("online"))
+        .map(|text| parse_cpu_list(&text).into_iter().collect::<BTreeSet<u32>>())
+        .filter(|set| !set.is_empty());
+    if let Some(online) = &online {
+        for cpus in cpus_by_node.values_mut() {
+            cpus.retain(|cpu| online.contains(cpu));
+        }
+    }
+    let leftovers: BTreeSet<u32> = numbered_entries(&cpu_dir, "cpu")
+        .into_iter()
+        .filter(|cpu| !seen.contains(cpu))
+        .filter(|cpu| match &online {
+            Some(online) => online.contains(cpu),
+            None => cpu_dir.join(format!("cpu{cpu}/topology")).is_dir(),
+        })
+        .collect();
+    if cpus_by_node.is_empty() && !leftovers.is_empty() {
         cpus_by_node.insert(0, BTreeSet::new());
     }
     if let Some(lowest) = cpus_by_node.values_mut().next() {
-        lowest.extend(on_disk.iter().filter(|&&cpu| !seen.contains(&cpu)));
+        lowest.extend(leftovers);
     }
 
     let node_ids: Vec<u32> = cpus_by_node.keys().copied().collect();
@@ -357,6 +375,39 @@ mod tests {
             |i: usize| -> Vec<u32> { topo.nodes[i].cores.iter().flatten().copied().collect() };
         assert_eq!(cpus(0), vec![0, 1, 4, 5]);
         assert_eq!(cpus(1), vec![2, 3]);
+    }
+
+    #[test]
+    fn offline_cpu_listed_by_no_node_is_dropped_via_online_file() {
+        let host = FakeHost::new();
+        host.node(0, "0-2", "10");
+        host.cpus(0..4);
+        host.write("sys/devices/system/cpu/online", "0-2\n");
+        let topo = detect(host.root());
+        let cpus: Vec<u32> = topo.nodes[0].cores.iter().flatten().copied().collect();
+        assert_eq!(cpus, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn online_file_also_filters_node_listed_cpus() {
+        let host = FakeHost::new();
+        host.node(0, "0-3", "10");
+        host.cpus(0..4);
+        host.write("sys/devices/system/cpu/online", "0-1,3\n");
+        let topo = detect(host.root());
+        let cpus: Vec<u32> = topo.nodes[0].cores.iter().flatten().copied().collect();
+        assert_eq!(cpus, vec![0, 1, 3]);
+    }
+
+    #[test]
+    fn cpu_without_topology_directory_is_dropped_without_online_file() {
+        let host = FakeHost::new();
+        host.node(0, "0-2", "10");
+        host.cpus(0..3);
+        fs::create_dir_all(host.root().join("sys/devices/system/cpu/cpu3")).unwrap();
+        let topo = detect(host.root());
+        let cpus: Vec<u32> = topo.nodes[0].cores.iter().flatten().copied().collect();
+        assert_eq!(cpus, vec![0, 1, 2]);
     }
 
     #[test]
