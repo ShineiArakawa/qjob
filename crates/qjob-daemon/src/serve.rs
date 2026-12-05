@@ -46,9 +46,16 @@ pub const EXIT_CONFIG: u8 = 78;
 /// How long requests in flight may take once the shutdown has begun.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the engine may take to finish the event in hand.
-const ENGINE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const ENGINE_STOP_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long the lock connection may take to answer; a hung connection counts as a lost lock.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long releasing the lock may take; the connection is closed after it, which releases it.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest time from the shutdown to the return of [`serve`]; with the runtime's shutdown, it
+/// stays well below the unit's `TimeoutStopSec=30`.
+pub const STOP_TIMEOUT: Duration = DRAIN_TIMEOUT
+    .saturating_add(ENGINE_STOP_TIMEOUT)
+    .saturating_add(RELEASE_TIMEOUT);
 /// How long connecting to the database may take at start-up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long counting the jobs for `STATUS=` may take.
@@ -159,7 +166,7 @@ pub async fn prepare(config: &DaemonConfig) -> Result<Prepared, DaemonError> {
 /// server still runs, and sends `STATUS=`. A failed check, or the engine's end, stops the
 /// daemon like `shutdown` and is returned as an error. Stopping sends `STOPPING=1`, lets requests in
 /// flight finish for up to 10 seconds, stops the engine and releases the lock; supervisors
-/// and jobs are left running. An engine that does not stop within 10 seconds is left behind:
+/// and jobs are left running. An engine that does not stop within 8 seconds is left behind:
 /// jobs its current pass had marked running but not yet launched are recorded as lost by the
 /// next start.
 ///
@@ -586,7 +593,7 @@ async fn report_status(pool: &PgPool, notify: &impl Fn(NotifyState<'_>)) {
 
 /// Unlocks; a connection that fails or hangs is closed instead, which frees the lock too.
 async fn release(lock: SchedulerLock) {
-    match timeout(LOCK_TIMEOUT, lock.release()).await {
+    match timeout(RELEASE_TIMEOUT, lock.release()).await {
         Ok(Ok(())) => info!("released the scheduler lock"),
         Ok(Err(error)) => warn!("closed the scheduler lock's connection: {error}"),
         Err(_) => warn!("closed the scheduler lock's connection after it did not answer"),

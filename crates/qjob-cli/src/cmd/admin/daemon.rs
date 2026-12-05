@@ -16,7 +16,7 @@ use crate::cli::DaemonArgs;
 use crate::env::Env;
 
 /// How long the runtime may take to drop its tasks once the daemon has returned.
-const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(5);
+const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(3);
 
 /// Starts the daemon and returns its exit code: 0 after a clean stop, 78 for a configuration
 /// error and 1 for any other failure.
@@ -211,6 +211,22 @@ mod tests {
     }
 
     const URL: (&str, &str) = ("QJOB_DB_URL", "postgresql://u:pw@h/db");
+
+    #[test]
+    fn stopping_ends_well_before_systemd_kills_the_daemon() {
+        let unit = crate::units::daemon_unit(std::path::Path::new("/q"), None, &[]);
+        let limit: u64 = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("TimeoutStopSec="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let longest = qjob_daemon::serve::STOP_TIMEOUT + RUNTIME_SHUTDOWN;
+        assert!(
+            longest <= Duration::from_secs(limit - 5),
+            "{longest:?} of {limit} s"
+        );
+    }
 
     #[test]
     fn defaults() {
