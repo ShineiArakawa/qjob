@@ -15,7 +15,7 @@ done
 unset SQLX_OFFLINE
 
 PG_BIN=/usr/lib/postgresql/18/bin
-PORT=54329
+PORT="${DEV_PG_PORT:-54329}"
 DB_USER=qjob
 PREPARE_DB=qjob_prepare
 

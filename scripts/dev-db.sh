@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Manage the private development PostgreSQL cluster (127.0.0.1:54329).
+# Manage the private development PostgreSQL cluster (127.0.0.1:54329, or the port in DEV_PG_PORT).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PG_BIN=/usr/lib/postgresql/18/bin
 DEV_DIR="$ROOT/.dev"
 PGDATA="$DEV_DIR/pg"
-PORT=54329
+PORT="${DEV_PG_PORT:-54329}"
 DB_NAME=qjob_dev
 DB_USER=qjob
 URL="postgres://$DB_USER@127.0.0.1:$PORT/$DB_NAME"
