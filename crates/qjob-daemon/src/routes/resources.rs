@@ -12,6 +12,7 @@ use crate::auth::{AdminUser, CurrentUser};
 use crate::error::ApiError;
 use crate::extract::Json;
 use crate::state::{AppState, HostInfo};
+use crate::topology::warn_unknown_cpus;
 
 const NO_MEMORY_CONTROLLER: &str =
     "Memory limits cannot be enforced: the memory cgroup controller is not available.";
@@ -161,6 +162,9 @@ pub(super) async fn update_resources(
     qjob_db::update_resources(&mut tx, &row).await?;
     let active = active_jobs(&mut *tx).await?;
     tx.commit().await?;
+    if request.total_cpus.is_some() {
+        warn_unknown_cpus(&state.host.topology, row.total_cpus);
+    }
     state.engine.wake();
     Ok(Json(resource_response(&row, &active, &state.host)))
 }

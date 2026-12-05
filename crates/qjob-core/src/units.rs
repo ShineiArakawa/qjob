@@ -4,6 +4,9 @@ use std::fmt::Write as _;
 
 use crate::directive::DirectiveError;
 
+/// Largest number the database stores in an `integer` column.
+pub const DB_INT_MAX: u32 = i32::MAX.unsigned_abs();
+
 /// Parses a memory size such as `16G` into megabytes (at least 1).
 ///
 /// A bare number is bytes. Units are `K`, `M`, `G`, `T` (powers of 1024, case-insensitive)

@@ -19,7 +19,7 @@ use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use qjob_db::{
     DbError, SchedulerLock, SchemaStatus, count_jobs, describe_target, get_resources, schema_status,
 };
-use qjob_supervisor::cgroup::{format_cpu_list, prepare_root};
+use qjob_supervisor::cgroup::prepare_root;
 use rustls::ServerConfig;
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -312,14 +312,7 @@ async fn inspect_host(
             root.path.display()
         );
     }
-    let missing = topology.missing_cpus(resources.total_cpus);
-    if !missing.is_empty() {
-        warn!(
-            "the managed CPUs {} are on no NUMA node the host shows; they count as on the \
-             first node",
-            format_cpu_list(&missing)
-        );
-    }
+    topology::warn_unknown_cpus(&topology, resources.total_cpus);
     let host = HostInfo {
         topology,
         controllers: cgroup.as_ref().map(|root| root.controllers),

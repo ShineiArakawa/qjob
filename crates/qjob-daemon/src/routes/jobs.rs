@@ -14,7 +14,7 @@ use qjob_api::problem::Problem;
 use qjob_core::directive::{DirectiveError, parse_text, script_not_found, script_read_error};
 use qjob_core::gpu_blocks::max_contiguous_run;
 use qjob_core::job::{JobId, JobStatus};
-use qjob_core::units::py_repr;
+use qjob_core::units::{DB_INT_MAX, py_repr};
 use qjob_db::{
     JobFilter, JobRow, JobSort, NewJob, get_job, get_resources, insert_job, list_jobs, lock_job,
     mark_cancelled_queued, mark_cancelling,
@@ -162,16 +162,16 @@ pub(super) async fn submit_job(
             directives.mem_mb, resources.total_mem_mb
         ));
     }
-    if let Some(max) = resources.max_walltime_sec {
-        match directives.walltime_sec {
-            None => directives.walltime_sec = Some(max),
-            Some(asked) if asked > max => {
-                return too_big(format!(
-                    "Requested walltime {asked}s exceeds the maximum allowed {max}s."
-                ));
-            }
-            Some(_) => {}
+    // Without a configured maximum, the database's bound applies.
+    let max = resources.max_walltime_sec.unwrap_or(DB_INT_MAX);
+    match directives.walltime_sec {
+        None => directives.walltime_sec = resources.max_walltime_sec,
+        Some(asked) if asked > max => {
+            return too_big(format!(
+                "Requested walltime {asked}s exceeds the maximum allowed {max}s."
+            ));
         }
+        Some(_) => {}
     }
 
     let workdir = resolve_workdir(request.workdir, script.clone(), user.name.clone()).await?;

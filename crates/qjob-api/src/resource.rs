@@ -1,7 +1,13 @@
 //! Resource configuration and usage types.
 
+use qjob_core::units::DB_INT_MAX;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+
+/// Most CPUs `total_cpus` may name: the most Linux numbers.
+pub const MAX_CPUS: u32 = 8192;
+/// Most GPUs `total_gpus` may name.
+pub const MAX_GPUS: u32 = 1024;
 
 /// One NUMA node with its devices and free capacity.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -57,19 +63,19 @@ pub struct ResourceResponse {
 /// Request body of `PUT /resources`; only the fields that are set change.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ResourceUpdateRequest {
-    /// New CPU core count (greater than 0).
+    /// New CPU core count (1 to 8192).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_cpus: Option<u32>,
-    /// New GPU count.
+    /// New GPU count (at most 1024).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_gpus: Option<u32>,
-    /// New GPU ID list.
+    /// New GPU ID list (IDs up to 2147483647).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_ids: Option<Vec<u32>>,
-    /// New memory in megabytes (greater than 0).
+    /// New memory in megabytes (1 to 2147483647).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_mem_mb: Option<u32>,
-    /// New walltime ceiling in seconds (greater than 0).
+    /// New walltime ceiling in seconds (1 to 2147483647).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_walltime_sec: Option<u32>,
     /// Enable or disable memory enforcement.
@@ -83,7 +89,8 @@ impl ResourceUpdateRequest {
     /// # Errors
     ///
     /// Returns the message when no field is set (`enforce_mem` counts), a positive-only field is
-    /// zero, `gpu_ids` has duplicates, or `total_gpus` disagrees with `gpu_ids`.
+    /// zero, a field is above its bound ([`MAX_CPUS`], [`MAX_GPUS`], else what the database
+    /// stores), `gpu_ids` has duplicates, or `total_gpus` disagrees with `gpu_ids`.
     pub fn validate(&self) -> Result<(), String> {
         if self.total_cpus.is_none()
             && self.total_gpus.is_none()
@@ -101,6 +108,18 @@ impl ResourceUpdateRequest {
         ] {
             if value == Some(0) {
                 return Err(format!("{name} must be greater than 0."));
+            }
+        }
+        let gpu_ids_max = self.gpu_ids.iter().flatten().max().copied();
+        for (name, value, max) in [
+            ("total_cpus", self.total_cpus, MAX_CPUS),
+            ("total_gpus", self.total_gpus, MAX_GPUS),
+            ("gpu_ids", gpu_ids_max, DB_INT_MAX),
+            ("total_mem_mb", self.total_mem_mb, DB_INT_MAX),
+            ("max_walltime_sec", self.max_walltime_sec, DB_INT_MAX),
+        ] {
+            if value.is_some_and(|value| value > max) {
+                return Err(format!("{name} must be at most {max}."));
             }
         }
         if let Some(ids) = &self.gpu_ids {

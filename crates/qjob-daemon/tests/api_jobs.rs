@@ -464,6 +464,28 @@ async fn submit_checks_cpus_memory_and_walltime(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn submit_walltime_the_database_cannot_hold_returns_422(pool: PgPool) {
+    set_resources(&pool, 2, &[], 1024, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let largest = "#QJOB --walltime 596523:14:07\n";
+    let (status, _, body) = submit(&mut app, json!({ "script_path": script(&dir, largest) })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["walltime_sec"], 2_147_483_647);
+
+    let too_long = "#QJOB --walltime 596523:14:08\n";
+    let (status, headers, body) =
+        submit(&mut app, json!({ "script_path": script(&dir, too_long) })).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Requested walltime 2147483648s exceeds the maximum allowed 2147483647s.",
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn submit_fills_in_the_maximum_walltime(pool: PgPool) {
     set_resources(&pool, 2, &[], 1024, Some(600)).await;
     let mut app = TestApp::new(pool).await;

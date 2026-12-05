@@ -5,9 +5,23 @@ use std::fs;
 use std::path::Path;
 
 use qjob_core::topology::{NumaNode, Topology};
+use qjob_supervisor::cgroup::format_cpu_list;
+use tracing::warn;
 
 /// Most CPU IDs [`parse_cpu_list`] will expand.
 const MAX_CPUS: usize = 65536;
+
+/// Warns when the first `total_cpus` CPU IDs include some that `topology` does not show.
+pub fn warn_unknown_cpus(topology: &Topology, total_cpus: u32) {
+    let missing = topology.missing_cpus(total_cpus);
+    if !missing.is_empty() {
+        warn!(
+            "the managed CPUs {} are on no NUMA node the host shows; they count as on the first \
+             node",
+            format_cpu_list(&missing)
+        );
+    }
+}
 
 /// Reads the topology below `root` (normally `/`). Whatever cannot be read counts as unknown.
 ///

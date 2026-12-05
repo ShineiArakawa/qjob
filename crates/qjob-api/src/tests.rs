@@ -103,6 +103,35 @@ fn validate_messages() {
 }
 
 #[test]
+fn validate_upper_bounds() {
+    let refused = |body: serde_json::Value| update(body).validate().unwrap_err();
+    for field in ["total_mem_mb", "max_walltime_sec"] {
+        assert!(update(json!({ field: 2_147_483_647 })).validate().is_ok());
+        let err = refused(json!({ field: 2_147_483_648_u32 }));
+        assert_eq!(err, format!("{field} must be at most 2147483647."));
+    }
+    assert!(update(json!({"total_cpus": 8192})).validate().is_ok());
+    assert_eq!(
+        refused(json!({"total_cpus": 8193})),
+        "total_cpus must be at most 8192."
+    );
+    assert!(update(json!({"total_gpus": 1024})).validate().is_ok());
+    assert_eq!(
+        refused(json!({"total_gpus": 1025})),
+        "total_gpus must be at most 1024."
+    );
+    assert!(
+        update(json!({"gpu_ids": [2_147_483_647]}))
+            .validate()
+            .is_ok()
+    );
+    assert_eq!(
+        refused(json!({"gpu_ids": [0, 2_147_483_648_u32]})),
+        "gpu_ids must be at most 2147483647."
+    );
+}
+
+#[test]
 fn problem_reads_detail_only_payload() {
     let problem: Problem = serde_json::from_str(r#"{"detail":"x"}"#).unwrap();
     assert_eq!(problem.detail, "x");

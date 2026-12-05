@@ -5,6 +5,7 @@ mod common;
 use axum::http::header::CACHE_CONTROL;
 use axum::http::{Method, StatusCode};
 use common::engine_setup::current_user;
+use common::logs::Logs;
 use common::{TestApp, assert_problem, default_host};
 use jiff::Timestamp;
 use qjob_core::job::JobId;
@@ -16,6 +17,7 @@ use qjob_db::{NewJob, insert_job, mark_running, user_for_token_hash};
 use qjob_supervisor::cgroup::Controllers;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tracing::{Instrument, Level};
 
 type Reply = (StatusCode, axum::http::HeaderMap, Value);
 
@@ -329,6 +331,70 @@ async fn put_updates_cpus(pool: PgPool) {
     let mut app = TestApp::new(pool).await;
     admin_put(&mut app, json!({ "total_cpus": 32 })).await;
     assert_eq!(admin_get(&mut app).await["total_cpus"], 32);
+}
+
+#[sqlx::test(migrations = false)]
+async fn put_values_the_database_cannot_hold_returns_422(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let cases = [
+        (
+            json!({ "total_mem_mb": 2_147_483_648_u32 }),
+            "total_mem_mb must be at most 2147483647.",
+        ),
+        (
+            json!({ "max_walltime_sec": 4_294_967_295_u32 }),
+            "max_walltime_sec must be at most 2147483647.",
+        ),
+        (
+            json!({ "gpu_ids": [2_147_483_648_u32] }),
+            "gpu_ids must be at most 2147483647.",
+        ),
+        (
+            json!({ "total_cpus": 2_147_483_648_u32 }),
+            "total_cpus must be at most 8192.",
+        ),
+        (
+            json!({ "total_gpus": 4_294_967_295_u32 }),
+            "total_gpus must be at most 1024.",
+        ),
+    ];
+    for (body, detail) in cases {
+        let (status, headers, body) = admin_put(&mut app, body).await;
+        assert_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            detail,
+        );
+    }
+    let (status, _, body) = admin_put(&mut app, json!({ "total_gpus": 1024 })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_gpus"], 1024);
+}
+
+#[sqlx::test(migrations = false)]
+async fn put_cpus_the_host_does_not_show_warns_and_is_kept(pool: PgPool) {
+    let logs = Logs::default();
+    let mut app = TestApp::new(pool).await;
+
+    let (status, _, body) = admin_put(&mut app, json!({ "total_cpus": 18 }))
+        .instrument(logs.span())
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_cpus"], 18);
+    assert_eq!(
+        logs.at(Level::WARN),
+        [
+            "the managed CPUs 16-17 are on no NUMA node the host shows; they count as on the first \
+          node"
+        ]
+    );
+    admin_put(&mut app, json!({ "total_mem_mb": 512 }))
+        .instrument(logs.span())
+        .await;
+    assert_eq!(logs.at(Level::WARN).len(), 1);
 }
 
 #[sqlx::test(migrations = false)]
