@@ -535,6 +535,28 @@ pub async fn mark_running(
     Ok(result.rows_affected() == 1)
 }
 
+/// Records the files a starting job writes its stdout and stderr to.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub async fn set_log_paths<'e>(
+    ex: impl PgExecutor<'e>,
+    id: &JobId,
+    stdout: &str,
+    stderr: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE qjob.jobs SET log_stdout = $2, log_stderr = $3 WHERE id = $1",
+        id.as_str(),
+        stdout,
+        stderr,
+    )
+    .execute(ex)
+    .await?;
+    Ok(())
+}
+
 /// Moves a running job to cancelling; returns whether it changed.
 ///
 /// # Errors

@@ -10,7 +10,7 @@ use std::process::Child;
 use anyhow::Context;
 use jiff::Timestamp;
 use qjob_core::job::{FailReason, JobStatus};
-use qjob_db::{Finalization, JobRow, finalize_job, get_resources};
+use qjob_db::{Finalization, JobRow, finalize_job, get_resources, set_log_paths};
 use qjob_spawn::{Credentials, Output, SpawnSpec, pidfd_open, spawn};
 use qjob_supervisor::cgroup::SUPERVISOR_GROUP;
 use qjob_supervisor::protocol::{CgroupSpec, JobSpec, LOG_FILE, SPEC_FILE, write_json};
@@ -23,7 +23,8 @@ use crate::jobenv::{FALLBACK_PATH, log_paths, lookup_user};
 const TERM_GRACE_SEC: u32 = 10;
 
 impl Engine {
-    /// Starts the supervisor of `job`, which the database already marks running.
+    /// Records the log paths of `job`, which the database already marks running, and starts
+    /// its supervisor.
     ///
     /// A job that cannot be started is recorded as failed (`spawn`); nothing of it is left
     /// in the state directory.
@@ -58,6 +59,14 @@ impl Engine {
 
     async fn start(&self, job: &JobRow) -> anyhow::Result<(Child, OwnedFd)> {
         let spec = self.job_spec(job).await?;
+        set_log_paths(
+            &self.deps.pool,
+            &job.id,
+            &spec.log_stdout.to_string_lossy(),
+            &spec.log_stderr.to_string_lossy(),
+        )
+        .await
+        .context("recording the log paths")?;
         let dir = self.job_dir(&job.id);
         let command = self.supervisor_command(&dir)?;
         let jobs = self.deps.state_dir.join("jobs");

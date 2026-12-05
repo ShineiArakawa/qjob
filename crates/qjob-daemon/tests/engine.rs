@@ -213,7 +213,12 @@ async fn exit_zero_becomes_done(pool: PgPool) {
     assert_eq!(spec.env["QJOB_JOB_NAME"], "train");
     assert_eq!(spec.env["CUDA_VISIBLE_DEVICES"], "1,3");
     assert_eq!(spec.env["PATH"], JOB_PATH);
-    assert_eq!((spec.log_stdout, spec.log_stderr), (stdout, stderr));
+    assert_eq!((&spec.log_stdout, &spec.log_stderr), (&stdout, &stderr));
+    let stored = |path: PathBuf| Some(path.to_str().unwrap().to_owned());
+    assert_eq!(
+        (row.log_stdout, row.log_stderr),
+        (stored(stdout), stored(stderr))
+    );
     assert_eq!(spec.walltime_sec, Some(60));
     assert_eq!(spec.mem_limit_mb, None);
     assert_eq!(spec.credentials, None);

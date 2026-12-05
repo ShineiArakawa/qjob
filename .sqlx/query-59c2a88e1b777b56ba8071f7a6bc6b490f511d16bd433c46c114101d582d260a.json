@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE qjob.jobs SET log_stdout = $2, log_stderr = $3 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "59c2a88e1b777b56ba8071f7a6bc6b490f511d16bd433c46c114101d582d260a"
+}
