@@ -15,14 +15,13 @@ use qjob_db::{
 };
 use qjob_spawn::{Credentials, Output, SpawnSpec, pidfd_open, spawn};
 use qjob_supervisor::cgroup::SUPERVISOR_GROUP;
-use qjob_supervisor::protocol::{CgroupSpec, JobSpec, LOG_FILE, SPEC_FILE, write_json};
+use qjob_supervisor::protocol::{
+    CgroupSpec, JobSpec, LOG_FILE, SPEC_FILE, TERM_GRACE_SEC, write_json,
+};
 use tracing::{error, info, warn};
 
 use super::{Engine, PassError};
 use crate::jobenv::{FALLBACK_PATH, log_paths, lookup_user};
-
-/// Seconds a job gets between SIGTERM and the kill.
-const TERM_GRACE_SEC: u32 = 10;
 
 /// Why a job's supervisor was not started.
 enum StartError {

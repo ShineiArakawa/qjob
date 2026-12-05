@@ -20,8 +20,11 @@ pub const RESULT_FILE: &str = "result.json";
 /// The supervisor's log.
 pub const LOG_FILE: &str = "supervisor.log";
 
+/// Seconds a job gets between SIGTERM and the kill, unless the spec says otherwise.
+pub const TERM_GRACE_SEC: u32 = 10;
+
 fn default_grace() -> u32 {
-    10
+    TERM_GRACE_SEC
 }
 
 /// Cgroup v2 delegation for the job.

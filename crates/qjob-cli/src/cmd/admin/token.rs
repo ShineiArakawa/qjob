@@ -6,11 +6,11 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use nix::errno::Errno;
 use nix::unistd::{User, geteuid, getuid};
 use qjob_client::{Client, ClientConfig};
 use qjob_core::units::py_repr;
 use qjob_daemon::auth::{generate_token, hash_token};
+use qjob_daemon::jobenv::find_user;
 
 use super::super::{Failure, Outcome, api_message, block_on, println_out};
 use super::account::Account;
@@ -125,10 +125,9 @@ fn write_failure(path: &Path, error: &io::Error) -> Failure {
 /// invoking user and `<home>/.config/qjob/token` for anyone else, which only root may do;
 /// root then writes the file as that user.
 pub fn create(username: &str, env: &Env) -> Outcome {
-    let user = match User::from_name(username) {
+    let user = match find_user(username) {
         Ok(Some(user)) => user,
-        // POSIX lets `getpwnam_r` report an unknown name with these errors as well.
-        Ok(None) | Err(Errno::ENOENT | Errno::ESRCH | Errno::EBADF | Errno::EPERM) => {
+        Ok(None) => {
             return Err(Failure::Message(format!(
                 "OS user {} does not exist.",
                 py_repr(username)

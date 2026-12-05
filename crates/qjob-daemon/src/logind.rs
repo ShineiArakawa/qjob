@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+use crate::jobenv::FALLBACK_PATH;
+
 /// Longest time `busctl` may take.
 const BUSCTL_TIMEOUT: Duration = Duration::from_secs(3);
-/// `PATH` used when the daemon has none.
-const FALLBACK_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Effective value of logind's `RemoveIPC`, or `None` when it cannot be determined.
 pub async fn remove_ipc_enabled() -> Option<bool> {

@@ -26,7 +26,7 @@ use crate::auth::CurrentUser;
 use crate::error::ApiError;
 use crate::extract::{Json, Path, Query};
 use crate::jobenv::lookup_user;
-use crate::logs::{LogError, job_response, open_guarded, read_tail};
+use crate::logs::{LogError, open_guarded, read_tail};
 use crate::state::AppState;
 
 /// Primary-key collisions tolerated before giving up; a fresh ID is drawn each time.
@@ -534,4 +534,30 @@ async fn read_log(path: String, username: String, max_bytes: u64) -> Result<Stri
         }
     })
     .await?
+}
+
+/// The API representation of a job row.
+fn job_response(row: &JobRow) -> JobResponse {
+    JobResponse {
+        id: row.id.to_string(),
+        user: row.username.clone(),
+        name: row.name.clone(),
+        status: row.status,
+        req_cpus: row.req_cpus,
+        req_gpus: row.req_gpus,
+        req_mem_mb: row.req_mem_mb,
+        priority: row.priority,
+        submitted_at: Some(row.submitted_at),
+        started_at: row.started_at,
+        finished_at: row.finished_at,
+        exit_code: row.exit_code,
+        log_stdout: row.log_stdout.clone(),
+        log_stderr: row.log_stderr.clone(),
+        workdir: row.workdir.clone(),
+        walltime_sec: row.walltime_sec,
+        assigned_cpus: row.assigned_cpus.clone(),
+        assigned_gpus: row.assigned_gpus.clone(),
+        fail_reason: row.fail_reason,
+        peak_mem_mb: row.peak_mem_mb,
+    }
 }

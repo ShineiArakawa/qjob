@@ -13,7 +13,7 @@ use std::process::{Child, ChildStdout};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{Signal, kill};
@@ -37,19 +37,33 @@ pub struct UserInfo {
     pub shell: PathBuf,
 }
 
+/// Looks `name` up in the password database; `None` when there is no such account.
+///
+/// A name that is empty or contains `/` or NUL names no account; NSS is not asked. Blocking.
+///
+/// # Errors
+///
+/// Fails when the lookup itself fails.
+pub fn find_user(name: &str) -> nix::Result<Option<User>> {
+    if name.is_empty() || name.contains(['/', '\0']) {
+        return Ok(None);
+    }
+    match User::from_name(name) {
+        // POSIX lets getpwnam_r report an absent user with these instead of a null result.
+        Err(Errno::ENOENT | Errno::ESRCH | Errno::EBADF | Errno::EPERM) => Ok(None),
+        found => found,
+    }
+}
+
 /// Looks `name` up in the password and group databases.
 ///
 /// This is a blocking NSS call, so async callers wrap it in `tokio::task::spawn_blocking`.
 ///
 /// # Errors
 ///
-/// Fails when `name` is empty or contains `/` or NUL (checked before NSS is consulted), when the
-/// user does not exist, or when the lookup itself fails.
+/// Fails when the user does not exist (see [`find_user`]) or when the lookup itself fails.
 pub fn lookup_user(name: &str) -> anyhow::Result<UserInfo> {
-    if name.is_empty() || name.contains(['/', '\0']) {
-        bail!("invalid user name {name:?}");
-    }
-    let user = User::from_name(name)
+    let user = find_user(name)
         .with_context(|| format!("looking up user {name:?}"))?
         .with_context(|| format!("no such user: {name:?}"))?;
     let c_name = CString::new(name)?;
@@ -892,7 +906,9 @@ mod tests {
         fn malformed_names_are_refused() {
             for name in ["", "a/b", "a\0b", "../root"] {
                 assert!(lookup_user(name).is_err(), "{name:?}");
+                assert!(find_user(name).unwrap().is_none(), "{name:?}");
             }
+            assert!(find_user("no-such-user-for-qjob-tests").unwrap().is_none());
         }
     }
 

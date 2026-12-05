@@ -1,12 +1,9 @@
-//! Reading the tail of a job log, and the job's API representation.
+//! Reading the tail of a job log.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-
-use qjob_api::job::JobResponse;
-use qjob_db::JobRow;
 
 /// Why a log could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -83,32 +80,5 @@ pub fn read_tail(path: &Path, owner_uid: u32, max_bytes: u64) -> Result<String, 
         ))
     } else {
         Ok(text.into_owned())
-    }
-}
-
-/// The API representation of a job row.
-#[must_use]
-pub fn job_response(row: &JobRow) -> JobResponse {
-    JobResponse {
-        id: row.id.to_string(),
-        user: row.username.clone(),
-        name: row.name.clone(),
-        status: row.status,
-        req_cpus: row.req_cpus,
-        req_gpus: row.req_gpus,
-        req_mem_mb: row.req_mem_mb,
-        priority: row.priority,
-        submitted_at: Some(row.submitted_at),
-        started_at: row.started_at,
-        finished_at: row.finished_at,
-        exit_code: row.exit_code,
-        log_stdout: row.log_stdout.clone(),
-        log_stderr: row.log_stderr.clone(),
-        workdir: row.workdir.clone(),
-        walltime_sec: row.walltime_sec,
-        assigned_cpus: row.assigned_cpus.clone(),
-        assigned_gpus: row.assigned_gpus.clone(),
-        fail_reason: row.fail_reason,
-        peak_mem_mb: row.peak_mem_mb,
     }
 }
