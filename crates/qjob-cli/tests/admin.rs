@@ -165,29 +165,55 @@ async fn migrate_never_prints_the_password(pool: PgPool) {
     let host = pool.connect_options().get_host().to_owned();
     let database = pool.connect_options().get_database().unwrap().to_owned();
     let sandbox = Sandbox::new();
+    let silent = |output: &Output| {
+        let (out, err) = (stdout(output), stderr(output));
+        assert!(
+            !out.contains("s3cret") && !err.contains("s3cret"),
+            "{out}{err}"
+        );
+    };
+
     for args in [
         &["admin", "migrate", "--check"][..],
         &["admin", "migrate", "--yes"],
     ] {
         let output = sandbox.run(&url, args);
-        let (out, err) = (stdout(&output), stderr(&output));
+        silent(&output);
+        assert!(stdout(&output).contains(&host) && stdout(&output).contains(&database));
+    }
+    let output = sandbox.run(&closed_db_url(), &["admin", "migrate", "--yes"]);
+    assert_eq!(output.status.code(), Some(1));
+    silent(&output);
+    assert!(stderr(&output).starts_with("Error: Cannot connect to the database"));
+
+    let invalid = sandbox.run(
+        "postgresql://qjob:s3cret@host:notaport/db",
+        &["admin", "migrate"],
+    );
+    assert_eq!(invalid.status.code(), Some(1));
+    silent(&invalid);
+}
+
+#[sqlx::test(migrations = false)]
+async fn migrate_prompt_and_lock_paths_never_print_the_password(pool: PgPool) {
+    let url = fresh_db(&pool).await;
+    let sandbox = Sandbox::new();
+    let silent = |output: &Output| {
+        let (out, err) = (stdout(output), stderr(output));
         assert!(
             !out.contains("s3cret") && !err.contains("s3cret"),
             "{out}{err}"
         );
-        assert!(out.contains(&host) && out.contains(&database), "{out}");
-    }
-    let output = sandbox.run(&closed_db_url(), &["admin", "migrate", "--yes"]);
-    assert_eq!(output.status.code(), Some(1));
-    let (out, err) = (stdout(&output), stderr(&output));
-    assert!(
-        !out.contains("s3cret") && !err.contains("s3cret"),
-        "{out}{err}"
-    );
-    assert!(
-        err.starts_with("Error: Cannot connect to the database"),
-        "{err}"
-    );
+    };
+    let declined = sandbox.run_with_input(&url, &["admin", "migrate"], "n\n");
+    assert_eq!(declined.status.code(), Some(1));
+    silent(&declined);
+    let lock = SchedulerLock::try_acquire(&url).await.unwrap().unwrap();
+    let refused = sandbox.run(&url, &["admin", "migrate", "--yes"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(stderr(&refused).contains("scheduler is running"));
+    silent(&refused);
+    lock.release().await.unwrap();
 }
 
 #[sqlx::test(migrations = false)]
@@ -283,7 +309,7 @@ fn daemon_rejects_unknown_log_level() {
 
 #[test]
 fn daemon_rejects_a_non_positive_poll_interval() {
-    for value in ["0", "-1", "0.0", "nan", "abc"] {
+    for value in ["0", "-1", "0.0", "nan", "abc", "1e-10", "1e300"] {
         let output = Sandbox::new().run(
             &closed_db_url(),
             &["admin", "daemon", "--poll-interval", value],
@@ -510,4 +536,63 @@ fn admin_help_lists_the_commands() {
 fn internal_is_not_in_the_help() {
     let output = Sandbox::new().run(&closed_db_url(), &["--help"]);
     assert!(!stdout(&output).contains("hold"));
+}
+
+// ----------------------------------------------------------------------------
+// admin create-token: other users and failures
+
+#[test]
+fn create_token_for_another_user_needs_root_and_ignores_the_token_path() {
+    if Uid::current().is_root() {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let own = sandbox.path("my-own-token");
+    std::fs::write(&own, "mine").unwrap();
+    let mut command = sandbox.command(
+        &closed_db_url(),
+        &closed_url(),
+        &["admin", "create-token", "root"],
+    );
+    command.env("QJOB_TOKEN_PATH", &own);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "Error: Only root can create a token for another user ('root').\n"
+    );
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "mine");
+}
+
+#[sqlx::test(migrations = false)]
+async fn create_token_rolls_back_when_the_file_cannot_be_written(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let url = fresh_db(&pool).await;
+    let sandbox = Sandbox::new();
+    let user = current_user();
+    let blocker = sandbox.path("a-regular-file");
+    std::fs::write(&blocker, "x").unwrap();
+    let run = |path: &Path| {
+        let mut command = sandbox.command(&url, &closed_url(), &["admin", "create-token", &user]);
+        command.env("QJOB_TOKEN_PATH", path);
+        command.output().unwrap()
+    };
+
+    let failed = run(&blocker.join("token"));
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(
+        stderr(&failed).starts_with("Error: Cannot write the token file"),
+        "{}",
+        stderr(&failed)
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM qjob.tokens")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+
+    let good = sandbox.path("good/token");
+    let retry = run(&good);
+    assert_eq!(retry.status.code(), Some(0), "{}", stderr(&retry));
+    assert_eq!(std::fs::read_to_string(&good).unwrap().len(), 64);
 }

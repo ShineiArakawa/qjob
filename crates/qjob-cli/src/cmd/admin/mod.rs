@@ -1,11 +1,13 @@
 //! `qjob admin`.
 
+pub mod account;
 pub mod daemon;
 pub mod list_jobs;
 pub mod migrate;
 pub mod resources;
 pub mod token;
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -31,10 +33,14 @@ pub fn run(command: AdminCommand, env: &Env) -> ExitCode {
 
 /// The database URL from `QJOB_DB_URL`, in the process environment or the env file.
 pub fn db_url(env: &Env) -> Result<String, Failure> {
-    env.get("QJOB_DB_URL")
+    db_url_from(|name| env.get(name)).ok_or_else(|| Failure::Message(MISSING_DB_URL.into()))
+}
+
+/// The non-empty `QJOB_DB_URL` of `lookup`.
+pub fn db_url_from(lookup: impl Fn(&str) -> Option<OsString>) -> Option<String> {
+    lookup("QJOB_DB_URL")
         .map(|v| v.to_string_lossy().into_owned())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| Failure::Message(MISSING_DB_URL.into()))
 }
 
 /// The message for a missing `QJOB_DB_URL`.

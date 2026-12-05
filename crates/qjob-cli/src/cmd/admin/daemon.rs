@@ -11,7 +11,7 @@ use qjob_daemon::{DaemonConfig, DaemonError, EXIT_CONFIG};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
-use super::MISSING_DB_URL;
+use super::{MISSING_DB_URL, db_url_from};
 use crate::cli::DaemonArgs;
 use crate::env::Env;
 
@@ -107,7 +107,7 @@ fn build_config(
     };
     let path = |name: &str| lookup(name).filter(|v| !v.is_empty()).map(PathBuf::from);
 
-    let db_url = text("QJOB_DB_URL").ok_or(MISSING_DB_URL)?;
+    let db_url = db_url_from(&lookup).ok_or(MISSING_DB_URL)?;
     let db_pool_size = match text("QJOB_DB_POOL_SIZE") {
         None => DaemonConfig::DEFAULT_DB_POOL_SIZE,
         Some(value) => value
@@ -123,6 +123,7 @@ fn build_config(
         Some(dir) => dir,
         None if is_root => PathBuf::from("/var/lib/qjob"),
         None => path("XDG_STATE_HOME")
+            .filter(|base| base.is_absolute())
             .or_else(|| home.map(|h| h.join(".local/state")))
             .map(|base| base.join("qjob"))
             .ok_or("Cannot find the home directory; set QJOB_STATE_DIR or --state-dir.")?,
@@ -145,7 +146,9 @@ fn build_config(
         }
     };
     let poll_interval = Duration::try_from_secs_f64(args.poll_interval)
-        .map_err(|_| "--poll-interval is out of range.".to_owned())?;
+        .ok()
+        .filter(|interval| !interval.is_zero())
+        .ok_or("--poll-interval is out of range.")?;
     let supervisor_cmd = DaemonConfig::default_supervisor_cmd()
         .map_err(|e| format!("Cannot find the qjob executable: {e}"))?;
     Ok(DaemonConfig {
@@ -158,7 +161,7 @@ fn build_config(
         max_workers: args.max_workers,
         state_dir,
         job_cgroup: args.job_cgroup.clone().or_else(|| path("QJOB_JOB_CGROUP")),
-        admin_users: text("QJOB_ADMIN_USERS"),
+        admin_users: lookup("QJOB_ADMIN_USERS").map(|v| v.to_string_lossy().into_owned()),
         job_path: text("QJOB_JOB_PATH"),
         supervisor_cmd,
     })
@@ -266,6 +269,20 @@ mod tests {
         assert_eq!(config.db_pool_size, 9);
         assert_eq!(config.admin_users.as_deref(), Some("root,bob"));
         assert_eq!(config.job_path.as_deref(), Some("/usr/bin"));
+        let empty = build(&args(), &[URL, ("QJOB_ADMIN_USERS", "")], None, true).unwrap();
+        assert_eq!(empty.admin_users.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_relative_xdg_state_home_is_ignored() {
+        let config = build(
+            &args(),
+            &[URL, ("XDG_STATE_HOME", "relative")],
+            Some("/home/a"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(config.state_dir, PathBuf::from("/home/a/.local/state/qjob"));
     }
 
     #[test]

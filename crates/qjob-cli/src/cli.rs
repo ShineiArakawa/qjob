@@ -3,6 +3,7 @@
 //! Help texts are explicit attributes: clap would strip the final period of a doc comment.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -235,7 +236,8 @@ pub enum AdminCommand {
                       Use this command to bootstrap the admin token before the server is running, \
                       or when the API server is unavailable. The token is saved to the target \
                       user's ~/.config/qjob/token (or to QJOB_TOKEN_PATH when set) and also \
-                      printed to stdout."
+                      printed to stdout. Root is needed only to create a token for another \
+                      user; QJOB_TOKEN_PATH applies only to your own."
     )]
     CreateToken {
         /// OS user to create a token for.
@@ -427,11 +429,15 @@ pub struct DaemonArgs {
     pub tls_key: Option<PathBuf>,
 }
 
-/// Accepts a finite number of seconds greater than zero.
+/// Accepts a number of seconds that makes a non-zero duration.
 fn parse_poll_interval(text: &str) -> Result<f64, String> {
     match text.trim().parse::<f64>() {
-        Ok(seconds) if seconds.is_finite() && seconds > 0.0 => Ok(seconds),
-        Ok(_) => Err("must be greater than 0".into()),
+        Ok(seconds)
+            if Duration::try_from_secs_f64(seconds).is_ok_and(|interval| !interval.is_zero()) =>
+        {
+            Ok(seconds)
+        }
+        Ok(_) => Err("must be a positive duration".into()),
         Err(_) => Err("not a number of seconds".into()),
     }
 }
