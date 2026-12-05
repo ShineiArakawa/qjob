@@ -1420,6 +1420,74 @@ async fn running_jobs_report_the_reservation_that_started_them(pool: PgPool) {
     assert_eq!(body["reservation"], "lab");
 }
 
+/// The reservation each job reports, as alice reads it.
+async fn reservations_of<const N: usize>(app: &mut TestApp, ids: [&JobId; N]) -> [Value; N] {
+    let mut found = [const { Value::Null }; N];
+    for (id, reservation) in ids.into_iter().zip(&mut found) {
+        let (status, _, body) = alice_get(app, &format!("/jobs/{id}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        *reservation = body["reservation"].clone();
+    }
+    found
+}
+
+/// A started job names the reservation that started it while that exists, also once finished;
+/// a deleted reservation leaves it none, even when its user is in another one by then.
+#[sqlx::test(migrations = false)]
+async fn a_jobs_reservation_lasts_as_long_as_the_reservation(pool: PgPool) {
+    let lab = reserved_node(&pool, "alice", true, None).await;
+    let running = persist(&pool, |j| j.name = Some("running".into())).await;
+    let finished = persist(&pool, |j| j.name = Some("finished".into())).await;
+    let mut tx = pool.begin().await.unwrap();
+    for (job, gpu) in [(&running, 2), (&finished, 3)] {
+        assert!(
+            mark_running(
+                &mut tx,
+                &job.id,
+                &[gpu + 2],
+                &[gpu],
+                Timestamp::now(),
+                Some(lab.id)
+            )
+            .await
+            .unwrap()
+        );
+    }
+    tx.commit().await.unwrap();
+    let done = Finalization {
+        status: JobStatus::Done,
+        fail_reason: None,
+        exit_code: Some(0),
+        finished_at: Timestamp::now(),
+        peak_mem_mb: None,
+    };
+    assert!(finalize_job(&pool, &finished.id, &done).await.unwrap());
+    let mut app = TestApp::new(pool.clone()).await;
+    let jobs = [&running.id, &finished.id];
+    assert_eq!(
+        reservations_of(&mut app, jobs).await,
+        [json!("lab"), json!("lab")]
+    );
+
+    let admin = app.admin.clone();
+    let (status, _, body) = get_as(&mut app, Method::DELETE, "/reservations/lab", &admin).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    reservation(&pool, |r| {
+        r.name = "night".into();
+        r.owner = "alice".into();
+        r.members = vec!["alice".into()];
+        r.gpu_ids = vec![0];
+        r.cpu_ids = vec![0, 1];
+    })
+    .await;
+    assert_eq!(
+        reservations_of(&mut app, jobs).await,
+        [Value::Null, Value::Null]
+    );
+    let stored = get_job(&pool, &finished.id).await.unwrap().unwrap();
+    assert_eq!(stored.reservation_id, None);
+}
+
 // TestCancelJob
 
 async fn cancel(app: &mut TestApp, id: &str, token: &str) -> Reply {

@@ -1419,6 +1419,230 @@ async fn release_keeps_running_jobs_and_wakes_the_engine(pool: PgPool) {
     );
 }
 
+/// Creates the reservation of `owner` in `self` mode, as `owner`, on GPU 1 for ten minutes.
+async fn own_reservation(app: &mut TestApp, owner: &User) -> Value {
+    created(app, &owner.token, json!({ "gpu_ids": [1], "for_sec": 600 })).await
+}
+
+#[sqlx::test(migrations = false)]
+async fn users_cannot_change_a_reservation_to_one_without_end(pool: PgPool) {
+    let Lab {
+        mut app,
+        users: [owner, ..],
+    } = lab(pool).await;
+    self_mode(&app.pool, None, None).await;
+    let before = own_reservation(&mut app, &owner).await;
+
+    let (status, headers, body) = change(
+        &mut app,
+        &owner.token,
+        &owner.name,
+        json!({ "forever": true }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "Only administrators may make a reservation without end.",
+    );
+    let (_, _, shown) = show(&mut app, &owner.token, &owner.name).await;
+    assert_eq!(shown, before);
+
+    let admin = app.admin.clone();
+    let body = changed(&mut app, &admin, &owner.name, json!({ "forever": true })).await;
+    assert_eq!(
+        (&body["expires_at"], &body["duration_sec"]),
+        (&Value::Null, &Value::Null)
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn self_mode_limits_bind_changes_of_users_but_not_admins(pool: PgPool) {
+    let Lab {
+        mut app,
+        users: [owner, ..],
+    } = lab(pool).await;
+    self_mode(&app.pool, Some(1), Some(3600)).await;
+    let before = own_reservation(&mut app, &owner).await;
+
+    let refusals = [
+        (
+            json!({ "gpu_ids": [1, 2] }),
+            "Requested GPU count 2 exceeds the limit of 1 per reservation.",
+        ),
+        (
+            json!({ "for_sec": 7200 }),
+            "Requested duration 7200 s exceeds the limit of 3600 s per reservation.",
+        ),
+    ];
+    for (request, detail) in refusals {
+        let (status, headers, body) = change(&mut app, &owner.token, &owner.name, request).await;
+        assert_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            detail,
+        );
+    }
+    let until = from_now(7200);
+    let asked = Timestamp::now();
+    let (status, headers, body) = change(
+        &mut app,
+        &owner.token,
+        &owner.name,
+        json!({ "until": until }),
+    )
+    .await;
+    let answered = Timestamp::now();
+    let detail = expect_problem(status, &headers, &body, StatusCode::UNPROCESSABLE_ENTITY).detail;
+    let latest = detail
+        .strip_prefix(&format!(
+            "The end {until} is beyond the limit of 3600 s per reservation: it must be at or \
+             before "
+        ))
+        .and_then(|rest| rest.strip_suffix('.'))
+        .unwrap_or_else(|| panic!("{detail}"));
+    let latest: Timestamp = latest.parse().unwrap();
+    // An hour after the request, to the second.
+    let hour = SignedDuration::from_secs(3600);
+    assert!(
+        asked + hour - SignedDuration::from_secs(1) <= latest && latest <= answered + hour,
+        "{detail}"
+    );
+    let (_, _, shown) = show(&mut app, &owner.token, &owner.name).await;
+    assert_eq!(shown, before, "a refused change changes nothing");
+
+    let admin = app.admin.clone();
+    let body = changed(
+        &mut app,
+        &admin,
+        &owner.name,
+        json!({ "gpu_ids": [1, 2], "until": until }),
+    )
+    .await;
+    assert_eq!(body["gpu_ids"], json!([1, 2]));
+    assert_eq!(at(&body["expires_at"]), until);
+}
+
+#[sqlx::test(migrations = false)]
+async fn adding_a_member_of_another_reservation_is_a_conflict(pool: PgPool) {
+    let Lab {
+        mut app,
+        users: [owner, member, other],
+    } = lab(pool).await;
+    let admin = app.admin.clone();
+    created(
+        &mut app,
+        &admin,
+        json!({ "name": "night", "owner": owner.name, "members": [member.name],
+                "gpu_ids": [0], "forever": true }),
+    )
+    .await;
+    created(
+        &mut app,
+        &admin,
+        json!({ "name": "day", "owner": other.name, "gpu_ids": [1], "forever": true }),
+    )
+    .await;
+
+    let (status, headers, body) = change(
+        &mut app,
+        &admin,
+        "day",
+        json!({ "add_members": [member.name] }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::CONFLICT,
+        &format!(
+            "User '{}' is already a member of reservation 'night' (owner '{}', without end).",
+            member.name, owner.name
+        ),
+    );
+    let (_, _, shown) = show(&mut app, &admin, "day").await;
+    assert_eq!(shown["members"], members(&[&other]));
+}
+
+/// The same status as `POST /auth/token` gives for a user without an account.
+#[sqlx::test(migrations = false)]
+async fn adding_a_user_without_an_os_account_is_refused(pool: PgPool) {
+    let Lab {
+        mut app,
+        users: [owner, ..],
+    } = lab(pool).await;
+    let admin = app.admin.clone();
+    created(
+        &mut app,
+        &admin,
+        json!({ "name": "lab", "owner": owner.name, "gpu_ids": [0], "forever": true }),
+    )
+    .await;
+
+    let (status, headers, body) = change(
+        &mut app,
+        &admin,
+        "lab",
+        json!({ "add_members": [NO_ACCOUNT] }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::BAD_REQUEST,
+        &format!("OS user '{NO_ACCOUNT}' does not exist."),
+    );
+    let (_, _, shown) = show(&mut app, &admin, "lab").await;
+    assert_eq!(shown["members"], members(&[&owner]));
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_change_wakes_the_engine_but_a_refusal_does_not(pool: PgPool) {
+    let Lab {
+        mut app,
+        users: [owner, ..],
+    } = lab(pool).await;
+    let admin = app.admin.clone();
+    created(
+        &mut app,
+        &admin,
+        json!({ "name": "lab", "owner": owner.name, "gpu_ids": [0], "forever": true }),
+    )
+    .await;
+    drain_events(&mut app);
+
+    let (status, headers, body) =
+        change(&mut app, &admin, "lab", json!({ "mem_mb": 64_001 })).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Requested memory 64001 MB exceeds what the other reservations leave of the node's \
+         64000 MB: at most 64000 MB.",
+    );
+    let (status, headers, body) =
+        change(&mut app, &owner.token, "lab", json!({ "mem_mb": 1000 })).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "Only administrators may change reservations: the reservation mode is 'admin'.",
+    );
+    assert!(app.events.try_recv().is_err(), "a refusal wakes nobody");
+
+    changed(&mut app, &admin, "lab", json!({ "mem_mb": 1000 })).await;
+    assert!(matches!(app.events.try_recv(), Ok(Event::Wake)));
+    assert!(app.events.try_recv().is_err());
+}
+
 /// Review Focus 3: the resource row lock serializes two creations of the same GPUs.
 #[sqlx::test(migrations = false)]
 async fn concurrent_overlapping_creates_yield_one_winner(pool: PgPool) {
