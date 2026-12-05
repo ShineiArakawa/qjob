@@ -458,16 +458,49 @@ fn the_process_environment_beats_the_env_file() {
 }
 
 #[test]
-fn a_broken_env_file_is_an_error() {
+fn a_broken_env_file_is_an_error_that_does_not_show_the_line() {
     let sandbox = Sandbox::new();
-    std::fs::write(sandbox.path("env"), "not a setting\n").unwrap();
+    std::fs::write(sandbox.path("env"), "A=1\nSECRET=hunter2 x\n").unwrap();
     let output = sandbox.run_with_env_file(&sandbox.path("env"), &closed_url(), &["status"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stderr(&output).starts_with("Error: Cannot parse "),
-        "{}",
-        stderr(&output)
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "Error: Cannot parse line 2 of {}.\n",
+            sandbox.path("env").display()
+        )
     );
+}
+
+#[test]
+fn a_broken_default_env_file_is_a_warning_and_its_other_lines_are_used() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    std::fs::write(sandbox.path("file-token"), "token-from-file\n").unwrap();
+    let token_path = sandbox.path("file-token");
+    let env = format!(
+        "SECRET=hunter2 x\nQJOB_TOKEN_PATH={}\n",
+        token_path.display()
+    );
+    std::fs::write(sandbox.path(".env"), env).unwrap();
+    // No --env-file: `.env` of the working directory, the sandbox.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qjob"));
+    let output = command
+        .env_clear()
+        .env("HOME", sandbox.path("home"))
+        .env("USER", "alice")
+        .env("QJOB_API_URL", &api.url)
+        .current_dir(sandbox.dir.path())
+        .arg("status")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stderr(&output),
+        "Warning: cannot parse line 1 of .env; the line is ignored.\n"
+    );
+    assert_eq!(*api.auth.lock().unwrap(), ["Bearer token-from-file"]);
 }
 
 #[test]

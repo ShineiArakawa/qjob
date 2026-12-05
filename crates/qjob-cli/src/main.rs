@@ -8,11 +8,13 @@ mod table;
 mod units;
 mod volatile;
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
+use qjob_daemon::EXIT_CONFIG;
 
-use crate::cli::{Cli, Command};
+use crate::cli::{AdminCommand, Cli, Command};
 use crate::env::Env;
 
 fn main() -> ExitCode {
@@ -24,12 +26,24 @@ fn main() -> ExitCode {
         Command::Completions { shell } => return cmd::report(cmd::completions::run(shell)),
         other => other,
     };
-    let path = cli.env_file.clone().unwrap_or_else(|| ".env".into());
-    match Env::load(&path) {
-        Ok(env) => cmd::run(command, &env.with_explicit_file(cli.env_file)),
-        Err(message) => {
-            eprintln!("Error: {message}");
-            ExitCode::FAILURE
+    let env = if let Some(path) = &cli.env_file {
+        match Env::load(path) {
+            Ok(env) => env,
+            Err(message) => {
+                eprintln!("Error: {message}");
+                // A daemon that systemd restarted would only fail again.
+                return match command {
+                    Command::Admin(AdminCommand::Daemon(_)) => ExitCode::from(EXIT_CONFIG),
+                    _ => ExitCode::FAILURE,
+                };
+            }
         }
-    }
+    } else {
+        let (env, warnings) = Env::load_default(Path::new(".env"));
+        for warning in warnings {
+            eprintln!("Warning: {warning}.");
+        }
+        env
+    };
+    cmd::run(command, &env.with_explicit_file(cli.env_file))
 }

@@ -282,6 +282,28 @@ async fn daemon_reads_the_database_from_the_env_file(pool: PgPool) {
 }
 
 #[test]
+fn daemon_with_a_broken_env_file_is_a_configuration_error() {
+    let sandbox = Sandbox::new();
+    let env_file = sandbox.path("env");
+    std::fs::write(
+        &env_file,
+        "QJOB_DB_URL=postgresql://qjob:s3cret pw@127.0.0.1/qjob\n",
+    )
+    .unwrap();
+    let output = sandbox
+        .command(&closed_db_url(), &closed_url(), &[])
+        .args(["admin", "daemon", "--port", "0", "--env-file"])
+        .arg(&env_file)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(78), "{}", stderr(&output));
+    assert_eq!(
+        stderr(&output),
+        format!("Error: Cannot parse line 1 of {}.\n", env_file.display())
+    );
+}
+
+#[test]
 fn daemon_needs_the_database_url() {
     let sandbox = Sandbox::new();
     let mut command = sandbox.command("unused", &closed_url(), &["admin", "daemon", "--port", "0"]);

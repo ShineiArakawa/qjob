@@ -1,10 +1,15 @@
 //! Settings from the process environment and the `--env-file`.
+//!
+//! Messages about an env file name the file and a line number, never a line: a line can hold a
+//! password, such as the one in `QJOB_DB_URL`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// The process environment backed by the values of an env file.
 ///
@@ -17,30 +22,46 @@ pub struct Env {
 }
 
 impl Env {
-    /// Reads `path`; a missing file or a directory counts as empty.
+    /// Reads the env file named with `--env-file`; a missing file or a directory counts as empty.
     ///
     /// # Errors
     ///
-    /// A message when the file cannot be read or has a line that is not `KEY=value`.
+    /// A message when the file cannot be read or has a line that dotenvy cannot parse.
     pub fn load(path: &Path) -> Result<Self, String> {
-        if !path.is_file() {
-            return Ok(Self::default());
+        let bytes = read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+        match parse(&bytes) {
+            (file, bad) if bad.is_empty() => Ok(Self::with_file(file)),
+            (_, bad) => Err(format!(
+                "Cannot parse line {} of {}.",
+                bad[0],
+                path.display()
+            )),
         }
-        let bytes = match fs::read(path) {
+    }
+
+    /// Reads the default `.env`, using what can be read; returns a warning for each problem.
+    pub fn load_default(path: &Path) -> (Self, Vec<String>) {
+        let shown = path.display();
+        let bytes = match read(path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
+            Err(e) => {
+                let warning = format!("cannot read {shown}: {e}; the file is ignored");
+                return (Self::default(), vec![warning]);
+            }
         };
-        let mut file = HashMap::new();
-        for entry in dotenvy::from_read_iter(bytes.as_slice()) {
-            let (key, value) =
-                entry.map_err(|e| format!("Cannot parse {}: {e}", path.display()))?;
-            file.insert(key, OsString::from(value));
-        }
-        Ok(Self {
+        let (file, bad) = parse(&bytes);
+        let warnings = bad
+            .into_iter()
+            .map(|line| format!("cannot parse line {line} of {shown}; the line is ignored"))
+            .collect();
+        (Self::with_file(file), warnings)
+    }
+
+    fn with_file(file: HashMap<String, OsString>) -> Self {
+        Self {
             file,
             explicit_file: None,
-        })
+        }
     }
 
     /// Records the env file the user named on the command line.
@@ -72,8 +93,90 @@ impl Env {
     }
 }
 
+/// The content of `path`; a missing file or a directory is empty.
+fn read(path: &Path) -> io::Result<Vec<u8>> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    match fs::read(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        read => read,
+    }
+}
+
+/// The entries of an env file, the last of a name winning, and the numbers of the lines on
+/// which an entry that cannot be parsed starts.
+///
+/// dotenvy reports neither where an error is nor where a value spanning lines starts, so it
+/// reads through [`Lines`], which counts the lines it has handed out.
+fn parse(text: &[u8]) -> (HashMap<String, OsString>, Vec<usize>) {
+    let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+    let handed_out = Rc::new(Cell::new(0));
+    let lines = Lines {
+        rest: text,
+        handed_out: Rc::clone(&handed_out),
+        at_line_start: true,
+    };
+    let mut entries = HashMap::new();
+    let mut bad = Vec::new();
+    let mut done = 0;
+    for entry in dotenvy::from_read_iter(lines) {
+        match entry {
+            Ok((name, value)) => {
+                entries.insert(name, OsString::from(value));
+            }
+            Err(_) => bad.push(statement_start(text, done).unwrap_or(handed_out.get())),
+        }
+        done = handed_out.get();
+    }
+    (entries, bad)
+}
+
+/// The number of the first line after line `after` that is neither blank nor a comment.
+fn statement_start(text: &[u8], after: usize) -> Option<usize> {
+    text.split(|&byte| byte == b'\n')
+        .enumerate()
+        .skip(after)
+        .find(|(_, line)| !matches!(line.trim_ascii().first(), None | Some(b'#')))
+        .map(|(index, _)| index + 1)
+}
+
+/// Hands its text out at most one line per read, counting the lines started.
+///
+/// dotenvy reads through a `BufReader`, which then never holds more than the line being read:
+/// once dotenvy yields an entry, the count is the entry's last line.
+struct Lines<'a> {
+    rest: &'a [u8],
+    handed_out: Rc<Cell<usize>>,
+    at_line_start: bool,
+}
+
+impl Read for Lines<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let line_end = self
+            .rest
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(self.rest.len(), |newline| newline + 1);
+        let n = line_end.min(buf.len());
+        if n == 0 {
+            return Ok(0);
+        }
+        if self.at_line_start {
+            self.handed_out.set(self.handed_out.get() + 1);
+        }
+        let (chunk, rest) = self.rest.split_at(n);
+        buf[..n].copy_from_slice(chunk);
+        self.at_line_start = chunk.ends_with(b"\n");
+        self.rest = rest;
+        Ok(n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]
@@ -108,11 +211,91 @@ mod tests {
         assert_eq!(env.get("PATH"), std::env::var_os("PATH"));
     }
 
-    #[test]
-    fn a_bad_line_is_an_error() {
+    /// An env file in a new temporary directory.
+    fn env_file(text: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("env");
-        fs::write(&path, "this is not valid\n").unwrap();
-        assert!(Env::load(&path).unwrap_err().starts_with("Cannot parse"));
+        fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    const BROKEN: &str = "# comment\n\nA=1\nSECRET=hunter2 x\nB='two\nlines'\nC=\"open hunter2\n";
+
+    #[test]
+    fn a_bad_line_is_an_error_naming_its_number_only() {
+        let (_dir, path) = env_file(BROKEN);
+        let error = Env::load(&path).unwrap_err();
+        assert_eq!(error, format!("Cannot parse line 4 of {}.", path.display()));
+    }
+
+    #[test]
+    fn the_default_file_skips_bad_lines_with_a_warning() {
+        let (_dir, path) = env_file(BROKEN);
+        let (env, warnings) = Env::load_default(&path);
+        let shown = path.display();
+        assert_eq!(
+            warnings,
+            [
+                format!("cannot parse line 4 of {shown}; the line is ignored"),
+                format!("cannot parse line 7 of {shown}; the line is ignored"),
+            ]
+        );
+        assert_eq!(env.file.get("A"), Some(&"1".into()));
+        assert_eq!(env.file.get("B"), Some(&"two\nlines".into()));
+        assert_eq!(env.file.len(), 2);
+    }
+
+    #[test]
+    fn an_unreadable_default_file_is_a_warning() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let (_dir, path) = env_file("A=1\n");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let (env, warnings) = Env::load_default(&path);
+        assert!(env.file.is_empty());
+        let [warning] = warnings.as_slice() else {
+            panic!("{warnings:?}");
+        };
+        assert!(warning.starts_with(&format!("cannot read {}: ", path.display())));
+        assert!(Env::load(&path).unwrap_err().starts_with("Cannot read "));
+    }
+
+    #[test]
+    fn a_missing_default_file_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, warnings) = Env::load_default(&dir.path().join(".env"));
+        assert!(env.file.is_empty());
+        assert_eq!(warnings, Vec::<String>::new());
+    }
+
+    /// The parsed file, which must have no bad line.
+    fn parsed(text: &str) -> HashMap<String, OsString> {
+        let (entries, bad) = parse(text.as_bytes());
+        assert!(bad.is_empty(), "bad lines {bad:?} in {text:?}");
+        entries
+    }
+
+    /// What the README says about dotenvy's syntax.
+    #[test]
+    fn dotenvy_syntax_differs_from_python_dotenv() {
+        // `$NAME` is expanded also without braces (python-dotenv expands only `${NAME}`), also
+        // in double quotes; the name ends before the first character that is not a letter or
+        // digit.
+        let env = parsed("QA=x\nB=$QA-y\nC=${QA}z\nD=\"$QA y\"\nE=$QA_y\nF=p$QJOBNOSUCHNAME\n");
+        assert_eq!(env["B"], "x-y");
+        assert_eq!(env["C"], "xz");
+        assert_eq!(env["D"], "x y");
+        assert_eq!(env["E"], "x_y");
+        assert_eq!(env["F"], "p");
+        // dotenvy takes the closing quote right after `$NAME` for part of the value.
+        assert_eq!(parse(b"QA=x\nD=\"$QA\"\n").1, [2]);
+        // An unquoted value must not contain spaces.
+        assert_eq!(parse(b"A=my run\n").1, [1]);
+        // Single quotes keep `$`, spaces and backslashes as they are.
+        let env = parsed("QA=x\nG='p$QA ${QA} a\\b'\n");
+        assert_eq!(env["G"], "p$QA ${QA} a\\b");
+        // Unquoted, `\` must start an escape that dotenvy knows.
+        assert_eq!(parse(b"A=a\\b\n").1, [1]);
     }
 }
