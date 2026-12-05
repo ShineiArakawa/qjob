@@ -2,6 +2,7 @@
 
 mod common;
 
+use axum::http::header::CACHE_CONTROL;
 use axum::http::{Method, StatusCode};
 use common::engine_setup::current_user;
 use common::{TestApp, assert_problem, default_host};
@@ -529,8 +530,9 @@ async fn admin_issues_a_token_for_an_os_user(pool: PgPool) {
     let mut app = TestApp::new(pool.clone()).await;
     let me = current_user();
     let admin = app.admin.clone();
-    let (status, _, body) = issue(&mut app, Some(&admin), &me).await;
+    let (status, headers, body) = issue(&mut app, Some(&admin), &me).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(headers[CACHE_CONTROL], "no-store");
     assert_eq!(body["username"], me.as_str());
     let token = body["token"].as_str().unwrap();
     assert_eq!(token.len(), 64);

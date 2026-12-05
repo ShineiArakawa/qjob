@@ -284,6 +284,55 @@ async fn shrunk_resources_do_not_panic(pool: PgPool) {
     wind_down(&pool, engine, &handle, fakes).await;
 }
 
+/// Waits until a session of this test's database waits for a lock.
+async fn wait_for_lock_waiter(pool: &PgPool) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "nothing waits for a lock");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn start_time_is_taken_after_the_queue_is_read(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    configure(&pool, 4, &[0, 1], 8192).await;
+    let (mut engine, handle) = engine(&pool, tmp.path(), Behavior::UntilTerm);
+    let mut blocker = pool.begin().await.unwrap();
+    lock_resources(&mut blocker).await.unwrap();
+
+    // The pass waits for the resource row while a job is submitted.
+    let (passed, id) = tokio::join!(engine.tick(), async {
+        wait_for_lock_waiter(&pool).await;
+        let id = submit(&pool, tmp.path(), 1, 0).await;
+        blocker.commit().await.unwrap();
+        id
+    });
+    passed.unwrap();
+
+    let fakes = Fakes::of(tmp.path(), &engine.watched()).await;
+    let job = row(&pool, &id).await;
+    assert_eq!(job.status, JobStatus::Running);
+    let started_at = job.started_at.expect("started_at is set");
+    assert!(
+        started_at >= job.submitted_at,
+        "started {started_at}, submitted {}",
+        job.submitted_at
+    );
+    wind_down(&pool, engine, &handle, fakes).await;
+}
+
 #[sqlx::test(migrations = false)]
 async fn failed_launch_does_not_stop_the_others(pool: PgPool) {
     qjob_db::migrate(&pool).await.unwrap();
@@ -426,6 +475,24 @@ async fn timer_ticks_until_shutdown(pool: PgPool) {
     wait_started(&pool, &second).await;
     fakes.add(tmp.path(), slice::from_ref(&second)).await;
 
+    fakes.end(&pool).await;
+    stop(&handle, run).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn zero_poll_interval_is_raised(pool: PgPool) {
+    qjob_db::migrate(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut deps = deps(&pool, tmp.path(), Behavior::UntilTerm);
+    deps.poll_interval = Duration::ZERO;
+    let (engine, handle) = engine_with(deps);
+    let run = tokio::spawn(engine.run());
+    let id = submit(&pool, tmp.path(), 1, 0).await;
+
+    // Nothing sends a wake-up: only a periodic pass can start it.
+    wait_started(&pool, &id).await;
+
+    let fakes = Fakes::of(tmp.path(), slice::from_ref(&id)).await;
     fakes.end(&pool).await;
     stop(&handle, run).await;
 }

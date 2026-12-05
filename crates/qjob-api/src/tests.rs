@@ -1,6 +1,7 @@
 use qjob_core::job::{FailReason, JobStatus};
 use serde_json::json;
 
+use crate::auth::TokenResponse;
 use crate::job::{
     DEFAULT_JOB_LIST_LIMIT, DEFAULT_LOG_MAX_BYTES, JobListQuery, JobLogQuery, JobResponse,
 };
@@ -155,4 +156,15 @@ fn timestamps_accept_naive_python_values() {
         Some("2026-01-02T03:04:05.5Z".parse().unwrap())
     );
     assert_eq!(job.started_at, None);
+}
+
+#[test]
+fn token_response_debug_hides_the_token() {
+    let response = TokenResponse {
+        token: "s3cret-token".into(),
+        username: "alice".into(),
+    };
+    let shown = format!("{response:?}");
+    assert!(!shown.contains("s3cret-token"), "{shown}");
+    assert!(shown.contains("alice"), "{shown}");
 }

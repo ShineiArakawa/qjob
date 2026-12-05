@@ -269,6 +269,11 @@ async fn api_error_statuses() {
             "busy",
         ),
         (
+            ApiError::PayloadTooLarge("big".into()),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "big",
+        ),
+        (
             ApiError::Unprocessable("odd".into()),
             StatusCode::UNPROCESSABLE_ENTITY,
             "odd",
@@ -432,6 +437,27 @@ async fn wrong_typed_path_value_is_422_problem() {
     let request = Request::get("/path/seven").body(Body::empty()).unwrap();
     let response = send_to_extractors(request).await;
     assert_unprocessable(&response, "Invalid URL");
+}
+
+#[sqlx::test(migrations = false)]
+async fn oversized_body_is_413_problem(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    // axum's default limit is 2 MiB.
+    let body = json!({ "script_path": "x".repeat(3 << 20) });
+    let token = app.alice.clone();
+
+    let (status, headers, body) = app
+        .call(Method::POST, "/jobs", Some(&token), Some(body))
+        .await;
+
+    let problem = expect_problem(status, &headers, &body, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        problem
+            .detail
+            .starts_with("Failed to buffer the request body"),
+        "{}",
+        problem.detail
+    );
 }
 
 // OpenAPI document

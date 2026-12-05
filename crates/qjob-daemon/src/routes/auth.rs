@@ -1,7 +1,9 @@
 //! Token issuing.
 
 use axum::extract::State;
+use axum::http::HeaderName;
 use axum::http::StatusCode;
+use axum::http::header::CACHE_CONTROL;
 use qjob_api::auth::{TokenCreateRequest, TokenResponse};
 use qjob_api::problem::Problem;
 use qjob_core::units::py_repr;
@@ -23,7 +25,8 @@ use crate::state::AppState;
     tag = "auth",
     request_body = TokenCreateRequest,
     responses(
-        (status = CREATED, description = "The token, shown once.", body = TokenResponse),
+        (status = CREATED, description = "The token, shown once.", body = TokenResponse,
+         headers(("Cache-Control" = String, description = "Always `no-store`."))),
         (status = BAD_REQUEST, description = "The user has no OS account.",
          body = Problem, content_type = "application/problem+json"),
         (status = FORBIDDEN, description = "The caller is not an admin.",
@@ -36,7 +39,14 @@ pub(super) async fn create_token(
     State(state): State<AppState>,
     _admin: AdminUser,
     Json(request): Json<TokenCreateRequest>,
-) -> Result<(StatusCode, Json<TokenResponse>), ApiError> {
+) -> Result<
+    (
+        StatusCode,
+        [(HeaderName, &'static str); 1],
+        Json<TokenResponse>,
+    ),
+    ApiError,
+> {
     let username = request.username;
     let name = username.clone();
     if blocking(move || account_uid(&name)).await??.is_none() {
@@ -53,5 +63,9 @@ pub(super) async fn create_token(
         )));
     }
     tracing::info!(user = %username, "issued an API token");
-    Ok((StatusCode::CREATED, Json(TokenResponse { token, username })))
+    Ok((
+        StatusCode::CREATED,
+        [(CACHE_CONTROL, "no-store")],
+        Json(TokenResponse { token, username }),
+    ))
 }

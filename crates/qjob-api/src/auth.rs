@@ -1,5 +1,7 @@
 //! Token issuing types.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -10,11 +12,20 @@ pub struct TokenCreateRequest {
     pub username: String,
 }
 
-/// Response of `POST /auth/token`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+/// Response of `POST /auth/token`; `Debug` hides the token.
+#[derive(Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct TokenResponse {
     /// The raw token, shown only once.
     pub token: String,
     /// Username the token belongs to.
     pub username: String,
+}
+
+impl fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("token", &"<redacted>")
+            .field("username", &self.username)
+            .finish()
+    }
 }

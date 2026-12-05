@@ -26,6 +26,9 @@ pub enum ApiError {
     /// 409.
     #[error("{0}")]
     Conflict(String),
+    /// 413.
+    #[error("{0}")]
+    PayloadTooLarge(String),
     /// 422.
     #[error("{0}")]
     Unprocessable(String),
@@ -54,6 +57,7 @@ impl IntoResponse for ApiError {
             Self::Forbidden(detail) => (StatusCode::FORBIDDEN, detail),
             Self::NotFound(detail) => (StatusCode::NOT_FOUND, detail),
             Self::Conflict(detail) => (StatusCode::CONFLICT, detail),
+            Self::PayloadTooLarge(detail) => (StatusCode::PAYLOAD_TOO_LARGE, detail),
             Self::Unprocessable(detail) => (StatusCode::UNPROCESSABLE_ENTITY, detail),
             Self::Internal(err) => {
                 tracing::error!("internal error: {err:#}");

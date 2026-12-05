@@ -4,7 +4,8 @@
 //! to document the request body and the path and query parameters.
 //!
 //! A malformed or mistyped value, and a body without a JSON content type, is a 422 whose
-//! `detail` is axum's rejection text. A rejection that is the route's fault (5xx) is internal.
+//! `detail` is axum's rejection text; a body over axum's default limit (2 MiB) keeps its 413.
+//! A rejection that is the route's fault (5xx) is internal.
 
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::StatusCode;
@@ -30,6 +31,8 @@ pub struct Path<T>(pub T);
 fn rejected(status: StatusCode, text: String) -> ApiError {
     if status.is_server_error() {
         ApiError::Internal(anyhow::anyhow!(text))
+    } else if status == StatusCode::PAYLOAD_TOO_LARGE {
+        ApiError::PayloadTooLarge(text)
     } else {
         ApiError::Unprocessable(text)
     }

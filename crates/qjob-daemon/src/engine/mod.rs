@@ -120,9 +120,12 @@ pub struct EngineDeps {
     pub drop_privileges: bool,
     /// Most jobs running at once.
     pub max_workers: usize,
-    /// Period of the engine's own [`Event::Tick`]; must not be zero.
+    /// Period of the engine's own [`Event::Tick`]; raised to [`MIN_POLL_INTERVAL`] if shorter.
     pub poll_interval: Duration,
 }
+
+/// Shortest period of the engine's [`Event::Tick`]; a zero period would stop the timer.
+pub const MIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Pause before a failed wait for a supervisor is reported, so that a lasting failure cannot spin.
 const FAILED_WAIT_PAUSE: Duration = Duration::from_secs(1);
@@ -157,7 +160,12 @@ pub struct Engine {
 impl Engine {
     /// Creates the engine; `handle` must send to `rx`.
     #[must_use]
-    pub fn new(deps: EngineDeps, handle: EngineHandle, rx: mpsc::UnboundedReceiver<Event>) -> Self {
+    pub fn new(
+        mut deps: EngineDeps,
+        handle: EngineHandle,
+        rx: mpsc::UnboundedReceiver<Event>,
+    ) -> Self {
+        deps.poll_interval = deps.poll_interval.max(MIN_POLL_INTERVAL);
         Self {
             deps,
             handle,

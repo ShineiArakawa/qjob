@@ -5,9 +5,15 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod extract;
+pub mod hold;
 pub mod jobenv;
 pub mod logind;
 pub mod logs;
 pub mod routes;
+pub mod serve;
 pub mod state;
 pub mod topology;
+
+pub use config::DaemonConfig;
+pub use hold::hold;
+pub use serve::{DaemonError, EXIT_CONFIG, run};

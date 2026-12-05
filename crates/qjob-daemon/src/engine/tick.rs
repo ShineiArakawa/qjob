@@ -49,7 +49,6 @@ impl Engine {
     ///
     /// Fails when the plan cannot be read or recorded; a job that cannot be launched is logged.
     pub async fn tick(&mut self) -> anyhow::Result<()> {
-        let now = Timestamp::now();
         let mut tx = self.deps.pool.begin().await.context("planning")?;
         let resources = lock_resources(&mut tx)
             .await
@@ -58,6 +57,8 @@ impl Engine {
             .await
             .context("reading the active jobs")?;
         let queued = queued_jobs(&mut *tx).await.context("reading the queue")?;
+        // Not earlier: a job read here may have been submitted while the pass waited.
+        let now = Timestamp::now();
 
         let limits = Limits {
             total_cpus: resources.total_cpus,
@@ -87,25 +88,34 @@ impl Engine {
             let marked = mark_running(&mut tx, &start.id, &start.cpus, &start.gpus, now)
                 .await
                 .with_context(|| format!("marking job {} running", start.id))?;
-            if marked {
-                started.push(start.id);
-            } else {
-                debug!(job = %start.id, "the job left the queue before it could start");
+            match queued.iter().find(|job| job.id == start.id) {
+                Some(job) if marked => started.push(JobRow {
+                    status: JobStatus::Running,
+                    assigned_cpus: start.cpus,
+                    assigned_gpus: start.gpus,
+                    started_at: Some(now),
+                    ..job.clone()
+                }),
+                _ => debug!(job = %start.id, "the job left the queue before it could start"),
             }
         }
         tx.commit().await.context("recording the started jobs")?;
         debug!(started = started.len(), "scheduling pass");
 
-        for id in &started {
-            self.launch_started(id).await;
+        for job in &started {
+            self.launch_started(job).await;
         }
         Ok(())
     }
 
-    /// Launches a job this pass marked running; failures are logged.
-    async fn launch_started(&mut self, id: &JobId) {
-        let job = match get_job(&self.deps.pool, id).await {
-            Ok(Some(job)) if job.status.is_active() => job,
+    /// Launches a job this pass marked running, as recorded in `planned`; failures are logged.
+    ///
+    /// The job is read again in case it was cancelled meanwhile; if that read fails, it is
+    /// launched as planned rather than left running without a supervisor.
+    async fn launch_started(&mut self, planned: &JobRow) {
+        let id = &planned.id;
+        let fresh = match get_job(&self.deps.pool, id).await {
+            Ok(Some(job)) if job.status.is_active() => Some(job),
             Ok(Some(job)) => {
                 debug!(job = %id, status = job.status.as_str(), "not starting an ended job");
                 return;
@@ -115,11 +125,11 @@ impl Engine {
                 return;
             }
             Err(error) => {
-                warn!(job = %id, "cannot read the job to start it: {error}");
-                return;
+                warn!(job = %id, "cannot read the job again, starting it as planned: {error}");
+                None
             }
         };
-        if let Err(error) = self.launch(&job).await {
+        if let Err(error) = self.launch(fresh.as_ref().unwrap_or(planned)).await {
             warn!(job = %id, "{error:#}");
         }
     }

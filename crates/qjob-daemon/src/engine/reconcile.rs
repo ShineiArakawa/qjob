@@ -27,12 +27,13 @@ pub(super) const EMPTY_WAIT: Duration = Duration::from_secs(2);
 impl Engine {
     /// Matches the database's running and cancelling jobs with their supervisors (design §7.6).
     ///
-    /// First, supervisors started here whose watcher could not start are watched again, or
-    /// reaped if they have exited; their jobs are not judged by `supervisor.json`, which such
-    /// a supervisor may not have written yet. A live supervisor is watched again, and sent
-    /// SIGTERM again if its job is cancelling; the other jobs are collected. Jobs already
-    /// watched are left alone, so a pass may run at any time. Job directories and job cgroups
-    /// of jobs that are not active are then removed.
+    /// After the active jobs are read, supervisors started here whose watcher could not start
+    /// are watched again without consulting `supervisor.json`, which they may not have written
+    /// yet; one that has exited is reaped, and its job is judged with the others in the same
+    /// pass. For each other unwatched job, a live supervisor is watched again; otherwise the
+    /// job is collected. A cancelling job's supervisor that is watched again gets SIGTERM
+    /// again. Jobs already watched are left alone, so a pass may run at any time. Job
+    /// directories and job cgroups of jobs that are not active are then removed.
     ///
     /// The waits for killed cgroups to empty share one two-second deadline per pass; after it, a
     /// group is checked once and, if still populated, left for the next pass. Removing a group
@@ -40,12 +41,14 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Fails when the active jobs cannot be read; problems with single jobs are logged.
+    /// Fails when the active jobs cannot be read, before anything is done; problems with single
+    /// jobs are logged.
     pub async fn reconcile(&mut self) -> anyhow::Result<()> {
-        let adopted = self.adopt_strays();
+        // Read first: a stray adopted before a failed read would miss its SIGTERM for good.
         let active = active_jobs(&self.deps.pool)
             .await
             .context("reading the active jobs")?;
+        let adopted = self.adopt_strays();
         let deadline = Instant::now() + EMPTY_WAIT;
         for job in &active {
             if adopted.contains(&job.id) {
@@ -606,6 +609,30 @@ mod tests {
         drop(running_guard);
         let ended = reap_watched(&mut engine, &running);
         assert_eq!(ended.signal(), Some(nix::libc::SIGKILL));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn failed_read_keeps_strays_for_the_next_pass(pool: PgPool) {
+        qjob_db::migrate(&pool).await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = engine_over(&pool, tmp.path());
+        let cancelling = active_job(&pool, JobStatus::Cancelling).await;
+        let (child, _guard) = sleeper();
+        engine.strays.insert(cancelling.clone(), child);
+        let execute = async |sql: &'static str| {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        };
+
+        execute("ALTER TABLE qjob.jobs RENAME TO jobs_away").await;
+        assert!(engine.reconcile().await.is_err());
+        assert!(engine.strays.contains_key(&cancelling));
+        assert_eq!(engine.watched(), Vec::<JobId>::new());
+
+        execute("ALTER TABLE qjob.jobs_away RENAME TO jobs").await;
+        engine.reconcile().await.unwrap();
+        assert_eq!(engine.watched(), std::slice::from_ref(&cancelling));
+        let ended = reap_watched(&mut engine, &cancelling);
+        assert_eq!(ended.signal(), Some(nix::libc::SIGTERM));
     }
 
     #[test]

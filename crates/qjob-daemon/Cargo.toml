@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+axum-server.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
 nix.workspace = true
@@ -18,6 +19,8 @@ qjob-core.workspace = true
 qjob-db.workspace = true
 qjob-spawn.workspace = true
 qjob-supervisor.workspace = true
+rustls.workspace = true
+sd-notify.workspace = true
 serde.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
@@ -29,6 +32,8 @@ utoipa-axum.workspace = true
 utoipa-scalar.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+reqwest.workspace = true
 rstest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

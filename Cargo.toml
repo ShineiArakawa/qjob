@@ -50,7 +50,7 @@ rstest = "0.29"
 insta = { version = "1.49", features = ["json"] }
 proptest = "1.12"
 tempfile = "3.27"
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
