@@ -11,6 +11,7 @@ axum.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
 nix.workspace = true
+petname.workspace = true
 problem_details.workspace = true
 qjob-api.workspace = true
 qjob-core.workspace = true

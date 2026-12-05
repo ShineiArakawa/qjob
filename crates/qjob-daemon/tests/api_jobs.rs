@@ -1,0 +1,1362 @@
+//! The job endpoints: submit, list, get, cancel and log.
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use axum::http::{Method, StatusCode};
+use common::engine_setup::current_user;
+use common::{TestApp, assert_problem, issue_token};
+use jiff::Timestamp;
+use qjob_core::job::{FailReason, JobId, JobStatus};
+use qjob_daemon::engine::Event;
+use qjob_daemon::logs::{LogError, read_tail};
+use qjob_db::{
+    Finalization, JobRow, NewJob, finalize_job, get_job, insert_job, lock_resources, mark_running,
+    update_resources,
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tempfile::TempDir;
+
+const MISSING_ID: &str = "000000000000";
+
+/// Inserts a queued job of alice, migrating first; `edit` changes the defaults.
+async fn persist(pool: &PgPool, edit: impl FnOnce(&mut NewJob)) -> JobRow {
+    let mut job = NewJob {
+        id: JobId::generate(),
+        username: "alice".into(),
+        name: Some("test-job".into()),
+        script_path: "/tmp/job.sh".into(),
+        workdir: None,
+        req_cpus: 1,
+        req_gpus: 0,
+        req_mem_mb: 512,
+        walltime_sec: None,
+        priority: 50,
+        log_stdout: None,
+        log_stderr: None,
+    };
+    edit(&mut job);
+    qjob_db::migrate(pool).await.unwrap();
+    insert_job(pool, &job).await.unwrap()
+}
+
+async fn set_status(pool: &PgPool, id: &JobId, status: &str) {
+    sqlx::query("UPDATE qjob.jobs SET status = $2 WHERE id = $1")
+        .bind(id.as_str())
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn set_submitted_at(pool: &PgPool, id: &JobId, at: &str) {
+    sqlx::query("UPDATE qjob.jobs SET submitted_at = $2::timestamptz WHERE id = $1")
+        .bind(id.as_str())
+        .bind(at)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn set_log(pool: &PgPool, id: &JobId, stream: &str, path: &Path) {
+    let sql = match stream {
+        "stdout" => "UPDATE qjob.jobs SET log_stdout = $2 WHERE id = $1",
+        "stderr" => "UPDATE qjob.jobs SET log_stderr = $2 WHERE id = $1",
+        _ => panic!("unknown stream"),
+    };
+    sqlx::query(sql)
+        .bind(id.as_str())
+        .bind(path.to_str().unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn set_resources(
+    pool: &PgPool,
+    cpus: u32,
+    gpu_ids: &[u32],
+    mem_mb: u32,
+    max_walltime_sec: Option<u32>,
+) {
+    qjob_db::migrate(pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let mut row = lock_resources(&mut tx).await.unwrap();
+    row.total_cpus = cpus;
+    row.gpu_ids = gpu_ids.to_vec();
+    row.total_mem_mb = mem_mb;
+    row.max_walltime_sec = max_walltime_sec;
+    update_resources(&mut tx, &row).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+fn script(dir: &TempDir, content: &str) -> String {
+    let path = dir.path().join("job.sh");
+    fs::write(&path, content).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+type Reply = (StatusCode, axum::http::HeaderMap, Value);
+
+async fn submit(app: &mut TestApp, body: Value) -> Reply {
+    let token = app.alice.clone();
+    app.call(Method::POST, "/jobs", Some(&token), Some(body))
+        .await
+}
+
+async fn get_as(app: &mut TestApp, method: Method, path: &str, token: &str) -> Reply {
+    app.call(method, path, Some(token), None).await
+}
+
+async fn alice_get(app: &mut TestApp, path: &str) -> Reply {
+    let token = app.alice.clone();
+    get_as(app, Method::GET, path, &token).await
+}
+
+fn assert_no_event(app: &mut TestApp) {
+    assert!(app.events.try_recv().is_err(), "no event expected");
+}
+
+fn names(body: &Value) -> Vec<&str> {
+    body["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["name"].as_str().unwrap())
+        .collect()
+}
+
+// TestSubmitJob
+
+#[sqlx::test(migrations = false)]
+async fn submit_returns_201(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, _, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#!/bin/bash\npython x.py\n") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body["id"].is_string());
+    assert_eq!(body["status"], "queued");
+    assert_eq!(body["user"], "alice");
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_reflects_directives(pool: PgPool) {
+    set_resources(&pool, 4, &[0], 8192, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let text = "#!/bin/bash\n#QJOB --name my-job --cpus 4 --gpus 1\npython x.py\n";
+    let (status, _, body) = submit(&mut app, json!({ "script_path": script(&dir, text) })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["name"], "my-job");
+    assert_eq!(body["req_cpus"], 4);
+    assert_eq!(body["req_gpus"], 1);
+    assert_eq!(body["user"], "alice");
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_stores_the_workdir(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let workdir = dir.path().join("submit-dir");
+    fs::create_dir(&workdir).unwrap();
+    let workdir = workdir.canonicalize().unwrap();
+    let (status, _, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "python x.py\n"), "workdir": workdir }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["workdir"], workdir.to_str().unwrap());
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_defaults_the_workdir_to_the_script_parent(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let path = script(&dir, "python x.py\n");
+    let (status, _, body) = submit(&mut app, json!({ "script_path": path })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["workdir"],
+        dir.path().canonicalize().unwrap().to_str().unwrap()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_missing_script_returns_404(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let (status, headers, body) =
+        submit(&mut app, json!({ "script_path": "/nonexistent/job.sh" })).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::NOT_FOUND,
+        "Script not found: /nonexistent/job.sh",
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_invalid_directive_returns_422(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, headers, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#QJOB --cpus 0\npython x.py\n") }),
+    )
+    .await;
+    let problem = common::expect_problem(status, &headers, &body, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_ne!(problem.detail, "");
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_overrides_take_precedence(pool: PgPool) {
+    set_resources(&pool, 4, &[], 8192, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let text = "#!/bin/bash\n#QJOB --name from-script --cpus 1 --mem 1G\npython x.py\n";
+    let (status, _, body) = submit(
+        &mut app,
+        json!({
+            "script_path": script(&dir, text),
+            "overrides": ["--cpus", "4", "--mem", "8G", "--name", "from-cli"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["req_cpus"], 4);
+    assert_eq!(body["req_mem_mb"], 8192);
+    assert_eq!(body["name"], "from-cli");
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_invalid_override_returns_422(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, headers, body) = submit(
+        &mut app,
+        json!({
+            "script_path": script(&dir, "#QJOB --cpus 2\npython x.py\n"),
+            "overrides": ["--cpus", "0"],
+        }),
+    )
+    .await;
+    common::expect_problem(status, &headers, &body, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_gpus_exceeding_the_contiguous_block_returns_422(pool: PgPool) {
+    set_resources(&pool, 4, &[0, 2, 5], 1024, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, headers, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#!/bin/bash\n#QJOB --gpus 2\npython x.py\n") }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Requested GPU count 2 exceeds the largest block of consecutive GPU IDs (1) among the \
+         managed GPU IDs [0, 2, 5]. Multi-GPU jobs are placed on consecutive GPU IDs only.",
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_single_gpu_on_non_contiguous_ids_returns_201(pool: PgPool) {
+    set_resources(&pool, 4, &[0, 2, 5], 1024, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, _, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#!/bin/bash\n#QJOB --gpus 1\npython x.py\n") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["req_gpus"], 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_gpus_fitting_a_contiguous_block_returns_201(pool: PgPool) {
+    set_resources(&pool, 4, &[0, 1, 3], 1024, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, _, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#!/bin/bash\n#QJOB --gpus 2\npython x.py\n") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["req_gpus"], 2);
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_contiguity_check_ignores_the_configured_order(pool: PgPool) {
+    set_resources(&pool, 4, &[5, 4, 3], 1024, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, _, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#!/bin/bash\n#QJOB --gpus 3\npython x.py\n") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["req_gpus"], 3);
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_overrides_exceeding_the_contiguous_block_returns_422(pool: PgPool) {
+    set_resources(&pool, 4, &[0, 2, 5], 1024, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, headers, body) = submit(
+        &mut app,
+        json!({
+            "script_path": script(&dir, "#!/bin/bash\n#QJOB --gpus 1\npython x.py\n"),
+            "overrides": ["--gpus", "2"],
+        }),
+    )
+    .await;
+    let problem = common::expect_problem(status, &headers, &body, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        problem
+            .detail
+            .contains("largest block of consecutive GPU IDs (1)")
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_zero_gpus_on_non_contiguous_ids_returns_201(pool: PgPool) {
+    set_resources(&pool, 4, &[0, 2, 5], 1024, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, _, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#!/bin/bash\n#QJOB --gpus 0\npython x.py\n") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["req_gpus"], 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_empty_gpu_config_reports_the_range_error(pool: PgPool) {
+    set_resources(&pool, 4, &[], 1024, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, headers, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#!/bin/bash\n#QJOB --gpus 1\npython x.py\n") }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Requested GPU count 1 is out of bounds (0\u{2013}0).",
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_wakes_the_engine(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, _, body) = submit(&mut app, json!({ "script_path": script(&dir, "x\n") })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(matches!(app.events.try_recv(), Ok(Event::Wake)));
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_refused_does_not_wake_the_engine(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let (status, ..) = submit(&mut app, json!({ "script_path": "/nonexistent/job.sh" })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_no_event(&mut app);
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_checks_cpus_memory_and_walltime(pool: PgPool) {
+    set_resources(&pool, 2, &[], 1024, Some(600)).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let cases = [
+        (
+            "#QJOB --cpus 3\n",
+            "Requested CPU count 3 is out of bounds (1\u{2013}2).",
+        ),
+        (
+            "#QJOB --mem 2G\n",
+            "Requested memory 2048 MB is out of bounds (1\u{2013}1024 MB).",
+        ),
+        (
+            "#QJOB --walltime 00:20:00\n",
+            "Requested walltime 1200s exceeds the maximum allowed 600s.",
+        ),
+    ];
+    for (text, detail) in cases {
+        let (status, headers, body) =
+            submit(&mut app, json!({ "script_path": script(&dir, text) })).await;
+        assert_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            detail,
+        );
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_fills_in_the_maximum_walltime(pool: PgPool) {
+    set_resources(&pool, 2, &[], 1024, Some(600)).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (_, _, body) = submit(&mut app, json!({ "script_path": script(&dir, "x\n") })).await;
+    assert_eq!(body["walltime_sec"], 600);
+    let (_, _, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#QJOB --walltime 00:05:00\n") }),
+    )
+    .await;
+    assert_eq!(body["walltime_sec"], 300);
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_without_a_name_gets_two_words(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (_, _, body) = submit(&mut app, json!({ "script_path": script(&dir, "x\n") })).await;
+    let name = body["name"].as_str().unwrap();
+    let words: Vec<&str> = name.split('-').collect();
+    assert_eq!(words.len(), 2, "{name}");
+    assert!(words.iter().all(|w| !w.is_empty()));
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_workdir_errors(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let path = script(&dir, "x\n");
+    let (status, headers, body) = submit(
+        &mut app,
+        json!({ "script_path": path, "workdir": "/nonexistent/dir" }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::NOT_FOUND,
+        "Working directory not found: /nonexistent/dir",
+    );
+    let (status, headers, body) =
+        submit(&mut app, json!({ "script_path": path, "workdir": path })).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        &format!("Working directory is not a directory: {path}"),
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_checks_resources_before_the_workdir(pool: PgPool) {
+    set_resources(&pool, 1, &[], 1024, None).await;
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    let (status, headers, body) = submit(
+        &mut app,
+        json!({ "script_path": script(&dir, "#QJOB --cpus 2\n"), "workdir": "/nonexistent" }),
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Requested CPU count 2 is out of bounds (1\u{2013}1).",
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn submit_with_a_mistyped_body_returns_422(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let (status, ..) = submit(&mut app, json!({ "script_path": 5 })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, ..) = submit(&mut app, json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[sqlx::test(migrations = false)]
+async fn jobs_need_a_token(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let (status, ..) = app.call(Method::GET, "/jobs", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+// TestListJobs
+
+#[sqlx::test(migrations = false)]
+async fn list_empty_initially(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let (status, _, body) = alice_get(&mut app, "/jobs").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["jobs"], json!([]));
+    assert_eq!(body["total"], 0);
+    assert_eq!(body["limit"], 100);
+    assert_eq!(body["offset"], 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_returns_a_submitted_job(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let dir = TempDir::new().unwrap();
+    submit(&mut app, json!({ "script_path": script(&dir, "x\n") })).await;
+    let (_, _, body) = alice_get(&mut app, "/jobs").await;
+    assert_eq!(body["total"], 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_filter_by_user(pool: PgPool) {
+    persist(&pool, |_| {}).await;
+    persist(&pool, |j| j.username = "bob".into()).await;
+    let mut app = TestApp::new(pool).await;
+    let (_, _, body) = alice_get(&mut app, "/jobs?user=alice").await;
+    assert_eq!(body["total"], 1);
+    let admin = app.admin.clone();
+    let (_, _, body) = get_as(&mut app, Method::GET, "/jobs?user=bob", &admin).await;
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["jobs"][0]["user"], "bob");
+    let (_, _, body) = get_as(&mut app, Method::GET, "/jobs", &admin).await;
+    assert_eq!(body["total"], 2);
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_shows_only_own_jobs_unless_all_users(pool: PgPool) {
+    persist(&pool, |_| {}).await;
+    persist(&pool, |j| j.username = "bob".into()).await;
+    let mut app = TestApp::new(pool).await;
+    let (_, _, body) = alice_get(&mut app, "/jobs?user=bob").await;
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["jobs"][0]["user"], "alice");
+    let (_, _, body) = alice_get(&mut app, "/jobs?all_users=true").await;
+    assert_eq!(body["total"], 2);
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_filter_by_state(pool: PgPool) {
+    persist(&pool, |_| {}).await;
+    let done = persist(&pool, |_| {}).await;
+    set_status(&pool, &done.id, "done").await;
+    let mut app = TestApp::new(pool).await;
+    let (_, _, body) = alice_get(&mut app, "/jobs?state=queued").await;
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["jobs"][0]["status"], "queued");
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_filter_by_multiple_states(pool: PgPool) {
+    persist(&pool, |_| {}).await;
+    let running = persist(&pool, |_| {}).await;
+    set_status(&pool, &running.id, "running").await;
+    let done = persist(&pool, |_| {}).await;
+    set_status(&pool, &done.id, "done").await;
+    let mut app = TestApp::new(pool).await;
+    for query in ["queued,running", "queued,%20running"] {
+        let (status, _, body) = alice_get(&mut app, &format!("/jobs?state={query}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2);
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_invalid_state_returns_400(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let token = app.alice.clone();
+    let (status, headers, body) =
+        get_as(&mut app, Method::GET, "/jobs?state=invalid", &token).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "Invalid state 'invalid'. Valid values: \
+         ['queued', 'running', 'cancelling', 'done', 'failed', 'cancelled']",
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_malformed_state_filters_return_400(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let token = app.alice.clone();
+    for (query, detail) in [
+        (
+            "state=queued,,done",
+            "state must not contain empty entries.",
+        ),
+        ("state=", "state must not contain empty entries."),
+        ("state=queued,queued", "states must not contain duplicates."),
+    ] {
+        let (status, headers, body) =
+            get_as(&mut app, Method::GET, &format!("/jobs?{query}"), &token).await;
+        assert_problem(status, &headers, &body, StatusCode::BAD_REQUEST, detail);
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_filter_by_since(pool: PgPool) {
+    let old = persist(&pool, |j| j.name = Some("old".into())).await;
+    set_submitted_at(&pool, &old.id, "2026-04-30T00:00:00Z").await;
+    let new = persist(&pool, |j| j.name = Some("new".into())).await;
+    set_submitted_at(&pool, &new.id, "2026-05-01T01:00:00Z").await;
+    let mut app = TestApp::new(pool).await;
+    for since in [
+        "2026-05-01T00:00:00Z",
+        "2026-05-01T09:00:00%2B09:00",
+        "2026-05-01T00:00:00",
+        "2026-05-01T00:00:00.000000Z",
+    ] {
+        let (status, _, body) = alice_get(&mut app, &format!("/jobs?since={since}")).await;
+        assert_eq!(status, StatusCode::OK, "{since}: {body}");
+        assert_eq!(names(&body), ["new"], "{since}");
+    }
+    let (_, _, body) = alice_get(&mut app, "/jobs?since=2026-05-01T01:00:00Z").await;
+    assert_eq!(names(&body), ["new"], "the bound is inclusive");
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_unparsable_since_returns_422(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    for since in ["yesterday", "", "2026-13-45T00:00:00Z"] {
+        let (status, ..) = alice_get(&mut app, &format!("/jobs?since={since}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{since:?}");
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_sort_by_priority(pool: PgPool) {
+    persist(&pool, |j| {
+        j.name = Some("low".into());
+        j.priority = 10;
+    })
+    .await;
+    persist(&pool, |j| {
+        j.name = Some("high".into());
+        j.priority = 90;
+    })
+    .await;
+    let mut app = TestApp::new(pool).await;
+    let (_, _, body) = alice_get(&mut app, "/jobs?sort=priority").await;
+    assert_eq!(names(&body), ["high", "low"]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_sort_by_user(pool: PgPool) {
+    let at = "2026-05-01T00:00:00Z";
+    let bob = persist(&pool, |j| {
+        j.username = "bob".into();
+        j.name = Some("bob-job".into());
+    })
+    .await;
+    set_submitted_at(&pool, &bob.id, at).await;
+    let alice = persist(&pool, |j| j.name = Some("alice-job".into())).await;
+    set_submitted_at(&pool, &alice.id, at).await;
+    let mut app = TestApp::new(pool).await;
+    let admin = app.admin.clone();
+    let (_, _, body) = get_as(&mut app, Method::GET, "/jobs?sort=user", &admin).await;
+    assert_eq!(names(&body), ["alice-job", "bob-job"]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_sort_by_started_puts_unstarted_last(pool: PgPool) {
+    let never = persist(&pool, |j| j.name = Some("never".into())).await;
+    let early = persist(&pool, |j| j.name = Some("early".into())).await;
+    let late = persist(&pool, |j| j.name = Some("late".into())).await;
+    for (job, at) in [
+        (&early, "2026-05-01T00:00:00Z"),
+        (&late, "2026-05-02T00:00:00Z"),
+    ] {
+        sqlx::query("UPDATE qjob.jobs SET started_at = $2::timestamptz WHERE id = $1")
+            .bind(job.id.as_str())
+            .bind(at)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let _ = never;
+    let mut app = TestApp::new(pool).await;
+    let (_, _, body) = alice_get(&mut app, "/jobs?sort=started").await;
+    assert_eq!(names(&body), ["late", "early", "never"]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_invalid_sort_returns_400(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let token = app.alice.clone();
+    let (status, headers, body) = get_as(&mut app, Method::GET, "/jobs?sort=invalid", &token).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "Invalid sort 'invalid'. Valid values: ['submitted', 'started', 'finished', 'priority', 'user']",
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_total_matches_the_jobs(pool: PgPool) {
+    persist(&pool, |_| {}).await;
+    persist(&pool, |_| {}).await;
+    let mut app = TestApp::new(pool).await;
+    let (_, _, body) = alice_get(&mut app, "/jobs").await;
+    assert_eq!(body["total"], body["jobs"].as_array().unwrap().len());
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_limit_restricts_the_jobs_but_not_the_total(pool: PgPool) {
+    for name in ["job-a", "job-b", "job-c"] {
+        persist(&pool, |j| j.name = Some(name.into())).await;
+    }
+    let mut app = TestApp::new(pool).await;
+    let (_, _, body) = alice_get(&mut app, "/jobs?limit=2").await;
+    assert_eq!(body["total"], 3);
+    assert_eq!(body["jobs"].as_array().unwrap().len(), 2);
+    assert_eq!(body["limit"], 2);
+    assert_eq!(body["offset"], 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_offset_skips_matching_jobs(pool: PgPool) {
+    for name in ["oldest", "middle", "newest"] {
+        persist(&pool, |j| j.name = Some(name.into())).await;
+    }
+    let mut app = TestApp::new(pool).await;
+    let (_, _, first) = alice_get(&mut app, "/jobs?limit=1&offset=0").await;
+    let (_, _, second) = alice_get(&mut app, "/jobs?limit=1&offset=1").await;
+    assert_eq!(names(&first), ["newest"]);
+    assert_eq!(names(&second), ["middle"]);
+    assert_eq!(second["total"], 3);
+    assert_eq!(second["offset"], 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn list_out_of_range_paging_returns_422(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    for query in [
+        "limit=0",
+        "limit=1001",
+        "limit=-1",
+        "limit=x",
+        "offset=-1",
+        "offset=99999999999999999999",
+    ] {
+        let (status, ..) = alice_get(&mut app, &format!("/jobs?{query}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+    }
+    let (status, ..) = alice_get(&mut app, "/jobs?limit=1000").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+// TestGetJob
+
+#[sqlx::test(migrations = false)]
+async fn get_returns_the_job(pool: PgPool) {
+    let job = persist(&pool, |j| {
+        j.name = Some("test".into());
+        j.req_cpus = 4;
+        j.priority = 80;
+    })
+    .await;
+    let mut app = TestApp::new(pool).await;
+    let (status, _, body) = alice_get(&mut app, &format!("/jobs/{}", job.id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["id"], job.id.as_str());
+    assert_eq!(body["name"], "test");
+    assert_eq!(body["req_cpus"], 4);
+    assert_eq!(body["priority"], 80);
+}
+
+#[sqlx::test(migrations = false)]
+async fn get_unknown_id_returns_404(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let token = app.alice.clone();
+    let (status, headers, body) = get_as(
+        &mut app,
+        Method::GET,
+        &format!("/jobs/{MISSING_ID}"),
+        &token,
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::NOT_FOUND,
+        "Job '000000000000' not found.",
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn get_malformed_id_is_an_unknown_job(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    for id in ["00000000-0000-0000-0000-000000000000", "ABCDEF123456", "x"] {
+        let token = app.alice.clone();
+        let (status, headers, body) =
+            get_as(&mut app, Method::GET, &format!("/jobs/{id}"), &token).await;
+        assert_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::NOT_FOUND,
+            &format!("Job '{id}' not found."),
+        );
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn get_does_not_check_the_owner(pool: PgPool) {
+    let job = persist(&pool, |_| {}).await;
+    let mut app = TestApp::new(pool).await;
+    let bob = app.bob.clone();
+    let (status, ..) = get_as(&mut app, Method::GET, &format!("/jobs/{}", job.id), &bob).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = false)]
+async fn response_has_new_fields(pool: PgPool) {
+    let running = persist(&pool, |j| j.walltime_sec = Some(90)).await;
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        mark_running(&mut tx, &running.id, &[2, 3], &[1], Timestamp::now())
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let failed = persist(&pool, |_| {}).await;
+    set_status(&pool, &failed.id, "running").await;
+    assert!(
+        finalize_job(
+            &pool,
+            &failed.id,
+            &Finalization {
+                status: JobStatus::Failed,
+                fail_reason: Some(FailReason::Oom),
+                exit_code: Some(137),
+                finished_at: Timestamp::now(),
+                peak_mem_mb: Some(777),
+            },
+        )
+        .await
+        .unwrap()
+    );
+    let fresh = persist(&pool, |_| {}).await;
+    let mut app = TestApp::new(pool).await;
+
+    let (_, _, body) = alice_get(&mut app, &format!("/jobs/{}", running.id)).await;
+    assert_eq!(body["walltime_sec"], 90);
+    assert_eq!(body["assigned_cpus"], json!([2, 3]));
+    assert_eq!(body["assigned_gpus"], json!([1]));
+    assert_eq!(body["fail_reason"], Value::Null);
+    assert!(body["started_at"].is_string());
+
+    let (_, _, body) = alice_get(&mut app, &format!("/jobs/{}", failed.id)).await;
+    assert_eq!(body["status"], "failed");
+    assert_eq!(body["fail_reason"], "oom");
+    assert_eq!(body["peak_mem_mb"], 777);
+    assert_eq!(body["exit_code"], 137);
+
+    let (_, _, body) = alice_get(&mut app, &format!("/jobs/{}", fresh.id)).await;
+    assert_eq!(body["walltime_sec"], Value::Null);
+    assert_eq!(body["assigned_cpus"], json!([]));
+    assert_eq!(body["peak_mem_mb"], Value::Null);
+}
+
+// TestCancelJob
+
+async fn cancel(app: &mut TestApp, id: &str, token: &str) -> Reply {
+    get_as(app, Method::DELETE, &format!("/jobs/{id}"), token).await
+}
+
+async fn running(pool: &PgPool, user: &str) -> JobRow {
+    let job = persist(pool, |j| j.username = user.into()).await;
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        mark_running(&mut tx, &job.id, &[0], &[], Timestamp::now())
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    job
+}
+
+#[sqlx::test(migrations = false)]
+async fn cancel_queued_job(pool: PgPool) {
+    let job = persist(&pool, |_| {}).await;
+    let mut app = TestApp::new(pool.clone()).await;
+    let token = app.alice.clone();
+    let (status, _, body) = cancel(&mut app, job.id.as_str(), &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "cancelled");
+    assert!(body["finished_at"].is_string());
+    let stored = get_job(&pool, &job.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, JobStatus::Cancelled);
+    assert!(stored.finished_at.is_some());
+    assert!(matches!(app.events.try_recv(), Ok(Event::Wake)));
+    assert_no_event(&mut app);
+}
+
+#[sqlx::test(migrations = false)]
+async fn cancel_running_notifies_the_engine(pool: PgPool) {
+    let job = running(&pool, "alice").await;
+    let mut app = TestApp::new(pool.clone()).await;
+    let token = app.alice.clone();
+    let (status, _, body) = cancel(&mut app, job.id.as_str(), &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "cancelling");
+    let stored = get_job(&pool, &job.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, JobStatus::Cancelling);
+    assert!(stored.finished_at.is_none());
+    match app.events.try_recv() {
+        Ok(Event::Cancel(id)) => assert_eq!(id, job.id),
+        _ => panic!("expected Event::Cancel"),
+    }
+    assert_no_event(&mut app);
+}
+
+#[sqlx::test(migrations = false)]
+async fn cancel_cancelling_and_finished_jobs_returns_409(pool: PgPool) {
+    let mut app = TestApp::new(pool.clone()).await;
+    let token = app.alice.clone();
+    for state in ["cancelling", "done", "failed", "cancelled"] {
+        let job = persist(&pool, |_| {}).await;
+        set_status(&pool, &job.id, state).await;
+        let (status, headers, body) = cancel(&mut app, job.id.as_str(), &token).await;
+        assert_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::CONFLICT,
+            &format!("Job '{}' is already in terminal state '{state}'.", job.id),
+        );
+        assert_eq!(
+            get_job(&pool, &job.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                .as_str(),
+            state
+        );
+    }
+    assert_no_event(&mut app);
+}
+
+#[sqlx::test(migrations = false)]
+async fn cancel_unknown_id_returns_404(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let token = app.alice.clone();
+    let (status, headers, body) = cancel(&mut app, MISSING_ID, &token).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::NOT_FOUND,
+        "Job '000000000000' not found.",
+    );
+    let (status, ..) = cancel(&mut app, "not-an-id", &token).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_no_event(&mut app);
+}
+
+#[sqlx::test(migrations = false)]
+async fn cancel_of_another_users_job_returns_403(pool: PgPool) {
+    let job = persist(&pool, |_| {}).await;
+    let mut app = TestApp::new(pool.clone()).await;
+    let bob = app.bob.clone();
+    let (status, headers, body) = cancel(&mut app, job.id.as_str(), &bob).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        &format!(
+            "User 'bob' is not allowed to cancel job '{}' owned by 'alice'.",
+            job.id
+        ),
+    );
+    let stored = get_job(&pool, &job.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, JobStatus::Queued);
+    assert_no_event(&mut app);
+}
+
+#[sqlx::test(migrations = false)]
+async fn admin_can_cancel_any_job(pool: PgPool) {
+    let job = persist(&pool, |_| {}).await;
+    let mut app = TestApp::new(pool).await;
+    let admin = app.admin.clone();
+    let (status, _, body) = cancel(&mut app, job.id.as_str(), &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "cancelled");
+}
+
+// TestGetLog
+
+async fn with_log(pool: &PgPool, dir: &TempDir, stream: &str, content: &[u8]) -> JobRow {
+    let file = dir.path().join(format!("{stream}.log"));
+    fs::write(&file, content).unwrap();
+    let job = persist(pool, |_| {}).await;
+    set_log(pool, &job.id, stream, &file).await;
+    job
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_without_a_path_says_not_yet_available(pool: PgPool) {
+    let job = persist(&pool, |_| {}).await;
+    let mut app = TestApp::new(pool).await;
+    let (status, _, body) = alice_get(&mut app, &format!("/jobs/{}/log", job.id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["content"],
+        format!(
+            "Log not yet available for job '{}' (status: queued).",
+            job.id
+        )
+    );
+    assert_eq!(body["stream"], "stdout");
+    assert_eq!(body["job_id"], job.id.as_str());
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_returns_stdout_and_stderr(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    let job = with_log(&pool, &dir, "stdout", b"hello from job\n").await;
+    let stderr = dir.path().join("stderr.log");
+    fs::write(&stderr, "error output\n").unwrap();
+    set_log(&pool, &job.id, "stderr", &stderr).await;
+    let mut app = TestApp::new(pool).await;
+    let (status, _, body) = alice_get(&mut app, &format!("/jobs/{}/log", job.id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["content"], "hello from job\n");
+    let (_, _, body) = alice_get(&mut app, &format!("/jobs/{}/log?stream=stderr", job.id)).await;
+    assert_eq!(body["content"], "error output\n");
+    assert_eq!(body["stream"], "stderr");
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_is_limited_to_the_tail(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    let text = format!("old content\n{}new content\n", "x".repeat(128));
+    let job = with_log(&pool, &dir, "stdout", text.as_bytes()).await;
+    let mut app = TestApp::new(pool).await;
+    let (_, _, body) = alice_get(&mut app, &format!("/jobs/{}/log?max_bytes=32", job.id)).await;
+    let content = body["content"].as_str().unwrap();
+    assert!(
+        content.starts_with(&format!(
+            "[log truncated: showing last 32 of {} bytes]\n",
+            text.len()
+        )),
+        "{content}"
+    );
+    assert!(content.ends_with("new content\n"));
+    assert!(!content.contains("old content"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_invalid_stream_returns_400(pool: PgPool) {
+    let job = persist(&pool, |_| {}).await;
+    let mut app = TestApp::new(pool).await;
+    let token = app.alice.clone();
+    let (status, headers, body) = get_as(
+        &mut app,
+        Method::GET,
+        &format!("/jobs/{}/log?stream=invalid", job.id),
+        &token,
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "stream must be 'stdout' or 'stderr', got 'invalid'.",
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_out_of_range_max_bytes_returns_422(pool: PgPool) {
+    let job = persist(&pool, |_| {}).await;
+    let mut app = TestApp::new(pool).await;
+    for value in ["0", "16777217", "-1", "x"] {
+        let (status, ..) =
+            alice_get(&mut app, &format!("/jobs/{}/log?max_bytes={value}", job.id)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    }
+    let (status, ..) = alice_get(
+        &mut app,
+        &format!("/jobs/{}/log?max_bytes=16777216", job.id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // The range is checked before the job is looked up, as the framework does in Python.
+    let (status, ..) = alice_get(&mut app, &format!("/jobs/{MISSING_ID}/log?max_bytes=0")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_unknown_job_returns_404_and_foreign_job_403(pool: PgPool) {
+    let job = persist(&pool, |_| {}).await;
+    let mut app = TestApp::new(pool).await;
+    let (status, headers, body) = alice_get(&mut app, &format!("/jobs/{MISSING_ID}/log")).await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::NOT_FOUND,
+        "Job '000000000000' not found.",
+    );
+    let bob = app.bob.clone();
+    let (status, headers, body) = get_as(
+        &mut app,
+        Method::GET,
+        &format!("/jobs/{}/log", job.id),
+        &bob,
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "Access denied.",
+    );
+    let admin = app.admin.clone();
+    let (status, ..) = get_as(
+        &mut app,
+        Method::GET,
+        &format!("/jobs/{}/log", job.id),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_not_created_yet_is_a_message(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("later.log");
+    let job = persist(&pool, |_| {}).await;
+    set_log(&pool, &job.id, "stdout", &file).await;
+    let mut app = TestApp::new(pool).await;
+    let (status, _, body) = alice_get(&mut app, &format!("/jobs/{}/log", job.id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["content"],
+        format!("Log file not found: {}", file.display())
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_symlink_is_not_followed(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("secret");
+    fs::write(&target, "secret\n").unwrap();
+    let link = dir.path().join("stdout.log");
+    symlink(&target, &link).unwrap();
+    let job = persist(&pool, |_| {}).await;
+    set_log(&pool, &job.id, "stdout", &link).await;
+    let mut app = TestApp::new(pool).await;
+    let token = app.alice.clone();
+    let (status, headers, body) = get_as(
+        &mut app,
+        Method::GET,
+        &format!("/jobs/{}/log", job.id),
+        &token,
+    )
+    .await;
+    assert_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::NOT_FOUND,
+        &format!("Log file not found: {}", link.display()),
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_of_another_owner_is_forbidden_over_http(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    // The file belongs to the test user; the job claims to belong to root (uid 0).
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let file = dir.path().join("stdout.log");
+    fs::write(&file, "x\n").unwrap();
+    let job = persist(&pool, |j| j.username = "root".into()).await;
+    set_log(&pool, &job.id, "stdout", &file).await;
+    let mut app = TestApp::new(pool).await;
+    let admin = app.admin.clone();
+    let (status, ..) = get_as(
+        &mut app,
+        Method::GET,
+        &format!("/jobs/{}/log", job.id),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrations = false)]
+async fn log_of_the_jobs_own_user_is_readable(pool: PgPool) {
+    let dir = TempDir::new().unwrap();
+    let me = current_user();
+    let file = dir.path().join("stdout.log");
+    fs::write(&file, "mine\n").unwrap();
+    let job = persist(&pool, |j| j.username = me.clone()).await;
+    set_log(&pool, &job.id, "stdout", &file).await;
+    let mut app = TestApp::new(pool.clone()).await;
+    let token = issue_token(&pool, &me).await;
+    let (status, _, body) = get_as(
+        &mut app,
+        Method::GET,
+        &format!("/jobs/{}/log", job.id),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["content"], "mine\n");
+}
+
+// read_tail
+
+fn my_uid() -> u32 {
+    nix::unistd::getuid().as_raw()
+}
+
+#[test]
+fn log_of_other_owner_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("log");
+    fs::write(&file, "x").unwrap();
+    assert!(matches!(
+        read_tail(&file, Some(my_uid() + 1), 100),
+        Err(LogError::Forbidden(_))
+    ));
+    assert_eq!(read_tail(&file, Some(my_uid()), 100).unwrap(), "x");
+    assert_eq!(read_tail(&file, None, 100).unwrap(), "x");
+}
+
+#[test]
+fn log_with_invalid_utf8() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("log");
+    fs::write(&file, b"ok \xff\xfe end").unwrap();
+    assert_eq!(
+        read_tail(&file, None, 100).unwrap(),
+        "ok \u{fffd}\u{fffd} end"
+    );
+}
+
+#[test]
+fn read_tail_marks_truncation_like_python() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("log");
+    fs::write(&file, "0123456789").unwrap();
+    assert_eq!(
+        read_tail(&file, None, 4).unwrap(),
+        "[log truncated: showing last 4 of 10 bytes]\n6789"
+    );
+    assert_eq!(read_tail(&file, None, 10).unwrap(), "0123456789");
+    assert_eq!(read_tail(&file, None, 11).unwrap(), "0123456789");
+    fs::write(&file, "").unwrap();
+    assert_eq!(read_tail(&file, None, 4).unwrap(), "");
+}
+
+#[test]
+fn read_tail_refuses_what_is_not_a_regular_file() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("missing");
+    let err = read_tail(&missing, None, 10).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("Log file not found: {}", missing.display())
+    );
+    assert!(matches!(
+        read_tail(dir.path(), None, 10),
+        Err(LogError::NotFound(_))
+    ));
+    let fifo = dir.path().join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    let start = Instant::now();
+    assert!(matches!(
+        read_tail(&fifo, None, 10),
+        Err(LogError::NotFound(_))
+    ));
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "a FIFO must not block"
+    );
+    let target = dir.path().join("target");
+    fs::write(&target, "x").unwrap();
+    let link = dir.path().join("link");
+    symlink(&target, &link).unwrap();
+    assert!(matches!(
+        read_tail(&link, None, 10),
+        Err(LogError::NotFound(_))
+    ));
+    let dangling = dir.path().join("dangling");
+    symlink(dir.path().join("nowhere"), &dangling).unwrap();
+    assert!(matches!(
+        read_tail(&dangling, None, 10),
+        Err(LogError::NotFound(_))
+    ));
+}
+
+#[sqlx::test(migrations = false)]
+async fn openapi_documents_the_job_routes(pool: PgPool) {
+    let mut app = TestApp::new(pool).await;
+    let (_, _, doc) = app.call(Method::GET, "/openapi.json", None, None).await;
+    let paths = &doc["paths"];
+    assert!(paths["/jobs"]["post"].is_object());
+    assert!(paths["/jobs"]["get"].is_object());
+    assert!(paths["/jobs/{job_id}"]["get"].is_object());
+    assert!(paths["/jobs/{job_id}"]["delete"].is_object());
+    assert!(paths["/jobs/{job_id}/log"]["get"].is_object());
+    let names = |op: &Value| -> Vec<String> {
+        op["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}:{}",
+                    p["in"].as_str().unwrap(),
+                    p["name"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        names(&paths["/jobs/{job_id}/log"]["get"]),
+        ["path:job_id", "query:stream", "query:max_bytes"]
+    );
+    assert_eq!(names(&paths["/jobs"]["get"]).len(), 7);
+    assert_eq!(
+        paths["/jobs"]["post"]["responses"]["422"]["content"]["application/problem+json"]["schema"]
+            ["$ref"],
+        "#/components/schemas/Problem"
+    );
+    assert!(doc["components"]["schemas"]["JobResponse"].is_object());
+}

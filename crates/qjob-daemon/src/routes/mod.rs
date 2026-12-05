@@ -2,6 +2,7 @@
 
 mod docs;
 mod health;
+mod jobs;
 
 use axum::Router;
 use axum::http::StatusCode;
@@ -48,7 +49,11 @@ fn api() -> OpenApiRouter<AppState> {
     let mut doc = ApiDoc::openapi();
     // The derive reads Cargo's empty `CARGO_PKG_LICENSE` as a license named "".
     doc.info.license = None;
-    OpenApiRouter::with_openapi(doc).routes(routes!(health::health))
+    OpenApiRouter::with_openapi(doc)
+        .routes(routes!(health::health))
+        .routes(routes!(jobs::submit_job, jobs::list))
+        .routes(routes!(jobs::get, jobs::cancel_job))
+        .routes(routes!(jobs::get_log))
 }
 
 /// The API with `/openapi.json` and `/docs`; unknown paths and methods get problem responses.

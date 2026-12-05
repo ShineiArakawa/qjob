@@ -160,7 +160,8 @@ pub(crate) fn parse_py_int(s: &str) -> Option<i128> {
 }
 
 /// Renders a string like Python's `repr()` (quotes and escapes) for error messages.
-pub(crate) fn py_repr(s: &str) -> String {
+#[must_use]
+pub fn py_repr(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
         '"'
     } else {

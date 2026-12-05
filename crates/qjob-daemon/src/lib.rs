@@ -7,6 +7,7 @@ pub mod error;
 pub mod extract;
 pub mod jobenv;
 pub mod logind;
+pub mod logs;
 pub mod routes;
 pub mod state;
 pub mod topology;

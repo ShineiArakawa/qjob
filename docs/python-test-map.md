@@ -264,3 +264,58 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | test_gpu_blocks | 22 |
 | test_cli_resources | 8 |
 | 計 | 377 |
+| `tests/test_api.py::TestSubmitJob::test_returns_201` | `qjob-daemon/tests/api_jobs.rs::submit_returns_201` |  |
+| `tests/test_api.py::TestSubmitJob::test_response_contains_id` | `qjob-daemon/tests/api_jobs.rs::submit_returns_201` | Asserts `id` is present in the same test |
+| `tests/test_api.py::TestSubmitJob::test_status_is_queued` | `qjob-daemon/tests/api_jobs.rs::submit_returns_201` | Asserts `status` is `queued` in the same test |
+| `tests/test_api.py::TestSubmitJob::test_directives_are_reflected` | `qjob-daemon/tests/api_jobs.rs::submit_reflects_directives` | Resources are set through the database row |
+| `tests/test_api.py::TestSubmitJob::test_workdir_is_stored` | `qjob-daemon/tests/api_jobs.rs::submit_stores_the_workdir` | The stored workdir is the canonical path |
+| `tests/test_api.py::TestSubmitJob::test_default_workdir_is_script_parent` | `qjob-daemon/tests/api_jobs.rs::submit_defaults_the_workdir_to_the_script_parent` | Compares with the canonical parent |
+| `tests/test_api.py::TestSubmitJob::test_missing_script_returns_404` | `qjob-daemon/tests/api_jobs.rs::submit_missing_script_returns_404` | Also asserts `detail` `Script not found: <path>` |
+| `tests/test_api.py::TestSubmitJob::test_invalid_directive_returns_422` | `qjob-daemon/tests/api_jobs.rs::submit_invalid_directive_returns_422` | The message comes from `parse_script`; the test asserts the status and a non-empty `detail` |
+| `tests/test_api.py::TestSubmitJob::test_overrides_take_precedence` | `qjob-daemon/tests/api_jobs.rs::submit_overrides_take_precedence` |  |
+| `tests/test_api.py::TestSubmitJob::test_invalid_override_returns_422` | `qjob-daemon/tests/api_jobs.rs::submit_invalid_override_returns_422` | The message comes from `parse_script`; the test asserts the status |
+| `tests/test_api.py::TestSubmitJob::test_gpus_exceeding_contiguous_block_returns_422` | `qjob-daemon/tests/api_jobs.rs::submit_gpus_exceeding_the_contiguous_block_returns_422` | Asserts the whole `detail` |
+| `tests/test_api.py::TestSubmitJob::test_single_gpu_on_non_contiguous_ids_returns_201` | `qjob-daemon/tests/api_jobs.rs::submit_single_gpu_on_non_contiguous_ids_returns_201` |  |
+| `tests/test_api.py::TestSubmitJob::test_gpus_fitting_a_contiguous_block_returns_201` | `qjob-daemon/tests/api_jobs.rs::submit_gpus_fitting_a_contiguous_block_returns_201` |  |
+| `tests/test_api.py::TestSubmitJob::test_contiguity_check_ignores_configured_id_order` | `qjob-daemon/tests/api_jobs.rs::submit_contiguity_check_ignores_the_configured_order` |  |
+| `tests/test_api.py::TestSubmitJob::test_overrides_exceeding_contiguous_block_returns_422` | `qjob-daemon/tests/api_jobs.rs::submit_overrides_exceeding_the_contiguous_block_returns_422` |  |
+| `tests/test_api.py::TestSubmitJob::test_zero_gpus_on_non_contiguous_ids_returns_201` | `qjob-daemon/tests/api_jobs.rs::submit_zero_gpus_on_non_contiguous_ids_returns_201` |  |
+| `tests/test_api.py::TestSubmitJob::test_empty_gpu_config_reports_range_error` | `qjob-daemon/tests/api_jobs.rs::submit_empty_gpu_config_reports_the_range_error` | Asserts the whole `detail` |
+| `tests/test_api.py::TestListJobs::test_returns_200` | `qjob-daemon/tests/api_jobs.rs::list_empty_initially` |  |
+| `tests/test_api.py::TestListJobs::test_empty_initially` | `qjob-daemon/tests/api_jobs.rs::list_empty_initially` |  |
+| `tests/test_api.py::TestListJobs::test_returns_submitted_job` | `qjob-daemon/tests/api_jobs.rs::list_returns_a_submitted_job` |  |
+| `tests/test_api.py::TestListJobs::test_filter_by_user` | `qjob-daemon/tests/api_jobs.rs::list_filter_by_user` | A non-admin's `user` is ignored; an admin's is applied (`list_shows_only_own_jobs_unless_all_users` covers `all_users`) |
+| `tests/test_api.py::TestListJobs::test_filter_by_state` | `qjob-daemon/tests/api_jobs.rs::list_filter_by_state` |  |
+| `tests/test_api.py::TestListJobs::test_filter_by_multiple_states` | `qjob-daemon/tests/api_jobs.rs::list_filter_by_multiple_states` |  |
+| `tests/test_api.py::TestListJobs::test_invalid_state_returns_400` | `qjob-daemon/tests/api_jobs.rs::list_invalid_state_returns_400` | Asserts the whole `detail`; `list_malformed_state_filters_return_400` covers empty entries and duplicates |
+| `tests/test_api.py::TestListJobs::test_filter_by_since` | `qjob-daemon/tests/api_jobs.rs::list_filter_by_since` | Also an explicit offset and an offset-less value (read as UTC); `list_unparsable_since_returns_422` covers bad values |
+| `tests/test_api.py::TestListJobs::test_sort_by_priority` | `qjob-daemon/tests/api_jobs.rs::list_sort_by_priority` |  |
+| `tests/test_api.py::TestListJobs::test_sort_by_user` | `qjob-daemon/tests/api_jobs.rs::list_sort_by_user` |  |
+| `tests/test_api.py::TestListJobs::test_invalid_sort_returns_400` | `qjob-daemon/tests/api_jobs.rs::list_invalid_sort_returns_400` | Asserts the whole `detail` |
+| `tests/test_api.py::TestListJobs::test_total_matches_jobs_length` | `qjob-daemon/tests/api_jobs.rs::list_total_matches_the_jobs` |  |
+| `tests/test_api.py::TestListJobs::test_limit_restricts_returned_jobs_but_not_total` | `qjob-daemon/tests/api_jobs.rs::list_limit_restricts_the_jobs_but_not_the_total` |  |
+| `tests/test_api.py::TestListJobs::test_offset_skips_matching_jobs` | `qjob-daemon/tests/api_jobs.rs::list_offset_skips_matching_jobs` | Asserts which jobs each page holds |
+| `tests/test_api.py::TestListJobs::test_invalid_limit_returns_422` | `qjob-daemon/tests/api_jobs.rs::list_out_of_range_paging_returns_422` | Only the status is asserted; Pydantic worded the Python `detail` |
+| `tests/test_api.py::TestListJobs::test_invalid_offset_returns_422` | `qjob-daemon/tests/api_jobs.rs::list_out_of_range_paging_returns_422` | Only the status is asserted; Pydantic worded the Python `detail` |
+| `tests/test_api.py::TestGetJob::test_returns_200_for_existing_job` | `qjob-daemon/tests/api_jobs.rs::get_returns_the_job` |  |
+| `tests/test_api.py::TestGetJob::test_returns_correct_id` | `qjob-daemon/tests/api_jobs.rs::get_returns_the_job` |  |
+| `tests/test_api.py::TestGetJob::test_returns_404_for_unknown_id` | `qjob-daemon/tests/api_jobs.rs::get_unknown_id_returns_404` | Also asserts `detail`; the Python test used a UUID, which is not a valid job id here, and `get_malformed_id_is_an_unknown_job` asserts the same 404 for it |
+| `tests/test_api.py::TestGetJob::test_all_fields_present` | `qjob-daemon/tests/api_jobs.rs::get_returns_the_job` | `response_has_new_fields` covers the added fields |
+| `tests/test_api.py::TestCancelJob::test_cancels_queued_job` | `qjob-daemon/tests/api_jobs.rs::cancel_queued_job` | Also asserts `finished_at` and the `Wake` event |
+| `tests/test_api.py::TestCancelJob::test_cancels_running_job_without_pid` | `qjob-daemon/tests/api_jobs.rs::cancel_running_notifies_the_engine` | A running job becomes `cancelling` and the engine is told; the daemon has no running job without a supervisor, so Python's immediate `cancelled` is not reproduced |
+| `tests/test_api.py::TestCancelJob::test_cancels_running_job_with_pid_becomes_cancelling` | `qjob-daemon/tests/api_jobs.rs::cancel_running_notifies_the_engine` | Asserts `cancelling` and `Event::Cancel`; no signal is sent by the handler |
+| `tests/test_api.py::TestCancelJob::test_returns_409_for_cancelling_job` | `qjob-daemon/tests/api_jobs.rs::cancel_cancelling_and_finished_jobs_returns_409` | Asserts the whole `detail` |
+| `tests/test_api.py::TestCancelJob::test_returns_404_for_unknown_id` | `qjob-daemon/tests/api_jobs.rs::cancel_unknown_id_returns_404` | Asserts the whole `detail` |
+| `tests/test_api.py::TestCancelJob::test_returns_403_for_wrong_user` | `qjob-daemon/tests/api_jobs.rs::cancel_of_another_users_job_returns_403` | Asserts the whole `detail` |
+| `tests/test_api.py::TestCancelJob::test_root_can_cancel_any_job` | `qjob-daemon/tests/api_jobs.rs::admin_can_cancel_any_job` | The admin is `boss` |
+| `tests/test_api.py::TestCancelJob::test_returns_409_for_done_job` | `qjob-daemon/tests/api_jobs.rs::cancel_cancelling_and_finished_jobs_returns_409` | Same test, `done` case |
+| `tests/test_api.py::TestCancelJob::test_returns_409_for_already_cancelled` | `qjob-daemon/tests/api_jobs.rs::cancel_cancelling_and_finished_jobs_returns_409` | Same test, `cancelled` case |
+| `tests/test_api.py::TestCancelJob::test_persists_cancelled_status` | `qjob-daemon/tests/api_jobs.rs::cancel_queued_job` | Reads the row back |
+| `tests/test_api.py::TestGetLog::test_returns_200` | `qjob-daemon/tests/api_jobs.rs::log_without_a_path_says_not_yet_available` |  |
+| `tests/test_api.py::TestGetLog::test_not_available_message_when_no_log_path` | `qjob-daemon/tests/api_jobs.rs::log_without_a_path_says_not_yet_available` | Asserts the whole message |
+| `tests/test_api.py::TestGetLog::test_returns_log_content` | `qjob-daemon/tests/api_jobs.rs::log_returns_stdout_and_stderr` |  |
+| `tests/test_api.py::TestGetLog::test_returns_stderr_content` | `qjob-daemon/tests/api_jobs.rs::log_returns_stdout_and_stderr` |  |
+| `tests/test_api.py::TestGetLog::test_invalid_stream_returns_400` | `qjob-daemon/tests/api_jobs.rs::log_invalid_stream_returns_400` | Asserts the whole `detail` |
+| `tests/test_api.py::TestGetLog::test_log_response_is_limited_to_tail` | `qjob-daemon/tests/api_jobs.rs::log_is_limited_to_the_tail` | Asserts the exact truncation prefix |
+| `tests/test_api.py::TestGetLog::test_invalid_max_bytes_returns_422` | `qjob-daemon/tests/api_jobs.rs::log_out_of_range_max_bytes_returns_422` | Only the status is asserted; Pydantic worded the Python `detail` |
+| `tests/test_api.py::TestGetLog::test_response_contains_stream_field` | `qjob-daemon/tests/api_jobs.rs::log_without_a_path_says_not_yet_available` | Asserts `stream` and `job_id` in the same test |
