@@ -226,7 +226,7 @@ pub fn install(sys: &mut dyn System, dirs: &Dirs, opts: &InstallOpts) -> Result<
 
 /// Stops and removes all units, old and new, and the logind drop-in.
 ///
-/// Asks first when the jobs unit is active, unless `assume_yes`.
+/// Asks first when the jobs unit or `qjob-scheduler.service` is active, unless `assume_yes`.
 ///
 /// # Errors
 ///

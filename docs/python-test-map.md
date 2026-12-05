@@ -345,6 +345,42 @@ Maps each Python test to its Rust counterpart, or records why it was not ported.
 | `tests/test_cli_resources.py::TestParseResource::test_missing_keys_parse_as_none` | `qjob-cli::table::tests::missing_keys_parse_as_defaults` | Missing keys read as an empty list and 0 (the fields are not `Option`) |
 | `tests/test_cli_resources.py::TestParseResource::test_present_keys_are_parsed` | `qjob-cli::table::tests::present_keys_are_parsed` | Parses into `ResourceResponse` |
 | `tests/test_cli_resources.py::TestParseResource::test_empty_and_zero_are_not_confused_with_missing` | `qjob-cli::table::tests::empty_and_zero_are_read_as_given` | Empty and 0 are read as given; missing and empty are the same value in Rust |
+| `tests/test_dashboard.py::TestElapsed::test_returns_dash_when_start_is_none` | `qjob-cli::dashboard::view::tests::elapsed::returns_dash_when_start_is_none` |  |
+| `tests/test_dashboard.py::TestElapsed::test_zero_elapsed` | `qjob-cli::dashboard::view::tests::elapsed::zero_elapsed` |  |
+| `tests/test_dashboard.py::TestElapsed::test_one_hour` | `qjob-cli::dashboard::view::tests::elapsed::one_hour` |  |
+| `tests/test_dashboard.py::TestElapsed::test_mixed_hms` | `qjob-cli::dashboard::view::tests::elapsed::mixed_hms` |  |
+| `tests/test_dashboard.py::TestElapsed::test_naive_start_treated_as_utc` | `qjob-cli::dashboard::view::tests::elapsed::naive_start_treated_as_utc` | The API type reads an offset-less value as UTC; the test goes through JSON |
+| `tests/test_dashboard.py::TestElapsed::test_never_returns_negative` | `qjob-cli::dashboard::view::tests::elapsed::never_returns_negative` |  |
+| `tests/test_dashboard.py::TestRenderHeader::test_no_error_contains_qjob` | `qjob-cli::dashboard::view::tests::header::no_error_contains_qjob` | Drawn through `draw` at 120x40 with a snapshot; the time is `DashData::now`, in UTC |
+| `tests/test_dashboard.py::TestRenderHeader::test_error_message_is_displayed` | `qjob-cli::dashboard::view::tests::header::error_message_is_displayed` | Drawn through `draw` at 120x40 with a snapshot |
+| `tests/test_dashboard.py::TestRenderHeader::test_no_error_contains_timestamp_digits` | `qjob-cli::dashboard::view::tests::header::no_error_contains_timestamp_digits` | Asserts the exact UTC time instead of any digit |
+| `tests/test_dashboard.py::TestRenderResources::test_unavailable_when_none` | `qjob-cli::dashboard::view::tests::resources::unavailable_when_none` | Drawn through `draw` at 120x40 with a snapshot |
+| `tests/test_dashboard.py::TestRenderResources::test_cpu_usage_displayed` | `qjob-cli::dashboard::view::tests::resources::cpu_usage_displayed` | Asserts the whole `8/32  (24 free)` text |
+| `tests/test_dashboard.py::TestRenderResources::test_gpu_usage_displayed` | `qjob-cli::dashboard::view::tests::resources::gpu_usage_displayed` | Asserts the whole `2/4  (2 free)` text |
+| `tests/test_dashboard.py::TestRenderResources::test_memory_in_gigabytes` | `qjob-cli::dashboard::view::tests::resources::memory_in_gigabytes` | Asserts the whole `64G/128G  (64.0G free)` text |
+| `tests/test_dashboard.py::TestRenderResources::test_zero_total_gpu_shows_na` | `qjob-cli::dashboard::view::tests::resources::zero_total_gpu_shows_na` |  |
+| `tests/test_dashboard.py::TestRenderResources::test_free_gpu_ids_and_largest_block_displayed` | `qjob-cli::dashboard::view::tests::resources::free_gpu_ids_and_largest_block_displayed` |  |
+| `tests/test_dashboard.py::TestRenderResources::test_free_gpu_row_omitted_when_server_did_not_report_it` | `qjob-cli::dashboard::view::tests::resources::free_gpu_row_omitted_when_server_did_not_report_it` | Missing fields arrive as empty and 0; the row is left out when GPUs are free but no IDs are listed |
+| `tests/test_dashboard.py::TestRenderResources::test_free_gpu_row_omitted_without_gpus` | `qjob-cli::dashboard::view::tests::resources::free_gpu_row_omitted_without_gpus` |  |
+| `tests/test_dashboard.py::TestRenderResources::test_no_free_gpu_ids_shows_dash_and_zero_block` | `qjob-cli::dashboard::view::tests::resources::no_free_gpu_ids_shows_dash_and_zero_block` |  |
+| `tests/test_dashboard.py::TestRenderResources::test_free_gpu_ids_without_largest_block` | `qjob-cli::dashboard::view::tests::resources::free_gpu_ids_without_largest_block` | A block length of 0 next to listed IDs counts as not reported |
+| `tests/test_dashboard.py::TestRenderStats::test_all_counts_present` | `qjob-cli::dashboard::view::tests::stats::all_counts_present` | Counts come from `DashData::counts`, not from the listed jobs |
+| `tests/test_dashboard.py::TestRenderStats::test_labels_present` | `qjob-cli::dashboard::view::tests::stats::labels_present` |  |
+| `tests/test_dashboard.py::TestRenderRunningJobs::test_empty_shows_placeholder` | `qjob-cli::dashboard::view::tests::running::empty_shows_placeholder` |  |
+| `tests/test_dashboard.py::TestRenderRunningJobs::test_job_id_displayed` | `qjob-cli::dashboard::view::tests::running::job_id_displayed` | Also asserts the column names and the elapsed time |
+| `tests/test_dashboard.py::TestRenderRunningJobs::test_job_user_displayed` | `qjob-cli::dashboard::view::tests::running::job_user_displayed` |  |
+| `tests/test_dashboard.py::TestRenderRunningJobs::test_count_in_title` | `qjob-cli::dashboard::view::tests::running::count_in_title` | Asserts the whole title `Running  (3)` |
+| `tests/test_dashboard.py::TestRenderQueuedJobs::test_empty_shows_placeholder` | `qjob-cli::dashboard::view::tests::queued::empty_shows_placeholder` |  |
+| `tests/test_dashboard.py::TestRenderQueuedJobs::test_priority_displayed` | `qjob-cli::dashboard::view::tests::queued::priority_displayed` |  |
+| `tests/test_dashboard.py::TestRenderQueuedJobs::test_overflow_shows_more_suffix` | `qjob-cli::dashboard::view::tests::queued::overflow_shows_more_suffix` | The count in the title comes from `DashData::counts` |
+| `tests/test_dashboard.py::TestRenderQueuedJobs::test_no_overflow_within_limit` | `qjob-cli::dashboard::view::tests::queued::no_overflow_within_limit` |  |
+| `tests/test_dashboard.py::TestRenderRecentJobs::test_empty_shows_placeholder` | `qjob-cli::dashboard::view::tests::recent::empty_shows_placeholder` |  |
+| `tests/test_dashboard.py::TestRenderRecentJobs::test_done_job_displayed` | `qjob-cli::dashboard::view::tests::recent::done_job_displayed` |  |
+| `tests/test_dashboard.py::TestRenderRecentJobs::test_failed_job_and_exit_code_displayed` | `qjob-cli::dashboard::view::tests::recent::failed_job_and_exit_code_displayed` |  |
+| `tests/test_dashboard.py::TestRenderRecentJobs::test_exit_code_dash_when_none` | `qjob-cli::dashboard::view::tests::recent::exit_code_dash_when_none` |  |
+| `tests/test_dashboard.py::TestBuildLayout::test_renders_without_error` | `qjob-cli::dashboard::view::tests::layout::renders_without_error` | `draw` replaces `_build_layout`; the fetch is a separate function that is not unit tested |
+| `tests/test_dashboard.py::TestBuildLayout::test_connection_error_shows_error_in_header` | `qjob-cli::dashboard::view::tests::layout::connection_error_shows_error_in_header` | The error is data (`DashData::error`), not an exception |
+| `tests/test_dashboard.py::TestBuildLayout::test_memory_row_stays_visible_next_to_the_free_ids_row` | `qjob-cli::dashboard::view::tests::layout::memory_row_stays_visible_next_to_the_free_ids_row` | Drawn at 100x40; wrapped details go on their own line |
 
 ## Python test counts
 

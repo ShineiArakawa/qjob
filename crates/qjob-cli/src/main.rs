@@ -2,6 +2,7 @@
 
 mod cli;
 mod cmd;
+mod dashboard;
 mod env;
 mod table;
 mod units;

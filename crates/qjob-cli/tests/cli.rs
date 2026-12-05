@@ -246,17 +246,38 @@ fn unknown_command_is_a_usage_error() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+/// Standard output is a pipe here, so the dashboard must refuse at once.
 #[test]
-fn unfinished_commands_fail_loudly() {
+fn dash_needs_a_terminal() {
     let sandbox = Sandbox::new();
-    let output = sandbox.run(&closed_url(), &["dash"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stderr(&output).starts_with("Error: `qjob "),
-        "{}",
-        stderr(&output)
+    let mut command = sandbox.command(
+        &sandbox.path("no-such-env-file"),
+        &closed_url(),
+        true,
+        &["dash"],
     );
-    assert!(stderr(&output).contains("not implemented"));
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("qjob dash did not end without a terminal");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(stderr(&output), "Error: qjob dash needs a terminal.\n");
+    assert_eq!(stdout(&output), "");
 }
 
 #[test]
@@ -277,6 +298,9 @@ fn completions_print_a_script_without_reading_the_env_file() {
             script.contains("submit") && !script.contains("internal"),
             "{shell}"
         );
+        if shell == "bash" {
+            assert!(script.contains("--version"), "{script}");
+        }
     }
     let output = sandbox.run(&closed_url(), &["completions", "powershell"]);
     assert_eq!(output.status.code(), Some(2));

@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod cancel;
 pub mod completions;
+pub mod dash;
 pub mod internal;
 pub mod log;
 pub mod resources;
@@ -46,7 +47,7 @@ pub fn run(command: Command, env: &Env) -> ExitCode {
         Command::Cancel(args) => cancel::run(&args, env),
         Command::Log(args) => log::run(&args, env),
         Command::Resources => resources::run(env),
-        Command::Dash(_) => not_implemented("dash"),
+        Command::Dash(args) => dash::run(&args, env),
         // `main` handles this before the env file is read; the arm only keeps the match total.
         Command::Completions { shell } => completions::run(shell),
         Command::Admin(command) => return admin::run(command, env),
@@ -65,12 +66,6 @@ pub fn report(outcome: Outcome) -> ExitCode {
         }
         Err(Failure::Reported) => ExitCode::FAILURE,
     }
-}
-
-fn not_implemented(name: &str) -> Outcome {
-    Err(Failure::Message(format!(
-        "`qjob {name}` is not implemented yet."
-    )))
 }
 
 /// Builds the API client from the settings of the environment.
