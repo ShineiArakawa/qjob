@@ -28,7 +28,10 @@ pub fn run(args: &DaemonArgs, env: &Env) -> ExitCode {
         env.home(),
         nix::unistd::geteuid().is_root(),
     ) {
-        Ok(config) => config,
+        Ok(config) => DaemonConfig {
+            env_file_vars: env.file_only_vars(),
+            ..config
+        },
         Err(message) => {
             eprintln!("Error: {message}");
             return ExitCode::from(EXIT_CONFIG);
@@ -163,6 +166,7 @@ fn build_config(
         job_cgroup: args.job_cgroup.clone().or_else(|| path("QJOB_JOB_CGROUP")),
         admin_users: lookup("QJOB_ADMIN_USERS").map(|v| v.to_string_lossy().into_owned()),
         job_path: text("QJOB_JOB_PATH"),
+        env_file_vars: Vec::new(),
         supervisor_cmd,
     })
 }

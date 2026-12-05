@@ -83,6 +83,19 @@ impl Env {
         std::env::var_os(name).or_else(|| self.file.get(name).cloned())
     }
 
+    /// The env file's entries whose names the process environment lacks, sorted by name.
+    #[must_use]
+    pub fn file_only_vars(&self) -> Vec<(String, String)> {
+        let mut vars: Vec<(String, String)> = self
+            .file
+            .iter()
+            .filter(|(name, _)| std::env::var_os(name).is_none())
+            .filter_map(|(name, value)| Some((name.clone(), value.to_str()?.to_owned())))
+            .collect();
+        vars.sort_unstable();
+        vars
+    }
+
     /// The home directory: `$HOME` when set and not empty, else the system's answer.
     #[must_use]
     pub fn home(&self) -> Option<PathBuf> {
@@ -199,6 +212,16 @@ mod tests {
         assert_eq!(
             env.get("QJOB_TEST_ENV_ONLY_IN_FILE"),
             Some("http://x:1".into())
+        );
+    }
+
+    #[test]
+    fn file_only_vars_leave_out_what_the_process_sets() {
+        let (_dir, path) = env_file("PATH=from-file\nQJOBNOSUCHVAR=from-file\n");
+        let env = Env::load(&path).unwrap();
+        assert_eq!(
+            env.file_only_vars(),
+            [("QJOBNOSUCHVAR".to_owned(), "from-file".to_owned())]
         );
     }
 

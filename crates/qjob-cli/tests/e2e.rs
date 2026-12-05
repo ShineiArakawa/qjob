@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use common::daemon::{TestDaemon, WAIT, current_user, daemon_command, free_port, lock_sessions};
 use common::fresh_db;
 use nix::sys::signal::Signal;
+use qjob_api::resource::ResourceUpdateRequest;
 use qjob_core::job::{FailReason, JobStatus};
 use sqlx::PgPool;
 
@@ -98,6 +99,52 @@ async fn job_runs_to_completion(pool: PgPool) {
     assert_eq!(done.log_stderr, Some(log("stderr")));
     let out = succeeded(&daemon.cli(&["log", &job.id]), "qjob log");
     assert!(out.contains("hello"), "{out}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn env_file_variables_reach_jobs(pool: PgPool) {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let env_file = dir.path().join("env");
+    let lines = [
+        "FROM_FILE=file",
+        "IN_BOTH=file",
+        "QJOB_FROM_FILE=s3cret",
+        "PGPASSWORD=s3cret",
+        "DATABASE_URL=postgresql://u:s3cret@h/db",
+    ];
+    std::fs::write(&env_file, lines.join("\n") + "\n").unwrap();
+    // The later --env-file wins over the one the harness gives.
+    let args = ["--env-file", env_file.to_str().unwrap()];
+    let in_both = [("IN_BOTH", "process".into())];
+    let mut daemon = TestDaemon::launch(&pool, &args, None, &in_both).await;
+    daemon.wait_healthy().await;
+    daemon
+        .set_resources(&ResourceUpdateRequest {
+            total_cpus: Some(1),
+            enforce_mem: Some(false),
+            ..ResourceUpdateRequest::default()
+        })
+        .await;
+
+    let names = [
+        "FROM_FILE",
+        "IN_BOTH",
+        "QJOB_FROM_FILE",
+        "PGPASSWORD",
+        "DATABASE_URL",
+    ];
+    let script: Vec<String> = names
+        .iter()
+        .map(|name| format!("echo \"{name}=${{{name}-unset}}\""))
+        .collect();
+    let job = daemon.submit(&script.join("\n"), &[]).await;
+    daemon.wait_status(&job.id, JobStatus::Done, WAIT).await;
+
+    assert_eq!(
+        daemon.log(&job.id).await,
+        "FROM_FILE=file\nIN_BOTH=process\nQJOB_FROM_FILE=unset\nPGPASSWORD=unset\n\
+         DATABASE_URL=unset\n"
+    );
 }
 
 #[sqlx::test(migrations = false)]

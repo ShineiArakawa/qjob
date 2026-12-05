@@ -59,6 +59,7 @@ fn config(pool: &PgPool, tmp: &Path) -> DaemonConfig {
         job_cgroup: None,
         admin_users: None,
         job_path: Some(JOB_PATH.into()),
+        env_file_vars: Vec::new(),
         supervisor_cmd: deps.supervisor_cmd,
     }
 }

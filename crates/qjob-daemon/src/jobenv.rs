@@ -154,6 +154,45 @@ pub const DAEMON_ONLY_ENV: &[&str] = &[
     "QJOB_TLS_KEY",
     "QJOB_CA_CERT",
     "QJOB_API_URL",
+    // database connection defaults of sqlx and libpq
+    "DATABASE_URL",
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGDATABASE",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "PGREQUIREAUTH",
+    "PGCHANNELBINDING",
+    "PGSERVICE",
+    "PGSERVICEFILE",
+    "PGOPTIONS",
+    "PGAPPNAME",
+    "PGSSLMODE",
+    "PGREQUIRESSL",
+    "PGSSLNEGOTIATION",
+    "PGSSLCOMPRESSION",
+    "PGSSLCERT",
+    "PGSSLKEY",
+    "PGSSLCERTMODE",
+    "PGSSLROOTCERT",
+    "PGSSLCRL",
+    "PGSSLCRLDIR",
+    "PGSSLSNI",
+    "PGREQUIREPEER",
+    "PGSSLMINPROTOCOLVERSION",
+    "PGSSLMAXPROTOCOLVERSION",
+    "PGMINPROTOCOLVERSION",
+    "PGMAXPROTOCOLVERSION",
+    "PGGSSENCMODE",
+    "PGKRBSRVNAME",
+    "PGGSSLIB",
+    "PGGSSDELEGATION",
+    "PGCONNECT_TIMEOUT",
+    "PGCLIENTENCODING",
+    "PGTARGETSESSIONATTRS",
+    "PGLOADBALANCEHOSTS",
 ];
 
 /// Prefixes of the daemon's variables that never reach a job.
@@ -182,6 +221,8 @@ enum Cached {
 /// Decides the `PATH` and the environment of jobs.
 pub struct JobEnv {
     job_path: Option<String>,
+    /// Entries of the daemon's env file; the daemon's environment wins over them.
+    env_file: Vec<(String, String)>,
     drop_privileges: bool,
     login_defs: PathBuf,
     probe_timeout: Duration,
@@ -208,12 +249,20 @@ impl JobEnv {
     ) -> Self {
         Self {
             job_path: job_path.filter(|path| !path.is_empty()),
+            env_file: Vec::new(),
             drop_privileges,
             login_defs,
             probe_timeout,
             cache: Mutex::new(HashMap::new()),
             probing: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Adds the entries of the daemon's env file to what jobs inherit.
+    #[must_use]
+    pub fn with_env_file(mut self, entries: Vec<(String, String)>) -> Self {
+        self.env_file = entries;
+        self
     }
 
     /// Returns the `PATH` of `user`'s jobs.
@@ -318,8 +367,9 @@ impl JobEnv {
 
     /// Builds exactly the environment a job gets; nothing else is inherited.
     ///
-    /// `base` is the daemon's environment. Daemon and session variables are dropped, then the
-    /// user's identity, `path`, the GPU variables and the job's `QJOB_*` metadata are set.
+    /// `base` is the daemon's environment; the env file's entries fill in the names it lacks.
+    /// Daemon and session variables are dropped, then the user's identity, `path`, the GPU
+    /// variables and the job's `QJOB_*` metadata are set.
     #[must_use]
     pub fn build(
         &self,
@@ -330,14 +380,16 @@ impl JobEnv {
         job_name: Option<&str>,
         gpus: &[u32],
     ) -> BTreeMap<String, String> {
-        let mut env: BTreeMap<String, String> = base
-            .filter(|(key, _)| {
-                !DAEMON_ONLY_ENV.contains(&key.as_str())
-                    && !DAEMON_ONLY_PREFIXES
-                        .iter()
-                        .any(|prefix| key.starts_with(prefix))
-            })
-            .collect();
+        let mut env: BTreeMap<String, String> = base.collect();
+        for (name, value) in &self.env_file {
+            env.entry(name.clone()).or_insert_with(|| value.clone());
+        }
+        env.retain(|key, _| {
+            !DAEMON_ONLY_ENV.contains(&key.as_str())
+                && !DAEMON_ONLY_PREFIXES
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix))
+        });
         env.insert("HOME".into(), user.home.to_string_lossy().into_owned());
         env.insert("USER".into(), user.name.clone());
         env.insert("LOGNAME".into(), user.name.clone());
@@ -751,6 +803,59 @@ mod tests {
             }
             assert_eq!(env["LANG"], "C.UTF-8");
             assert_eq!(env["HTTP_PROXY"], "http://proxy");
+        }
+
+        #[test]
+        fn env_file_entries_fill_in_behind_the_daemon_environment() {
+            let file = [
+                ("FROM_FILE", "file"),
+                ("IN_BOTH", "file"),
+                ("QJOB_FROM_FILE", "s3cret"),
+                ("PGPASSWORD", "s3cret"),
+                ("XDG_RUNTIME_DIR", "/run/user/0"),
+            ];
+            let jobs = JobEnv::new(None, false)
+                .with_env_file(file.map(|(k, v)| (k.to_owned(), v.to_owned())).to_vec());
+            let base = [("IN_BOTH", "process")];
+            let u = user(Path::new("/h"), "/bin/sh");
+            let env = jobs.build(pairs(&base), &u, "/p", "id", None, &[]);
+            assert_eq!(env["FROM_FILE"], "file");
+            assert_eq!(env["IN_BOTH"], "process");
+            for name in ["QJOB_FROM_FILE", "PGPASSWORD", "XDG_RUNTIME_DIR"] {
+                assert!(!env.contains_key(name), "{name} leaked");
+            }
+        }
+
+        #[test]
+        fn postgres_connection_defaults_are_dropped() {
+            let dropped = [
+                "DATABASE_URL",
+                "PGHOST",
+                "PGHOSTADDR",
+                "PGPORT",
+                "PGUSER",
+                "PGPASSWORD",
+                "PGPASSFILE",
+                "PGDATABASE",
+                "PGSERVICE",
+                "PGSERVICEFILE",
+                "PGOPTIONS",
+                "PGSSLMODE",
+                "PGSSLCERT",
+                "PGSSLKEY",
+                "PGSSLROOTCERT",
+                "PGAPPNAME",
+                "PGCHANNELBINDING",
+                "PGREQUIREAUTH",
+            ];
+            let mut base: Vec<(&str, &str)> = dropped.iter().map(|k| (*k, "x")).collect();
+            base.extend([("PGPLOT_DIR", "/opt/pgplot"), ("PGTZ", "UTC")]);
+            let env = env_with(&user(Path::new("/h"), "/bin/sh"), &base, &[]);
+            for name in dropped {
+                assert!(!env.contains_key(name), "{name} leaked");
+            }
+            assert_eq!(env["PGPLOT_DIR"], "/opt/pgplot");
+            assert_eq!(env["PGTZ"], "UTC");
         }
 
         #[test]

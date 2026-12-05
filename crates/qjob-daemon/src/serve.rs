@@ -397,7 +397,8 @@ async fn start(
         cgroup,
         supervisor_cmd: config.supervisor_cmd.clone(),
         host_topology: host.topology.clone(),
-        env: JobEnv::new(config.job_path.clone(), drop_privileges),
+        env: JobEnv::new(config.job_path.clone(), drop_privileges)
+            .with_env_file(config.env_file_vars.clone()),
         drop_privileges,
         max_workers: config.max_workers,
         poll_interval: config.poll_interval,

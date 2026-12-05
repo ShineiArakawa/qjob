@@ -39,6 +39,8 @@ pub struct DaemonConfig {
     pub admin_users: Option<String>,
     /// Raw `QJOB_JOB_PATH`, the `PATH` given to every job when set.
     pub job_path: Option<String>,
+    /// Entries of the env file that the daemon's environment lacks; jobs inherit them.
+    pub env_file_vars: Vec<(String, String)>,
     /// Command that starts a supervisor; see [`Self::default_supervisor_cmd`].
     pub supervisor_cmd: Vec<OsString>,
 }
