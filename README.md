@@ -21,7 +21,7 @@ It is meant for the shared server of a research lab, where a full HPC scheduler 
 
 ## 2. Requirements
 
-- Linux 5.14 or newer with systemd and cgroup v2
+- Linux 5.4 or newer with systemd and cgroup v2. On a host where cgroup v1 still holds the controllers, qjob runs without memory limits (see [Hosts with cgroup v1](docs/installation.md#hosts-with-cgroup-v1))
 - PostgreSQL
 - A Rust toolchain, to build qjob ([rustup](https://rustup.rs) installs the right version automatically)
 - Root privileges, to install the service

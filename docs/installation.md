@@ -6,10 +6,28 @@ This page takes a server from nothing to a running qjob: build the executable, p
 
 ## Requirements
 
-- Linux 5.14 or newer (the supervisor kills a job's cgroup with `cgroup.kill`), with cgroup v2 (the unified hierarchy) and systemd.
+- Linux 5.4 or newer with systemd and cgroup v2. Every feature needs a host that uses only cgroup v2 (the unified hierarchy); where cgroup v1 still holds the controllers, qjob runs with the limits described in [Hosts with cgroup v1](#hosts-with-cgroup-v1).
 - PostgreSQL.
 - A Rust toolchain to build qjob. With [rustup](https://rustup.rs), the version named in `rust-toolchain.toml` is installed automatically. Nothing else is needed at run time.
 - Root privileges for the daemon when jobs must run as their submitting OS users. A daemon started without root runs every job as its own user.
+
+## Hosts with cgroup v1
+
+Older distributions such as Ubuntu 20.04 run systemd in its hybrid setup: cgroup v2 is mounted at `/sys/fs/cgroup/unified` and only tracks processes, while cgroup v1 holds the controllers. On such a host `stat -fc %T /sys/fs/cgroup` prints `tmpfs`; on a host that uses only cgroup v2 it prints `cgroup2fs`.
+
+qjob does not use cgroup v1. On a hybrid host it runs with these limits:
+
+- **No memory limits.** `--mem` counts for scheduling but is not enforced. No job ends with reason `oom`, and no peak memory is recorded. `qjob resources` shows the limit as not enforced and `--enforce-mem on` is refused. While the setting is on, the daemon logs an error at each start; `qjob admin set-resources --enforce-mem off` records that the host runs without limits.
+- **CPUs by affinity only.** Jobs are pinned to their CPUs with CPU affinity, without `cpuset`. A job can change its own affinity.
+
+Everything else works as on a host with only cgroup v2: each job runs in its own cgroup below `qjob-jobs.service`, jobs survive a restart of the daemon, and every process of a job is killed when it ends, including those that left the job's session.
+
+`qjob admin install` finds where cgroup v2 is mounted, writes that path into `qjob.service` and names the missing controllers in a warning. The limits need a host that is booted with only cgroup v2 (the kernel parameter `systemd.unified_cgroup_hierarchy=1`); everything else on the host that uses cgroups, such as a container runtime, must then support cgroup v2 as well. After such a change, run `qjob admin install` again, because the path of the job cgroup changes with the mount. On kernels before 5.14, qjob has been tested in the hybrid setup only.
+
+Two more things differ on older systems, without any limit for the jobs:
+
+- Before Linux 5.14 there is no `cgroup.kill`. qjob freezes the job's cgroup, sends SIGKILL to each of its processes and thaws it again.
+- Before systemd 253, `systemctl reload systemd-logind` does not work. `qjob admin install` sends systemd-logind SIGHUP instead, on which it reads its configuration again.
 
 ## Build and install
 
@@ -89,7 +107,7 @@ sudo qjob admin install --env-file /srv/qjob/.env
 
 This writes two units:
 
-- `qjob.service`, the daemon. It runs `qjob admin daemon --job-cgroup /sys/fs/cgroup/system.slice/qjob-jobs.service ...`, restarts on failure, and requires the second unit.
+- `qjob.service`, the daemon. It runs `qjob admin daemon --job-cgroup /sys/fs/cgroup/system.slice/qjob-jobs.service ...`, restarts on failure, and requires the second unit. The path is that of the jobs unit in the host's cgroup v2 hierarchy; on a [host with cgroup v1](#hosts-with-cgroup-v1) it starts with `/sys/fs/cgroup/unified`.
 - `qjob-jobs.service`, the container of the jobs. It runs `qjob internal hold`, a process that only keeps the unit and its delegated cgroup alive. Every job runs in a cgroup below this unit.
 
 It also writes a drop-in for systemd-logind that sets `RemoveIPC=no` (see [Logout and temporary files](administration.md#logout-and-temporary-files)), reloads systemd, and enables `qjob.service` for boot. `--no-logind-config` skips the logind part. The `--env-file` path is made absolute and written into the unit, so that `QJOB_DB_URL` and other variables are loaded. The options of the daemon can be pinned in the unit:

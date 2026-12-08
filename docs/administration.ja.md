@@ -82,7 +82,7 @@ sudo qjob --env-file /srv/qjob/.env admin daemon --host 127.0.0.1 --port 8000 \
 
 `--state-dir`(`QJOB_STATE_DIR`)は、デーモンが実行中のジョブの起動指示と結果を置く場所です。既定は、root なら `/var/lib/qjob`、それ以外なら `$XDG_STATE_HOME/qjob` です。systemd のユニットでは、専用の `StateDirectory` が割り当てられます。
 
-ジョブ用 cgroup に `cpuset` コントローラがない場合、デーモンは警告を出して起動し、ジョブを CPU アフィニティだけで固定します。`memory` がない場合は、メモリ上限を適用できません。このとき `GET /resources` は `mem_enforced: false` を返し、`qjob resources` もその旨を表示し、`--enforce-mem on` は拒否されます。コントローラを有効にする際にそれ以外のエラーが起きると、デーモンは終了コード 78 で停止します。これは設定の誤りを表すコードで、ユニットはこのコードでは再起動しません(`RestartPreventExitStatus=78`)。データベースのスキーマが古い場合も、同じコードを使います。
+ジョブ用 cgroup に `cpuset` コントローラがない場合、デーモンは警告を出して起動し、ジョブを CPU アフィニティだけで固定します。`memory` がない場合は、メモリ上限を適用できません。このとき `GET /resources` は `mem_enforced: false` を返し、`qjob resources` もその旨を表示し、`--enforce-mem on` は拒否されます。[cgroup v1 を使うホスト](installation.ja.md#cgroup-v1-を使うホスト)では、どちらのコントローラもありません。コントローラを有効にする際にそれ以外のエラーが起きると、デーモンは終了コード 78 で停止します。これは設定の誤りを表すコードで、ユニットはこのコードでは再起動しません(`RestartPreventExitStatus=78`)。データベースのスキーマが古い場合も、同じコードを使います。
 
 ## TLS
 

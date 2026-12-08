@@ -21,7 +21,7 @@ qjob は、複数人で共有する 1 台の GPU サーバーのための、軽�
 
 ## 2. 必要なもの
 
-- systemd と cgroup v2 を使う Linux 5.14 以降
+- systemd と cgroup v2 を使う Linux 5.4 以降。コントローラを cgroup v1 が持っているホストでは、メモリ上限なしで動きます([cgroup v1 を使うホスト](docs/installation.ja.md#cgroup-v1-を使うホスト)を参照)
 - PostgreSQL
 - Rust ツールチェーン(qjob のビルドに使います。[rustup](https://rustup.rs) を使えば、適切な版が自動で入ります)
 - root 権限(サービスのインストールに使います)

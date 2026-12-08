@@ -82,7 +82,7 @@ sudo qjob --env-file /srv/qjob/.env admin daemon --host 127.0.0.1 --port 8000 \
 
 `--state-dir` (`QJOB_STATE_DIR`) is where the daemon keeps the start instructions and the results of the jobs that are running. It defaults to `/var/lib/qjob` for root and to `$XDG_STATE_HOME/qjob` otherwise; the systemd unit gives it a private `StateDirectory`.
 
-When the job cgroup lacks the `cpuset` controller, the daemon starts with a warning and pins jobs by CPU affinity only. When it lacks `memory`, memory limits cannot be enforced: `GET /resources` reports `mem_enforced: false`, `qjob resources` says so, and `--enforce-mem on` is refused. Any other error while enabling the controllers stops the daemon with exit code 78, which means a configuration error; the unit does not restart on it (`RestartPreventExitStatus=78`). The same code is used for an outdated database schema.
+When the job cgroup lacks the `cpuset` controller, the daemon starts with a warning and pins jobs by CPU affinity only. When it lacks `memory`, memory limits cannot be enforced: `GET /resources` reports `mem_enforced: false`, `qjob resources` says so, and `--enforce-mem on` is refused. Both controllers are missing on a [host with cgroup v1](installation.md#hosts-with-cgroup-v1). Any other error while enabling the controllers stops the daemon with exit code 78, which means a configuration error; the unit does not restart on it (`RestartPreventExitStatus=78`). The same code is used for an outdated database schema.
 
 ## TLS
 

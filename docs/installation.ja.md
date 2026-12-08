@@ -6,10 +6,28 @@
 
 ## 必要なもの
 
-- cgroup v2(unified 階層)と systemd を備えた Linux 5.14 以降(監視プロセスが `cgroup.kill` でジョブの cgroup を終了させるため)。
+- systemd と cgroup v2 を備えた Linux 5.4 以降。すべての機能を使うには、cgroup v2 だけを使うホスト(unified 階層)が必要です。コントローラを cgroup v1 が持っているホストでは、[cgroup v1 を使うホスト](#cgroup-v1-を使うホスト)に書いた制限付きで動きます。
 - PostgreSQL。
 - qjob をビルドするための Rust ツールチェーン。[rustup](https://rustup.rs) を使っていれば、`rust-toolchain.toml` に書かれた版が自動で入ります。実行時に必要なものは、ほかにありません。
 - ジョブを投入した OS ユーザーとして実行する場合は、デーモンの root 権限。root なしで起動したデーモンは、すべてのジョブを自分と同じユーザーで実行します。
+
+## cgroup v1 を使うホスト
+
+Ubuntu 20.04 のような古いディストリビューションでは、systemd が hybrid 構成で動いています。この構成では、cgroup v2 は `/sys/fs/cgroup/unified` にマウントされ、プロセスの追跡だけに使われます。コントローラは cgroup v1 が持っています。このようなホストでは `stat -fc %T /sys/fs/cgroup` が `tmpfs` を表示します。cgroup v2 だけを使うホストでは `cgroup2fs` を表示します。
+
+qjob は cgroup v1 を使いません。hybrid 構成のホストでは、次の制限付きで動きます。
+
+- **メモリ上限がありません。** `--mem` はスケジューリングには使われますが、強制はされません。理由 `oom` で終わるジョブはなく、ピークメモリも記録されません。`qjob resources` は上限が効いていないことを表示し、`--enforce-mem on` は拒否されます。設定が on のままだと、デーモンは起動のたびにエラーをログに出します。`qjob admin set-resources --enforce-mem off` を実行すると、上限なしで動かすことが設定に残ります。
+- **CPU の固定は CPU アフィニティだけです。** `cpuset` は使われません。ジョブは自分のアフィニティを変えられます。
+
+それ以外は、cgroup v2 だけを使うホストと同じように動きます。各ジョブは `qjob-jobs.service` の下の専用の cgroup で動き、デーモンを再起動してもジョブは動き続けます。ジョブが終わるときには、ジョブのセッションを抜けたものも含めて、そのジョブのすべてのプロセスが kill されます。
+
+`qjob admin install` は cgroup v2 のマウント先を調べ、そのパスを `qjob.service` に書き込み、足りないコントローラを警告で知らせます。上限を使うには、ホストを cgroup v2 だけで起動する必要があります(カーネルパラメータ `systemd.unified_cgroup_hierarchy=1`)。その場合は、コンテナランタイムなど、そのホストで cgroup を使うほかのソフトウェアも、cgroup v2 に対応していなければなりません。構成を変えたあとは、`qjob admin install` をもう一度実行してください。ジョブ用 cgroup のパスがマウント先とともに変わるためです。なお、5.14 より前のカーネルで qjob の動作を確かめたのは、hybrid 構成だけです。
+
+古いシステムでは、ほかに次の 2 点が異なります。どちらもジョブへの制限にはなりません。
+
+- Linux 5.14 より前には `cgroup.kill` がありません。qjob は、ジョブの cgroup を凍結し、その中の各プロセスに SIGKILL を送ってから、凍結を解きます。
+- systemd 253 より前では、`systemctl reload systemd-logind` が使えません。`qjob admin install` は、代わりに systemd-logind へ SIGHUP を送ります。systemd-logind は、SIGHUP を受けると設定を読み直します。
 
 ## ビルドとインストール
 
@@ -89,7 +107,7 @@ sudo qjob admin install --env-file /srv/qjob/.env
 
 このコマンドは次の 2 つのユニットを書き込みます。
 
-- `qjob.service`: デーモンです。`qjob admin daemon --job-cgroup /sys/fs/cgroup/system.slice/qjob-jobs.service ...` を実行し、失敗したら再起動し、2 つ目のユニットを必要とします。
+- `qjob.service`: デーモンです。`qjob admin daemon --job-cgroup /sys/fs/cgroup/system.slice/qjob-jobs.service ...` を実行し、失敗したら再起動し、2 つ目のユニットを必要とします。このパスは、ホストの cgroup v2 階層の中での、ジョブ用ユニットの場所です。[cgroup v1 を使うホスト](#cgroup-v1-を使うホスト)では、`/sys/fs/cgroup/unified` で始まります。
 - `qjob-jobs.service`: ジョブの入れ物です。`qjob internal hold` を実行します。これは、ユニットとその委譲された cgroup を保つだけのプロセスです。すべてのジョブは、このユニットの下の cgroup で動きます。
 
 あわせて、systemd-logind 用に `RemoveIPC=no` を設定するドロップインを書き([ログアウトと一時ファイル](administration.ja.md#ログアウトと一時ファイル)を参照)、systemd を再読み込みし、ホストの起動時に `qjob.service` が起動するよう有効にします。`--no-logind-config` を付けると logind の部分を省きます。`--env-file` のパスは絶対パスに直してユニットに書き込まれるので、`QJOB_DB_URL` などの変数がデーモンに読み込まれます。デーモンのオプションもユニットに固定できます。

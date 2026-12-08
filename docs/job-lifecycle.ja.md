@@ -44,4 +44,4 @@ qjob は、ジョブの状態として次を使います。
 - ジョブが tmpfs に書いたファイルは、そのジョブの上限に数えられます。tmpfs のメモリは回収できないためです。`/tmp` が tmpfs のホストでは、`/tmp` と `/dev/shm` に書いたファイルがジョブのメモリを使います。
 - ページキャッシュもジョブのメモリに数えますが、上限に達すると回収されます。そのため、大量のファイルを読み書きすると、OOM で kill される代わりに I/O が遅くなります。
 - `qjob status <job_id>` は `Peak memory` を表示します。これは、ジョブの実行中に監視プロセスが数秒おきに採取した、匿名メモリと共有メモリ(tmpfs と共有マッピング)の和の最大値です。ページキャッシュは含まないので、似たジョブに必要な `--mem` のよい目安になります。ただし、2 回の採取の間の短いスパイクは見逃すことがあります。何も採取できなかったジョブには、ピークを表示しません。
-- 切り替えは `qjob admin set-resources --enforce-mem on|off` で行い、それ以降に起動するジョブに効きます。上限が実際に効いているかは、`qjob resources`(と `GET /resources` の `mem_enforced`)で分かります。ジョブ用 cgroup に `memory` コントローラがない場合や、デーモンが `--job-cgroup` なしで動いている場合は、効いていません。
+- 切り替えは `qjob admin set-resources --enforce-mem on|off` で行い、それ以降に起動するジョブに効きます。上限が実際に効いているかは、`qjob resources`(と `GET /resources` の `mem_enforced`)で分かります。ジョブ用 cgroup に `memory` コントローラがない場合([cgroup v1 を使うホスト](installation.ja.md#cgroup-v1-を使うホスト)など)や、デーモンが `--job-cgroup` なしで動いている場合は、効いていません。
