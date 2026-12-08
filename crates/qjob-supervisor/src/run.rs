@@ -30,7 +30,7 @@ use crate::protocol::{
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a job killed by a signal waits for the SIGTERM that may have come with it.
 const LATE_SIGTERM_WAIT: Duration = Duration::from_millis(200);
-/// How long a cgroup gets to empty after each `cgroup.kill`.
+/// How long a cgroup gets to empty after each kill.
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a process group without a cgroup gets to empty after the kill.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -385,7 +385,7 @@ impl Job {
         oom_kills
     }
 
-    /// Kills every process of the job: `cgroup.kill`, or SIGKILL to the process group.
+    /// Kills every process of the job: its cgroup, or SIGKILL to the process group.
     fn kill_all(&self) {
         if let Some(cgroup) = &self.cgroup {
             match cgroup.kill() {
@@ -417,7 +417,7 @@ impl Drop for Job {
     }
 }
 
-/// Writes `cgroup.kill` and waits up to `interval` for the group to empty, until it does.
+/// Kills the group and waits up to `interval` for it to empty, until it does.
 ///
 /// Returns the number of rounds. A vanished group counts as empty. Errors are retried at the
 /// same pace; the log gets the first problem and then one line per [`STUCK_LOG_PERIOD`] at most.
@@ -430,7 +430,7 @@ fn kill_until_empty(cgroup: &JobCgroup, interval: Duration) -> u32 {
         let problem = match cgroup.wait_empty(interval) {
             Ok(true) => return rounds,
             Ok(false) => match killed {
-                Ok(()) => format!("the job's cgroup is not empty {interval:?} after cgroup.kill"),
+                Ok(()) => format!("the job's cgroup is not empty {interval:?} after the kill"),
                 Err(e) => e.to_string(),
             },
             Err(e) => {
@@ -561,12 +561,15 @@ mod tests {
 
     const INTERVAL: Duration = Duration::from_millis(20);
 
+    /// A group in an ordinary directory, with the `cgroup.kill` of Linux 5.14 and later.
     fn plain_group(root: &Path) -> JobCgroup {
         let none = Controllers {
             cpuset: false,
             memory: false,
         };
-        JobCgroup::create(root, "abc", &[0], None, none).unwrap()
+        let group = JobCgroup::create(root, "abc", &[0], None, none).unwrap();
+        fs::write(root.join("job-abc/cgroup.kill"), "").unwrap();
+        group
     }
 
     /// Replaces `path` with `content` from another thread after `delay`.
@@ -604,7 +607,7 @@ mod tests {
     fn kill_until_empty_treats_a_vanished_group_as_empty() {
         let tmp = tempfile::tempdir().unwrap();
         let group = plain_group(tmp.path());
-        fs::remove_dir(tmp.path().join("job-abc")).unwrap();
+        fs::remove_dir_all(tmp.path().join("job-abc")).unwrap();
         assert_eq!(kill_until_empty(&group, Duration::from_secs(60)), 1);
     }
 

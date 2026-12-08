@@ -1,7 +1,7 @@
 //! The systemd units and the logind drop-in that `qjob admin install` writes.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The daemon's unit.
 pub const DAEMON_UNIT: &str = "qjob.service";
@@ -13,8 +13,13 @@ pub const LEGACY_UNITS: [&str; 2] = ["qjob-server.service", "qjob-scheduler.serv
 pub const LOGIND_DROPIN: &str = "50-qjob.conf";
 /// Content of the logind drop-in.
 pub const LOGIND_CONFIG: &str = "[Login]\nRemoveIPC=no\n";
-/// The cgroup of [`JOBS_UNIT`], which the daemon runs jobs in.
-pub const JOB_CGROUP: &str = "/sys/fs/cgroup/system.slice/qjob-jobs.service";
+
+/// The cgroup of [`JOBS_UNIT`], which the daemon runs jobs in, in the cgroup v2 hierarchy
+/// mounted at `mount`.
+#[must_use]
+pub fn job_cgroup(mount: &Path) -> PathBuf {
+    mount.join("system.slice").join(JOBS_UNIT)
+}
 
 /// Writes `word` so that systemd's command-line parser passes it on unchanged.
 ///
@@ -74,18 +79,20 @@ pub fn jobs_unit(exe: &Path) -> String {
     )
 }
 
-/// The content of [`DAEMON_UNIT`]; `daemon_args` follow `admin daemon --job-cgroup <cgroup>`.
+/// The content of [`DAEMON_UNIT`]; `daemon_args` follow `admin daemon --job-cgroup
+/// <job_cgroup>`.
 #[must_use]
-pub fn daemon_unit(exe: &Path, env_file: Option<&Path>, daemon_args: &[String]) -> String {
+pub fn daemon_unit(
+    exe: &Path,
+    env_file: Option<&Path>,
+    job_cgroup: &Path,
+    daemon_args: &[String],
+) -> String {
     let mut exec = exe_word(exe);
     if let Some(env_file) = env_file {
         let _ = write!(exec, " --env-file {}", path_word(env_file));
     }
-    let _ = write!(
-        exec,
-        " admin daemon --job-cgroup {}",
-        word(JOB_CGROUP, true)
-    );
+    let _ = write!(exec, " admin daemon --job-cgroup {}", path_word(job_cgroup));
     for arg in daemon_args {
         let _ = write!(exec, " {}", word(arg, true));
     }
@@ -116,6 +123,7 @@ mod tests {
     use super::*;
 
     const EXE: &str = "/usr/local/bin/qjob";
+    const CGROUP: &str = "/sys/fs/cgroup/system.slice/qjob-jobs.service";
 
     fn default_args() -> Vec<String> {
         ["--host", "127.0.0.1", "--port", "8000"]
@@ -175,6 +183,7 @@ mod tests {
         let unit = daemon_unit(
             Path::new(EXE),
             Some(Path::new("/etc/qjob.env")),
+            Path::new(CGROUP),
             &default_args(),
         );
         let expected = [
@@ -212,9 +221,24 @@ mod tests {
 
     #[test]
     fn without_an_env_file_the_option_is_absent() {
-        let unit = daemon_unit(Path::new(EXE), None, &default_args());
+        let unit = daemon_unit(Path::new(EXE), None, Path::new(CGROUP), &default_args());
         assert!(exec_start(&unit).starts_with("/usr/local/bin/qjob admin daemon "));
         assert!(!unit.contains("--env-file"));
+    }
+
+    #[test]
+    fn the_job_cgroup_follows_the_cgroup_v2_mount() {
+        assert_eq!(job_cgroup(Path::new("/sys/fs/cgroup")), Path::new(CGROUP));
+        let hybrid = job_cgroup(Path::new("/sys/fs/cgroup/unified"));
+        assert_eq!(
+            hybrid,
+            Path::new("/sys/fs/cgroup/unified/system.slice/qjob-jobs.service")
+        );
+        let unit = daemon_unit(Path::new(EXE), None, &hybrid, &default_args());
+        assert!(exec_start(&unit).starts_with(
+            "/usr/local/bin/qjob admin daemon --job-cgroup \
+             /sys/fs/cgroup/unified/system.slice/qjob-jobs.service --host "
+        ));
     }
 
     #[test]
@@ -222,6 +246,7 @@ mod tests {
         let unit = daemon_unit(
             Path::new("/opt/my qjob/100%/a$b/qjob"),
             Some(Path::new("/etc/q\"j$ob\\.env")),
+            Path::new(CGROUP),
             &["--host".into(), "a b".into(), "--x".into(), String::new()],
         );
         assert_eq!(

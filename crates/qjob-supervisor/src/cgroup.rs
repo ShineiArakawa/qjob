@@ -3,10 +3,14 @@
 //! Layout under the delegated root: `holder/`, `supervisor/` and one `job-<id>/` per job.
 //! Everything is plain file I/O, so the functions also work on an ordinary directory tree.
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use qjob_spawn::{pidfd_open, pidfd_send_signal};
 
 /// Which of the controllers qjob needs are enabled for the job groups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,8 +25,40 @@ pub struct Controllers {
 pub const SUPERVISOR_GROUP: &str = "supervisor";
 /// Name of the group that holds the unit's resident process.
 pub const HOLDER_GROUP: &str = "holder";
+/// Where the cgroup file systems of a host are mounted.
+pub const SYS_FS_CGROUP: &str = "/sys/fs/cgroup";
 
 const JOB_PREFIX: &str = "job-";
+/// How often a group without `cgroup.kill` is searched for members that were not there before.
+const KILL_PASSES: u32 = 16;
+/// How many members of a group without `cgroup.kill` are held open and signalled at a time.
+const KILL_BATCH: usize = 64;
+
+/// A host's cgroup v2 hierarchy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hierarchy {
+    /// Where it is mounted.
+    pub mount: PathBuf,
+    /// The controllers it offers. Those that cgroup v1 holds are missing.
+    pub controllers: Controllers,
+}
+
+/// Finds the cgroup v2 hierarchy below `base`, which is [`SYS_FS_CGROUP`] on a real host.
+///
+/// systemd mounts it at `base` itself, or at `base/unified` in its hybrid setup, where cgroup
+/// v1 keeps the controllers. `None` when neither is a cgroup v2 directory.
+#[must_use]
+pub fn find_v2(base: &Path) -> Option<Hierarchy> {
+    [base.to_path_buf(), base.join("unified")]
+        .into_iter()
+        .find_map(|mount| {
+            let offered = fs::read_to_string(mount.join("cgroup.controllers")).ok()?;
+            Some(Hierarchy {
+                mount,
+                controllers: parse_controllers(&offered),
+            })
+        })
+}
 
 /// Writes `data` to an existing file (or creates it when `create`), naming the path on error.
 fn write_file(path: &Path, data: &str, create: bool) -> io::Result<()> {
@@ -142,6 +178,40 @@ pub fn check_ready(root: &Path) -> io::Result<()> {
             events.display()
         )))
     }
+}
+
+/// Whether `error` says that the process has ended.
+fn is_gone(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(nix::libc::ESRCH)
+}
+
+/// Adds the PIDs in `cgroup.procs` of `group` and of the groups below it to `pids`.
+///
+/// A process of another PID namespace is listed as 0 and left out. A group below `group` that
+/// is removed meanwhile is passed over.
+fn collect_procs(group: &Path, pids: &mut Vec<u32>) -> io::Result<()> {
+    let procs = group.join("cgroup.procs");
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", procs.display()));
+    for line in fs::read_to_string(&procs).map_err(named)?.lines() {
+        match line.trim().parse::<u32>() {
+            Ok(0) => {}
+            Ok(pid) => pids.push(pid),
+            Err(_) => {
+                let bad = io::Error::new(io::ErrorKind::InvalidData, format!("bad PID {line:?}"));
+                return Err(named(bad));
+            }
+        }
+    }
+    for entry in fs::read_dir(group)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            match collect_procs(&entry.path(), pids) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                collected => collected?,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Formats CPU numbers as a cpuset list, e.g. `[0, 1, 2, 3, 8]` as `"0-3,8"`.
@@ -275,12 +345,93 @@ impl JobCgroup {
         self.path.join("cgroup.procs")
     }
 
-    /// Kills every process in the group by writing 1 to `cgroup.kill`.
+    /// Kills every process in the group and in the groups below it.
+    ///
+    /// Writes 1 to `cgroup.kill`. A kernel before 5.14 has no such file: there the group is
+    /// frozen, each member is sent SIGKILL and the group is thawed again.
     ///
     /// # Errors
-    /// Fails if the file cannot be written.
+    /// Fails if the file cannot be written or, without the file, if the members cannot be
+    /// listed or one of them cannot be killed. The other members are killed all the same.
     pub fn kill(&self) -> io::Result<()> {
-        self.write("cgroup.kill", "1")
+        match write_file(&self.path.join("cgroup.kill"), "1", false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.kill_members(),
+            written => written,
+        }
+    }
+
+    /// [`JobCgroup::kill`] without `cgroup.kill`.
+    ///
+    /// A frozen member neither forks nor exits by itself, so the members read from
+    /// `cgroup.procs` are still there when they are signalled. A fork under way while the
+    /// group freezes can still add a process, so the members are read again until none is new.
+    /// Without `cgroup.freeze` they are killed unfrozen; callers kill again until the group is
+    /// empty.
+    fn kill_members(&self) -> io::Result<()> {
+        let freeze = self.path.join("cgroup.freeze");
+        let frozen = write_file(&freeze, "1", false).is_ok();
+        let killed = self.signal_members();
+        if frozen {
+            // A killed process dies frozen or not; this is for one that could not be killed.
+            let _ = write_file(&freeze, "0", false);
+        }
+        killed
+    }
+
+    /// Sends SIGKILL to every member, and to those that appear meanwhile; returns the first
+    /// error once all are signalled.
+    fn signal_members(&self) -> io::Result<()> {
+        let mut seen = HashSet::new();
+        let mut result = Ok(());
+        for _ in 0..KILL_PASSES {
+            let mut fresh = self.members()?;
+            fresh.retain(|pid| seen.insert(*pid));
+            if fresh.is_empty() {
+                break;
+            }
+            for batch in fresh.chunks(KILL_BATCH) {
+                result = result.and(self.signal_batch(batch));
+            }
+        }
+        result
+    }
+
+    /// Sends SIGKILL to those of `pids` that are members.
+    ///
+    /// A PID read from `cgroup.procs` may name another process by now. So a pidfd is opened
+    /// first, which keeps to the process that has the PID at that moment; if the PID is listed
+    /// after that, this process is a member.
+    fn signal_batch(&self, pids: &[u32]) -> io::Result<()> {
+        let mut result = Ok(());
+        let mut pidfds = Vec::with_capacity(pids.len());
+        for &pid in pids {
+            match pidfd_open(pid) {
+                Ok(pidfd) => pidfds.push((pid, pidfd)),
+                Err(e) if is_gone(&e) => {}
+                Err(e) => {
+                    result = Err(io::Error::new(e.kind(), format!("pidfd_open({pid}): {e}")));
+                    break;
+                }
+            }
+        }
+        let members: HashSet<u32> = self.members()?.into_iter().collect();
+        for (pid, pidfd) in pidfds.iter().filter(|(pid, _)| members.contains(pid)) {
+            match pidfd_send_signal(pidfd.as_fd(), nix::libc::SIGKILL) {
+                Err(e) if !is_gone(&e) => {
+                    let error = io::Error::new(e.kind(), format!("cannot kill process {pid}: {e}"));
+                    result = result.and(Err(error));
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
+    /// PIDs of the processes in the group and in the groups below it.
+    fn members(&self) -> io::Result<Vec<u32>> {
+        let mut pids = Vec::new();
+        collect_procs(&self.path, &mut pids)?;
+        Ok(pids)
     }
 
     /// Waits until `cgroup.events` says `populated 0`; `false` on timeout.
@@ -601,19 +752,145 @@ mod tests {
     #[test]
     fn kill_writes_one() {
         let tmp = tempfile::tempdir().unwrap();
-        let g = JobCgroup::create(
-            tmp.path(),
-            "abc",
-            &[0],
-            None,
-            Controllers {
-                cpuset: false,
-                memory: false,
-            },
-        )
-        .unwrap();
+        let g = plain_group(tmp.path());
+        fs::write(tmp.path().join("job-abc/cgroup.kill"), "").unwrap();
         g.kill().unwrap();
         assert_eq!(read(&tmp.path().join("job-abc/cgroup.kill")), "1");
+    }
+
+    /// A group without controllers in an ordinary directory.
+    fn plain_group(root: &Path) -> JobCgroup {
+        let none = Controllers {
+            cpuset: false,
+            memory: false,
+        };
+        JobCgroup::create(root, "abc", &[0], None, none).unwrap()
+    }
+
+    /// A process that only ends when it is killed.
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap()
+    }
+
+    /// The number of the signal that ended `child`.
+    fn end_signal(mut child: std::process::Child) -> Option<i32> {
+        std::os::unix::process::ExitStatusExt::signal(&child.wait().unwrap())
+    }
+
+    #[test]
+    fn kill_without_cgroup_kill_signals_each_member_of_the_frozen_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = plain_group(tmp.path());
+        let dir = tmp.path().join("job-abc");
+        fs::create_dir(dir.join("nested")).unwrap();
+        let (own, nested) = (sleeper(), sleeper());
+        fs::write(dir.join("cgroup.procs"), format!("{}\n", own.id())).unwrap();
+        fs::write(
+            dir.join("nested/cgroup.procs"),
+            format!("{}\n", nested.id()),
+        )
+        .unwrap();
+        fs::write(dir.join("cgroup.freeze"), "0").unwrap();
+
+        g.kill().unwrap();
+
+        assert_eq!(end_signal(own), Some(nix::libc::SIGKILL));
+        assert_eq!(end_signal(nested), Some(nix::libc::SIGKILL));
+        assert_eq!(read(&dir.join("cgroup.freeze")), "0");
+        assert!(!dir.join("cgroup.kill").exists());
+    }
+
+    #[test]
+    fn kill_without_cgroup_kill_works_unfrozen_and_passes_over_the_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = plain_group(tmp.path());
+        let dir = tmp.path().join("job-abc");
+        let mut gone = sleeper();
+        let gone_pid = gone.id();
+        gone.kill().unwrap();
+        gone.wait().unwrap();
+        let member = sleeper();
+        // 0 stands for a process of another PID namespace.
+        let procs = format!("0\n{gone_pid}\n{}\n", member.id());
+        fs::write(dir.join("cgroup.procs"), procs).unwrap();
+
+        g.kill().unwrap();
+
+        assert_eq!(end_signal(member), Some(nix::libc::SIGKILL));
+        assert!(!dir.join("cgroup.freeze").exists());
+    }
+
+    #[test]
+    fn kill_spares_a_process_that_is_no_longer_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = plain_group(tmp.path());
+        let procs = tmp.path().join("job-abc/cgroup.procs");
+        let mut bystander = sleeper();
+        fs::write(&procs, "").unwrap();
+
+        // Listed when first read, not listed once its pidfd is open.
+        g.signal_batch(&[bystander.id()]).unwrap();
+
+        assert!(bystander.try_wait().unwrap().is_none());
+        fs::write(&procs, format!("{}\n", bystander.id())).unwrap();
+        g.signal_batch(&[bystander.id()]).unwrap();
+        assert_eq!(end_signal(bystander), Some(nix::libc::SIGKILL));
+    }
+
+    #[test]
+    fn kill_without_cgroup_kill_reports_what_it_cannot_do() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = plain_group(tmp.path());
+        let dir = tmp.path().join("job-abc");
+        // No `cgroup.procs`: the group cannot be searched.
+        let error = g.kill().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(error.to_string().contains("cgroup.procs"), "{error}");
+
+        fs::write(dir.join("cgroup.procs"), "12x\n").unwrap();
+        let error = g.kill().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+
+        // PID 1 is not this user's to kill; the member listed after it is killed all the same.
+        if !nix::unistd::geteuid().is_root() {
+            let member = sleeper();
+            fs::write(dir.join("cgroup.procs"), format!("1\n{}\n", member.id())).unwrap();
+            let error = g.kill().unwrap_err().to_string();
+            assert!(error.contains("cannot kill process 1"), "{error}");
+            assert_eq!(end_signal(member), Some(nix::libc::SIGKILL));
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(g.kill().unwrap_err().kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn find_v2_looks_at_the_base_and_at_unified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        assert_eq!(find_v2(base), None);
+        assert_eq!(find_v2(&base.join("missing")), None);
+
+        // systemd's hybrid setup: cgroup v2 without controllers next to the v1 hierarchies.
+        fs::create_dir_all(base.join("unified")).unwrap();
+        fs::create_dir_all(base.join("memory")).unwrap();
+        fs::write(base.join("unified/cgroup.controllers"), "\n").unwrap();
+        let hybrid = find_v2(base).unwrap();
+        assert_eq!(hybrid.mount, base.join("unified"));
+        assert_eq!(hybrid.controllers, parse_controllers(""));
+
+        // Only cgroup v2.
+        fs::write(
+            base.join("cgroup.controllers"),
+            "cpuset cpu io memory pids\n",
+        )
+        .unwrap();
+        let unified = find_v2(base).unwrap();
+        assert_eq!(unified.mount, base);
+        assert_eq!(unified.controllers, BOTH);
     }
 
     #[test]

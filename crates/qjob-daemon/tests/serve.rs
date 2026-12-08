@@ -828,6 +828,20 @@ fn holder_target_points_into_holder() {
 }
 
 #[test]
+fn holder_target_follows_the_mount_of_a_hybrid_host() {
+    // As on systemd's hybrid setup: the v1 hierarchies, then the cgroup v2 one, mounted aside.
+    let own = "11:memory:/system.slice/qjob-jobs.service\n\
+               1:name=systemd:/system.slice/qjob-jobs.service\n\
+               0::/system.slice/qjob-jobs.service\n";
+    assert_eq!(
+        holder_target(own, Path::new("/sys/fs/cgroup/unified")),
+        Ok(Some(PathBuf::from(
+            "/sys/fs/cgroup/unified/system.slice/qjob-jobs.service/holder/cgroup.procs"
+        )))
+    );
+}
+
+#[test]
 fn holder_target_needs_a_unified_cgroup_below_the_root() {
     let mount = Path::new("/sys/fs/cgroup");
     assert_eq!(holder_target("0::/\n", mount), Ok(None));

@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use qjob_supervisor::cgroup::{Hierarchy, SYS_FS_CGROUP, find_v2};
 
 use super::super::{Failure, Outcome, println_styled};
 use crate::cli::InstallArgs;
 use crate::style;
 use crate::units::{
-    DAEMON_UNIT, JOBS_UNIT, LEGACY_UNITS, LOGIND_CONFIG, LOGIND_DROPIN, daemon_unit, jobs_unit,
+    DAEMON_UNIT, JOBS_UNIT, LEGACY_UNITS, LOGIND_CONFIG, LOGIND_DROPIN, daemon_unit, job_cgroup,
+    jobs_unit,
 };
 
 /// What the commands need from the host; the real one runs `systemctl`.
@@ -25,6 +27,8 @@ pub trait System {
     fn systemctl(&mut self, args: &[&str]) -> io::Result<bool>;
     /// Whether the process runs as root.
     fn is_root(&self) -> bool;
+    /// The host's cgroup v2 hierarchy, in which systemd keeps its units; `None` without one.
+    fn cgroup_v2(&self) -> Option<Hierarchy>;
 }
 
 /// The real host.
@@ -38,6 +42,10 @@ impl System for SystemctlHost {
 
     fn is_root(&self) -> bool {
         nix::unistd::geteuid().is_root()
+    }
+
+    fn cgroup_v2(&self) -> Option<Hierarchy> {
+        find_v2(Path::new(SYS_FS_CGROUP))
     }
 }
 
@@ -155,12 +163,37 @@ fn absolute(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))
 }
 
+/// What jobs go without on a host whose cgroup v2 hierarchy lacks controllers; `None` when it
+/// has those that qjob uses.
+fn missing_controllers(v2: &Hierarchy) -> Option<String> {
+    let mount = v2.mount.display();
+    let without = match (v2.controllers.memory, v2.controllers.cpuset) {
+        (true, true) => return None,
+        (false, true) => "the memory controller: jobs run without memory limits",
+        (true, false) => {
+            "the cpuset controller: jobs are pinned to their CPUs by CPU affinity only"
+        }
+        (false, false) => {
+            "the memory and cpuset controllers: jobs run without memory limits and are pinned \
+             to their CPUs by CPU affinity only"
+        }
+    };
+    Some(format!(
+        "the cgroup v2 hierarchy at {mount} does not offer {without}. qjob does not use cgroup \
+         v1, which holds them on this host (see \"Hosts with cgroup v1\" in \
+         docs/installation.md)."
+    ))
+}
+
 /// Installs the units and enables the daemon.
+///
+/// The daemon is given the cgroup of the jobs unit in the host's cgroup v2 hierarchy, wherever
+/// that is mounted; controllers that the hierarchy lacks are named in a warning.
 ///
 /// # Errors
 ///
-/// When not root, when units of the Python version exist, or when a file or `systemctl` step
-/// fails. The first two leave nothing behind.
+/// When not root, when units of the Python version exist, when the host has no cgroup v2
+/// hierarchy, or when a file or `systemctl` step fails. The first three leave nothing behind.
 pub fn install(sys: &mut dyn System, dirs: &Dirs, opts: &InstallOpts) -> Result<()> {
     require_root(sys, "install")?;
     for legacy in LEGACY_UNITS {
@@ -171,6 +204,13 @@ pub fn install(sys: &mut dyn System, dirs: &Dirs, opts: &InstallOpts) -> Result<
             );
         }
     }
+    let Some(v2) = sys.cgroup_v2() else {
+        bail!(
+            "This host has no cgroup v2 hierarchy at {SYS_FS_CGROUP} or \
+             {SYS_FS_CGROUP}/unified. qjob runs its jobs in one."
+        );
+    };
+    let job_cgroup = job_cgroup(&v2.mount);
     let args = &opts.args;
     let exe = utf8(&opts.exe)?;
     let env_file = opts.env_file.as_deref().map(absolute).transpose()?;
@@ -185,7 +225,12 @@ pub fn install(sys: &mut dyn System, dirs: &Dirs, opts: &InstallOpts) -> Result<
         (JOBS_UNIT, jobs_unit(Path::new(exe))),
         (
             DAEMON_UNIT,
-            daemon_unit(Path::new(exe), env_file.as_deref(), &daemon_args),
+            daemon_unit(
+                Path::new(exe),
+                env_file.as_deref(),
+                &job_cgroup,
+                &daemon_args,
+            ),
         ),
     ];
     for (name, content) in units {
@@ -230,6 +275,9 @@ pub fn install(sys: &mut dyn System, dirs: &Dirs, opts: &InstallOpts) -> Result<
                  systemd-logind` failed; run it yourself.",
             );
         }
+    }
+    if let Some(missing) = missing_controllers(&v2) {
+        style::warning(missing);
     }
     must(sys, &["enable", DAEMON_UNIT])?;
     say(format_args!(
@@ -401,6 +449,8 @@ pub fn down_command(kill_jobs: bool) -> Outcome {
 mod tests {
     use std::collections::BTreeSet;
 
+    use qjob_supervisor::cgroup::Controllers;
+
     use super::*;
     use crate::units::LOGIND_CONFIG;
 
@@ -410,16 +460,26 @@ mod tests {
         active: BTreeSet<&'static str>,
         failing: BTreeSet<&'static str>,
         calls: Vec<String>,
+        cgroup: Option<Hierarchy>,
     }
 
     impl Fake {
+        /// Root on a host with only cgroup v2.
         fn root() -> Self {
             Self {
                 root: true,
                 active: BTreeSet::new(),
                 failing: BTreeSet::new(),
                 calls: Vec::new(),
+                cgroup: Some(hierarchy("/sys/fs/cgroup", true, true)),
             }
+        }
+    }
+
+    fn hierarchy(mount: &str, cpuset: bool, memory: bool) -> Hierarchy {
+        Hierarchy {
+            mount: mount.into(),
+            controllers: Controllers { cpuset, memory },
         }
     }
 
@@ -435,6 +495,10 @@ mod tests {
 
         fn is_root(&self) -> bool {
             self.root
+        }
+
+        fn cgroup_v2(&self) -> Option<Hierarchy> {
+            self.cgroup.clone()
         }
     }
 
@@ -562,6 +626,62 @@ mod tests {
         assert!(error.to_string().contains("must be run as root"), "{error}");
         assert_eq!(sys.calls, Vec::<String>::new());
         assert_eq!(tree(tmp.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn install_points_the_daemon_at_the_hybrid_cgroup_v2_mount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs(tmp.path());
+        let mut sys = Fake::root();
+        sys.cgroup = Some(hierarchy("/sys/fs/cgroup/unified", false, false));
+        install(&mut sys, &dirs, &opts(true)).unwrap();
+        let daemon = fs::read_to_string(dirs.units.join(DAEMON_UNIT)).unwrap();
+        assert!(
+            daemon.contains(
+                "admin daemon --job-cgroup \
+                 /sys/fs/cgroup/unified/system.slice/qjob-jobs.service --host 127.0.0.1 "
+            ),
+            "{daemon}"
+        );
+        assert_eq!(sys.calls, ["daemon-reload", "enable qjob.service"]);
+    }
+
+    #[test]
+    fn install_refuses_a_host_without_cgroup_v2_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sys = Fake::root();
+        sys.cgroup = None;
+        let error = install(&mut sys, &dirs(tmp.path()), &opts(false)).unwrap_err();
+        assert!(
+            error.to_string().contains("no cgroup v2 hierarchy"),
+            "{error}"
+        );
+        assert_eq!(sys.calls, Vec::<String>::new());
+        assert_eq!(tree(tmp.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn missing_controllers_are_named_with_what_jobs_go_without() {
+        let notice =
+            |cpuset, memory| missing_controllers(&hierarchy("/cg/unified", cpuset, memory));
+        assert_eq!(notice(true, true), None);
+        let both = notice(false, false).unwrap();
+        assert!(both.starts_with("the cgroup v2 hierarchy at /cg/unified does not offer the memory and cpuset controllers: "), "{both}");
+        assert!(
+            both.contains("without memory limits and are pinned"),
+            "{both}"
+        );
+        let memory = notice(true, false).unwrap();
+        assert!(
+            memory.contains("the memory controller: jobs run without memory limits. "),
+            "{memory}"
+        );
+        let cpuset = notice(false, true).unwrap();
+        assert!(
+            cpuset.contains("the cpuset controller: jobs are pinned"),
+            "{cpuset}"
+        );
+        assert!(!cpuset.contains("memory"), "{cpuset}");
     }
 
     #[test]

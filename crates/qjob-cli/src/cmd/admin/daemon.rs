@@ -227,7 +227,8 @@ mod tests {
 
     #[test]
     fn stopping_ends_well_before_systemd_kills_the_daemon() {
-        let unit = crate::units::daemon_unit(std::path::Path::new("/q"), None, &[]);
+        let path = std::path::Path::new("/q");
+        let unit = crate::units::daemon_unit(path, None, path, &[]);
         let limit: u64 = unit
             .lines()
             .find_map(|line| line.strip_prefix("TimeoutStopSec="))

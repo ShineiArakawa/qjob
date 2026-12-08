@@ -9,11 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use nix::sys::signal::{SigSet, Signal};
-use qjob_supervisor::cgroup::HOLDER_GROUP;
+use qjob_supervisor::cgroup::{HOLDER_GROUP, SYS_FS_CGROUP, find_v2};
 use sd_notify::NotifyState;
-
-/// Where cgroup v2 is mounted.
-const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
 
 /// Body of `qjob internal hold`: moves itself into `holder/`, sends `READY=1` and waits for
 /// SIGTERM or SIGINT, then exits 0.
@@ -40,7 +37,10 @@ fn hold_until_signal() -> Result<Signal, String> {
         .map_err(|error| format!("cannot block SIGTERM and SIGINT: {error}"))?;
     let own = fs::read_to_string("/proc/self/cgroup")
         .map_err(|error| format!("cannot read /proc/self/cgroup: {error}"))?;
-    if let Some(procs) = holder_target(&own, Path::new(CGROUP_MOUNT))? {
+    // Not at a fixed place: systemd's hybrid setup mounts cgroup v2 one directory further down.
+    if let Some(v2) = find_v2(Path::new(SYS_FS_CGROUP))
+        && let Some(procs) = holder_target(&own, &v2.mount)?
+    {
         move_into(&procs)
             .map_err(|error| format!("cannot move into {}: {error}", procs.display()))?;
     }

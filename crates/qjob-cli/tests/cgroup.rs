@@ -20,7 +20,7 @@ use qjob_api::job::JobSubmitRequest;
 use qjob_api::resource::ResourceUpdateRequest;
 use qjob_core::job::{FailReason, JobStatus};
 use qjob_daemon::auth::generate_token;
-use qjob_supervisor::cgroup::format_cpu_list;
+use qjob_supervisor::cgroup::{SYS_FS_CGROUP, find_v2, format_cpu_list};
 use sqlx::PgPool;
 
 /// The run's tag, from `QJOB_TEST_CGROUP`.
@@ -68,8 +68,31 @@ impl JobsUnit {
         assert!(status.success(), "systemd-run: {status}");
         let group = unit.show("ControlGroup");
         assert!(group.starts_with('/'), "{name} has no cgroup: {group:?}");
-        unit.cgroup = Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
+        let v2 = find_v2(Path::new(SYS_FS_CGROUP)).expect("the host has no cgroup v2 hierarchy");
+        unit.cgroup = v2.mount.join(group.trim_start_matches('/'));
         unit
+    }
+
+    /// Whether the unit's cgroup has `controller`. systemd's hybrid setup leaves cgroup v2
+    /// without controllers.
+    fn has(&self, controller: &str) -> bool {
+        fs::read_to_string(self.cgroup.join("cgroup.controllers"))
+            .unwrap()
+            .split_whitespace()
+            .any(|name| name == controller)
+    }
+
+    /// Whether the unit's cgroup has the memory controller; says so when it has not, for a
+    /// test that cannot run without it.
+    fn limits_memory(&self) -> bool {
+        let has = self.has("memory");
+        if !has {
+            eprintln!(
+                "skipped: {} has no memory controller",
+                self.cgroup.display()
+            );
+        }
+        has
     }
 
     fn service(&self) -> String {
@@ -125,25 +148,27 @@ fn procs(path: &Path) -> Vec<u32> {
         .collect()
 }
 
-/// A daemon on the unit's cgroup with memory limits on.
+/// A daemon on the unit's cgroup, with memory limits on where the cgroup can enforce them.
 async fn daemon(pool: &PgPool, unit: &JobsUnit) -> TestDaemon {
     let cgroup = unit.cgroup.to_str().unwrap();
     let daemon = TestDaemon::start_with(pool, &["--job-cgroup", cgroup], None).await;
-    daemon
-        .set_resources(&ResourceUpdateRequest {
-            enforce_mem: Some(true),
-            ..ResourceUpdateRequest::default()
-        })
-        .await;
-    assert!(daemon.client().resources().await.unwrap().mem_enforced);
-    let delegated = fs::read_to_string(unit.cgroup.join("cgroup.controllers")).unwrap();
-    let has_cpuset = delegated.split_whitespace().any(|name| name == "cpuset");
+    let has_memory = unit.has("memory");
+    if has_memory {
+        daemon
+            .set_resources(&ResourceUpdateRequest {
+                enforce_mem: Some(true),
+                ..ResourceUpdateRequest::default()
+            })
+            .await;
+    }
+    let resources = daemon.client().resources().await.unwrap();
+    assert_eq!(resources.mem_enforced, has_memory, "{resources:?}");
     let warning = format!(
         "the cpuset controller is not available in {cgroup}: CPU sets cannot be enforced by \
          the cgroup; jobs are only pinned by CPU affinity"
     );
     let warned = daemon.daemon_log().contains(&warning);
-    assert_eq!(warned, !has_cpuset, "{delegated}{}", daemon.log_tail());
+    assert_eq!(warned, !unit.has("cpuset"), "{}", daemon.log_tail());
     daemon
 }
 
@@ -160,6 +185,9 @@ fn holder_moves_into_subgroup() {
 #[ignore = "run scripts/test-cgroup.sh"]
 async fn memory_limit_kills_the_job(pool: PgPool) {
     let unit = JobsUnit::start(&run_tag());
+    if !unit.limits_memory() {
+        return;
+    }
     let daemon = daemon(&pool, &unit).await;
     // The sleep and the shell would outlive the OOM kill of python without `memory.oom.group`.
     let hog = "sleep 30 & echo $! > hog-sleep.pid
@@ -189,6 +217,9 @@ wait";
 #[ignore = "run scripts/test-cgroup.sh"]
 async fn peak_memory_is_recorded(pool: PgPool) {
     let unit = JobsUnit::start(&run_tag());
+    if !unit.limits_memory() {
+        return;
+    }
     let daemon = daemon(&pool, &unit).await;
     let script = "python3 -c 'x = bytearray(100 << 20); import time; time.sleep(8)'";
     let job = daemon.submit(script, &["--mem", "512M"]).await;
@@ -201,6 +232,9 @@ async fn peak_memory_is_recorded(pool: PgPool) {
 #[ignore = "run scripts/test-cgroup.sh"]
 async fn page_cache_does_not_inflate_the_peak(pool: PgPool) {
     let unit = JobsUnit::start(&run_tag());
+    if !unit.limits_memory() {
+        return;
+    }
     let daemon = daemon(&pool, &unit).await;
     // Writes 1 GiB around the page cache (O_DIRECT, on the work directory's disk file system),
     // so no one has it cached, and reads it back: the cache this fills is charged to the job.
@@ -254,18 +288,62 @@ exit 0"#;
 
 #[sqlx::test(migrations = false)]
 #[ignore = "run scripts/test-cgroup.sh"]
+async fn a_job_that_keeps_forking_is_killed_whole(pool: PgPool) {
+    let unit = JobsUnit::start(&run_tag());
+    let daemon = daemon(&pool, &unit).await;
+    // Ignores SIGTERM, as do its children, and keeps starting processes that leave its process
+    // group: nothing but killing the cgroup ends it, and that while new processes appear.
+    let script = r"
+trap '' TERM
+while :; do
+    setsid sleep 300 &
+    sleep 0.01
+done";
+    let job = daemon.submit(script, &[]).await;
+    daemon.wait_status(&job.id, JobStatus::Running, WAIT).await;
+    daemon.supervisor_record(&job.id);
+    let members = unit.job_file(&job.id, "cgroup.procs");
+    daemon
+        .wait_for("the job to start many processes", WAIT, || {
+            procs(&members).len() > 30
+        })
+        .await;
+    let before = procs(&members);
+    daemon.client().cancel(&job.id).await.unwrap();
+    daemon
+        .wait_status(&job.id, JobStatus::Cancelled, WAIT)
+        .await;
+    assert!(!unit.cgroup.join(format!("job-{}", job.id)).exists());
+    for pid in before {
+        assert_ne!(cmdline(&pid.to_string()), b"sleep\x00300\x00", "{pid}");
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "run scripts/test-cgroup.sh"]
 async fn limits_survive_daemon_restart(pool: PgPool) {
     let unit = JobsUnit::start(&run_tag());
     let mut daemon = daemon(&pool, &unit).await;
     let job = daemon.submit("sleep 30", &[]).await;
     daemon.wait_status(&job.id, JobStatus::Running, WAIT).await;
-    daemon.supervisor_record(&job.id);
+    let record = daemon.supervisor_record(&job.id);
+    let members = unit.job_file(&job.id, "cgroup.procs");
+    let before = procs(&members);
+    assert!(before.contains(&record.job_pid.unwrap()), "{before:?}");
+    // Where the cgroup has the memory controller, the limit must stay as well.
     let limit = unit.job_file(&job.id, "memory.max");
-    let before = fs::read_to_string(&limit).unwrap();
-    assert_eq!(before.trim(), (1_u64 << 30).to_string());
+    let limit_before = unit
+        .has("memory")
+        .then(|| fs::read_to_string(&limit).unwrap());
+    if let Some(limit) = &limit_before {
+        assert_eq!(limit.trim(), (1_u64 << 30).to_string());
+    }
     daemon.restart().await;
     daemon.wait_status(&job.id, JobStatus::Running, WAIT).await;
-    assert_eq!(fs::read_to_string(&limit).unwrap(), before);
+    assert_eq!(procs(&members), before);
+    if let Some(before) = &limit_before {
+        assert_eq!(&fs::read_to_string(&limit).unwrap(), before);
+    }
     daemon.client().cancel(&job.id).await.unwrap();
     daemon
         .wait_status(&job.id, JobStatus::Cancelled, WAIT)

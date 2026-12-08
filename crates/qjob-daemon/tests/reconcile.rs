@@ -144,22 +144,24 @@ fn cgroup_root(tmp: &Path) -> PathBuf {
     tmp.join("cgroup")
 }
 
-/// Creates `job-<id>` under the stand-in cgroup root with the given `cgroup.events`.
+/// Creates `job-<id>` under the stand-in cgroup root with the given `cgroup.events` and with
+/// the `cgroup.kill` of Linux 5.14 and later.
 fn job_group(tmp: &Path, id: &JobId, events: &str) -> PathBuf {
     let group = cgroup_root(tmp).join(format!("job-{id}"));
     fs::create_dir(&group).unwrap();
     fs::write(group.join("cgroup.events"), events).unwrap();
+    fs::write(group.join("cgroup.kill"), "").unwrap();
     group
 }
 
 /// Whether `cgroup.kill` of `group` was written.
 fn killed(group: &Path) -> bool {
-    match fs::read_to_string(group.join("cgroup.kill")) {
+    match fs::read_to_string(group.join("cgroup.kill")).as_deref() {
+        Ok("") | Err(_) => false,
         Ok(text) => {
             assert_eq!(text, "1");
             true
         }
-        Err(_) => false,
     }
 }
 
