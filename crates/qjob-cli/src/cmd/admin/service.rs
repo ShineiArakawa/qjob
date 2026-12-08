@@ -185,6 +185,18 @@ fn missing_controllers(v2: &Hierarchy) -> Option<String> {
     ))
 }
 
+/// Makes systemd-logind read its configuration again; `false` when it could not be told to.
+///
+/// Its unit can be reloaded from systemd 253 on. An older systemd-logind reads its
+/// configuration again on SIGHUP all the same, which is what a reload sends.
+fn reload_logind(sys: &mut dyn System) -> bool {
+    sys.systemctl(&["reload", "systemd-logind"]).ok() == Some(true)
+        || sys
+            .systemctl(&["kill", "--kill-who=main", "--signal=HUP", "systemd-logind"])
+            .ok()
+            == Some(true)
+}
+
 /// Installs the units and enables the daemon.
 ///
 /// The daemon is given the cgroup of the jobs unit in the host's cgroup v2 hierarchy, wherever
@@ -263,7 +275,7 @@ pub fn install(sys: &mut dyn System, dirs: &Dirs, opts: &InstallOpts) -> Result<
         style::success("Reloaded")
     ))?;
     if logind {
-        if sys.systemctl(&["reload", "systemd-logind"]).ok() == Some(true) {
+        if reload_logind(sys) {
             say(format_args!(
                 "{} the logind configuration (RemoveIPC=no) so that logging out does \
                  not remove the files of jobs; systemd-logind was reloaded.",
@@ -271,8 +283,9 @@ pub fn install(sys: &mut dyn System, dirs: &Dirs, opts: &InstallOpts) -> Result<
             ))?;
         } else {
             style::warning(
-                "the logind configuration was written, but `systemctl reload \
-                 systemd-logind` failed; run it yourself.",
+                "the logind configuration was written, but systemd-logind could not be \
+                 told to read it (`systemctl reload systemd-logind`, or SIGHUP before \
+                 systemd 253); it takes effect when systemd-logind next starts.",
             );
         }
     }
@@ -359,7 +372,7 @@ fn uninstall_with(
     }
     must(sys, &["daemon-reload"])?;
     if logind_removed {
-        let _ = sys.systemctl(&["reload", "systemd-logind"]);
+        reload_logind(sys);
     }
     say(format_args!("Services {}.", style::success("uninstalled")))?;
     Ok(())
@@ -453,6 +466,9 @@ mod tests {
 
     use super::*;
     use crate::units::LOGIND_CONFIG;
+
+    const RELOAD: &str = "reload systemd-logind";
+    const HUP: &str = "kill --kill-who=main --signal=HUP systemd-logind";
 
     /// Records the calls and answers as told; never runs anything.
     struct Fake {
@@ -682,6 +698,30 @@ mod tests {
             "{cpuset}"
         );
         assert!(!cpuset.contains("memory"), "{cpuset}");
+    }
+
+    #[test]
+    fn logind_gets_sighup_where_its_unit_cannot_be_reloaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs(tmp.path());
+        let mut sys = Fake::root();
+        sys.failing.insert(RELOAD);
+        install(&mut sys, &dirs, &opts(false)).unwrap();
+        assert_eq!(
+            sys.calls,
+            ["daemon-reload", RELOAD, HUP, "enable qjob.service"]
+        );
+
+        // Neither works: the install goes on.
+        let mut sys = Fake::root();
+        sys.failing.extend([RELOAD, HUP]);
+        install(&mut sys, &dirs, &opts(false)).unwrap();
+        assert_eq!(sys.calls.last().unwrap(), "enable qjob.service");
+
+        let mut sys = Fake::root();
+        sys.failing.insert(RELOAD);
+        uninstall_with(&mut sys, &dirs, true, &mut |_| panic!()).unwrap();
+        assert_eq!(sys.calls[sys.calls.len() - 2..], [RELOAD, HUP]);
     }
 
     #[test]
