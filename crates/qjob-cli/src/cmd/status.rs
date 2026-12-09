@@ -5,10 +5,10 @@ use jiff::{SignedDuration, Timestamp};
 use qjob_api::job::JobListQuery;
 use qjob_core::units::py_repr;
 
-use super::{Failure, Outcome, api_message, block_on, client, println_out};
+use super::{Failure, Outcome, api_message, block_on, client, println_out, println_styled};
 use crate::cli::{DEFAULT_STATUS_LIMIT, MAX_STATUS_LIMIT, StatusArgs};
 use crate::env::Env;
-use crate::table::{job_detail, job_table};
+use crate::table::{Screen, job_detail, job_table};
 use crate::timearg::{Yearless, parse_time};
 
 /// Job states that `--state` accepts.
@@ -39,7 +39,7 @@ pub fn run(args: &StatusArgs, env: &Env) -> Outcome {
     if let Some(id) = &args.job_id {
         let job = block_on(client.job(id))?.map_err(Failure::msg)?;
         let job = job.ok_or_else(|| Failure::Message(format!("Job {} not found.", py_repr(id))))?;
-        return println_out(&job_detail(&job));
+        return println_styled(job_detail(&job, &Screen::detect()));
     }
 
     // Without a named user, the daemon lists the jobs of the token's owner.
@@ -71,7 +71,7 @@ pub fn run(args: &StatusArgs, env: &Env) -> Outcome {
     if jobs.is_empty() {
         return println_out("No jobs found.");
     }
-    println_out(&job_table(&jobs, true))?;
+    println_styled(job_table(&jobs, true, &Screen::detect()))?;
     if truncated {
         println_out("...")?;
     }

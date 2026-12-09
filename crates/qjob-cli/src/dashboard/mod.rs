@@ -17,6 +17,7 @@ use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use qjob_api::job::{JobListQuery, JobResponse};
 use qjob_api::reservation::ReservationResponse;
 use qjob_api::resource::ResourceResponse;
@@ -110,6 +111,7 @@ async fn event_loop(
         reservations: Vec::new(),
         error: None,
         now: Timestamp::now(),
+        tz: TimeZone::system(),
     };
     let mut fetch: Option<Fetch<'_>> = None;
     let mut next_fetch = Instant::now();

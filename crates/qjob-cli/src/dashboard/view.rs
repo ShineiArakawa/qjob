@@ -49,6 +49,8 @@ pub struct DashData {
     pub error: Option<String>,
     /// The time the frame is drawn at.
     pub now: Timestamp,
+    /// The zone the times are shown in, with its daylight-saving rules.
+    pub tz: TimeZone,
 }
 
 /// Longest queue shown.
@@ -105,11 +107,14 @@ pub fn draw(frame: &mut Frame<'_>, data: &DashData, refresh: Duration) {
     );
     frame.render_widget(stats_panel(&data.counts), stats);
     if !data.reservations.is_empty() {
-        frame.render_widget(reservations_panel(&data.reservations), reservations);
+        frame.render_widget(
+            reservations_panel(&data.reservations, &data.tz),
+            reservations,
+        );
     }
     frame.render_widget(running_panel(&running_jobs, data), running);
     frame.render_widget(queued_panel(&queued_jobs, data), queued);
-    frame.render_widget(recent_panel(&recent_jobs), recent);
+    frame.render_widget(recent_panel(&recent_jobs, &data.tz), recent);
     frame.render_widget(
         Line::styled(
             format!(
@@ -178,9 +183,9 @@ pub fn elapsed(start: Option<Timestamp>, end: Option<Timestamp>, now: Timestamp)
     )
 }
 
-/// `2025-06-01 12:00:00` in UTC.
-fn utc_time(time: Timestamp) -> String {
-    let dt = TimeZone::UTC.to_datetime(time);
+/// `2025-06-01 21:00:00`: `time` in `tz`, without the offset.
+fn local_time(time: Timestamp, tz: &TimeZone) -> String {
+    let dt = tz.to_datetime(time);
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         dt.year(),
@@ -190,6 +195,21 @@ fn utc_time(time: Timestamp) -> String {
         dt.minute(),
         dt.second()
     )
+}
+
+/// The name of the zone's offset at `time`, such as `JST`, or `EDT` in summer and `EST` in
+/// winter; the offset, such as `+09:00`, where the zone has no name for it.
+fn zone_name(time: Timestamp, tz: &TimeZone) -> String {
+    let info = tz.to_offset_info(time);
+    let name = info.abbreviation();
+    if name.is_empty() || name.starts_with(['+', '-']) {
+        let seconds = info.offset().seconds();
+        let sign = if seconds < 0 { '-' } else { '+' };
+        let seconds = seconds.unsigned_abs();
+        format!("{sign}{:02}:{:02}", seconds / 3600, seconds % 3600 / 60)
+    } else {
+        name.to_owned()
+    }
 }
 
 fn panel(title: impl Into<Line<'static>>) -> Block<'static> {
@@ -206,7 +226,11 @@ fn header_panel(data: &DashData) -> Paragraph<'static> {
             Span::styled("  qjob", Style::new().bold().cyan()),
             Span::raw("  Job Scheduler Dashboard    "),
             Span::styled(
-                format!("{} UTC", utc_time(data.now).replacen(' ', "  ", 1)),
+                format!(
+                    "{} {}",
+                    local_time(data.now, &data.tz).replacen(' ', "  ", 1),
+                    zone_name(data.now, &data.tz)
+                ),
                 Modifier::DIM,
             ),
         ]),
@@ -446,7 +470,7 @@ fn queued_panel(jobs: &[&JobResponse], data: &DashData) -> impl Widget {
 
 /// Each reservation with its members, state, GPUs, end and, while pending, when it should be
 /// ready.
-fn reservations_panel(reservations: &[ReservationResponse]) -> impl Widget {
+fn reservations_panel(reservations: &[ReservationResponse], tz: &TimeZone) -> impl Widget {
     const HEADER: [&str; 6] = ["Name", "Members", "State", "GPUs", "Until", "Ready by"];
     let listed = &reservations[..reservations.len().min(MAX_RESERVATION_ROWS)];
     let cells: Vec<[String; 6]> = listed
@@ -455,7 +479,7 @@ fn reservations_panel(reservations: &[ReservationResponse]) -> impl Widget {
             let ready = match r.status {
                 ReservationStatus::Pending => r
                     .ready_by
-                    .map_or_else(|| "no estimate".to_owned(), upper_bound_minute),
+                    .map_or_else(|| "no estimate".to_owned(), |t| upper_bound_minute(t, tz)),
                 ReservationStatus::Active => String::new(),
             };
             [
@@ -463,7 +487,7 @@ fn reservations_panel(reservations: &[ReservationResponse]) -> impl Widget {
                 members(r),
                 status_name(r.status).to_owned(),
                 id_ranges(&r.gpu_ids),
-                until(r, format_minute),
+                until(r, |t| format_minute(t, tz)),
                 ready,
             ]
         })
@@ -505,7 +529,7 @@ fn reservations_panel(reservations: &[ReservationResponse]) -> impl Widget {
     table.block(panel(Line::styled(title, Style::new().bold().magenta())))
 }
 
-fn recent_panel(jobs: &[&JobResponse]) -> impl Widget {
+fn recent_panel(jobs: &[&JobResponse], tz: &TimeZone) -> impl Widget {
     let rows = jobs
         .iter()
         .map(|j| {
@@ -523,7 +547,10 @@ fn recent_panel(jobs: &[&JobResponse]) -> impl Widget {
                     j.exit_code
                         .map_or_else(|| DASH.to_owned(), |c| c.to_string()),
                 ),
-                Cell::from(j.finished_at.map_or_else(|| DASH.to_owned(), utc_time)),
+                Cell::from(
+                    j.finished_at
+                        .map_or_else(|| DASH.to_owned(), |t| local_time(t, tz)),
+                ),
             ])
         })
         .collect();
@@ -554,6 +581,25 @@ mod tests {
 
     fn now() -> Timestamp {
         ts("2025-06-01T12:00:00Z")
+    }
+
+    #[test]
+    fn times_are_local_and_name_their_zone() {
+        let new_york = TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        let winter = ts("2025-01-15T12:00:00Z");
+        assert_eq!(local_time(now(), &new_york), "2025-06-01 08:00:00");
+        assert_eq!(zone_name(now(), &new_york), "EDT");
+        assert_eq!(local_time(winter, &new_york), "2025-01-15 07:00:00");
+        assert_eq!(zone_name(winter, &new_york), "EST");
+        assert_eq!(zone_name(now(), &TimeZone::UTC), "UTC");
+        // A zone without a name for its offset shows the offset.
+        let fixed = TimeZone::fixed(jiff::tz::offset(9));
+        assert_eq!(zone_name(now(), &fixed), "+09:00");
+
+        let mut d = data(None, vec![]);
+        d.tz = TimeZone::posix("JST-9").unwrap();
+        let text = render_sized(&d, 120, 40);
+        assert!(text.contains("2025-06-01  21:00:00 JST"), "{text}");
     }
 
     /// A queued job of alice; `patch` overrides fields of the JSON.
@@ -616,6 +662,7 @@ mod tests {
             reservations: vec![],
             error: None,
             now: now(),
+            tz: TimeZone::UTC,
         }
     }
 

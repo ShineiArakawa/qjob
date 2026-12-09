@@ -2,8 +2,10 @@
 source: crates/qjob-cli/src/table.rs
 expression: text
 ---
-ID            USER               NAME                  STATUS      CPU  GPU  PRI  RSV         SCRIPT
-----------------------------------------------------------------------------------------------------------------------------
-a1b2c3d4e5f6  alice              prep                  queued        4    1   50  araka       /home/alice/job.sh
-b2c3d4e5f6a1  bob                train-a-very-long-jo  running       4    2   80  tanaka-lab  /home/bob/job.sh
-c3d4e5f6a1b2  carol-longer-name                        failed       16    0    5  —           /home/carol-longer-name/job.sh
+╭──────────────┬───────────────────┬──────────────────────┬─────────┬─────┬─────┬─────┬────────────┬────────────────────────────────╮
+│ ID           │ USER              │ NAME                 │ STATUS  │ CPU │ GPU │ PRI │ RSV        │ SCRIPT                         │
+├──────────────┼───────────────────┼──────────────────────┼─────────┼─────┼─────┼─────┼────────────┼────────────────────────────────┤
+│ a1b2c3d4e5f6 │ alice             │ prep                 │ queued  │   4 │   1 │  50 │ araka      │ /home/alice/job.sh             │
+│ b2c3d4e5f6a1 │ bob               │ train-a-very-long-j… │ running │   4 │   2 │  80 │ tanaka-lab │ /home/bob/job.sh               │
+│ c3d4e5f6a1b2 │ carol-longer-name │                      │ failed  │  16 │   0 │   5 │ —          │ /home/carol-longer-name/job.sh │
+╰──────────────┴───────────────────┴──────────────────────┴─────────┴─────┴─────┴─────┴────────────┴────────────────────────────────╯

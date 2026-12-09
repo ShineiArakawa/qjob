@@ -2,21 +2,23 @@
 source: crates/qjob-cli/src/table.rs
 expression: job_detail(&j)
 ---
-ID           : c3d4e5f6a1b2
-Name         : —
-User         : carol
-Status       : failed
-CPUs         : 4
-GPUs         : 1
-Memory       : 16384 MB
-Priority     : 50
-Submitted    : 2026-05-01 12:00:00+00:00
-Started      : 2026-05-01 12:01:00+00:00
-Finished     : 2026-05-01 12:09:30+00:00
-Exit code    : -9
-Fail reason  : oom
-Peak memory  : 32768 MB
-Script       : /home/carol/job.sh
-Workdir      : —
-Stdout log   : —
-Stderr log   : —
+╭─────────────┬───────────────────────────╮
+│ ID          │ c3d4e5f6a1b2              │
+│ Name        │ —                         │
+│ User        │ carol                     │
+│ Status      │ failed                    │
+│ CPUs        │ 4                         │
+│ GPUs        │ 1                         │
+│ Memory      │ 16G                       │
+│ Priority    │ 50                        │
+│ Submitted   │ 2026-05-01 12:00:00+00:00 │
+│ Started     │ 2026-05-01 12:01:00+00:00 │
+│ Finished    │ 2026-05-01 12:09:30+00:00 │
+│ Exit code   │ -9                        │
+│ Fail reason │ oom                       │
+│ Peak memory │ 32G                       │
+│ Script      │ /home/carol/job.sh        │
+│ Workdir     │ —                         │
+│ Stdout log  │ —                         │
+│ Stderr log  │ —                         │
+╰─────────────┴───────────────────────────╯

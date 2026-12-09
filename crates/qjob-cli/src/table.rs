@@ -1,12 +1,16 @@
-//! Plain-text views of jobs, resources and reservations.
+//! Views of jobs, resources and reservations, drawn as boxed tables.
 //!
-//! Every function returns the text without a trailing newline. The text depends neither on the
-//! terminal nor on the host's time zone: timestamps are written in UTC, as the server sends them.
+//! Every function returns the text without a trailing newline. The text holds ANSI styles, so
+//! it must be printed through `anstream`, which drops them when the output is not a terminal.
+//! Times are written in the time zone of the [`Screen`], with the offset they have on their
+//! own date, so that a time on the other side of a daylight-saving change gets its own offset.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io::IsTerminal as _;
 
+use anstyle::{AnsiColor, Style};
 use jiff::tz::TimeZone;
 use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
 use qjob_api::job::JobResponse;
@@ -15,12 +19,52 @@ use qjob_api::reservation::{
     ReservationStatus, WaitReason,
 };
 use qjob_api::resource::{NumaNodeResponse, ResourceResponse};
+use qjob_core::job::JobStatus;
 use qjob_core::units::format_walltime;
+
+use crate::grid::{Cell, Column, Grid, Overflow, cut_end};
 
 /// Placeholder for a missing value.
 const DASH: &str = "\u{2014}";
 /// Longest job name shown in the table.
 const NAME_WIDTH: usize = 20;
+/// Cells of a usage bar.
+const BAR_WIDTH: usize = 20;
+
+/// The labels of `label │ value` views.
+const LABEL: Style = Style::new().bold();
+/// Missing values and explanations.
+const MUTED: Style = AnsiColor::BrightBlack.on_default();
+const GREEN: Style = AnsiColor::Green.on_default();
+const YELLOW: Style = AnsiColor::Yellow.on_default();
+const RED: Style = AnsiColor::Red.on_default();
+
+/// Where a view is shown: the time zone its times are written in, and the width it should fit.
+#[derive(Clone, Debug)]
+pub struct Screen {
+    /// The zone of the times, with its daylight-saving rules.
+    pub tz: TimeZone,
+    /// The width of the terminal; `None` when the output is no terminal, so nothing is cut.
+    pub width: Option<usize>,
+}
+
+impl Screen {
+    /// The host's time zone (from `TZ` or `/etc/localtime`) and, when stdout is a terminal,
+    /// its width.
+    #[must_use]
+    pub fn detect() -> Self {
+        let width = std::io::stdout()
+            .is_terminal()
+            .then(crossterm::terminal::size)
+            .and_then(Result::ok)
+            .map(|(columns, _)| usize::from(columns))
+            .filter(|&columns| columns > 0);
+        Self {
+            tz: TimeZone::system(),
+            width,
+        }
+    }
+}
 
 /// `text` with each control character written as `\xNN`.
 ///
@@ -41,124 +85,113 @@ pub fn shown(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Lists jobs one per line under a header.
+/// Lists jobs one per row.
 ///
 /// `show_user` adds the `USER` column; a job in a reservation adds the `RSV` column. The script
-/// path comes last and is not padded, so a long path only lengthens its own line; the rule under
-/// the header spans the longest line.
+/// path comes last; in a terminal too narrow for the table it loses its start, not its file
+/// name.
 #[must_use]
-pub fn job_table(jobs: &[JobResponse], show_user: bool) -> String {
-    let id_width = jobs
-        .iter()
-        .map(|j| shown(&j.id).chars().count())
-        .max()
-        .unwrap_or(0)
-        .max(2);
-    let user_width = jobs
-        .iter()
-        .map(|j| shown(&j.user).chars().count())
-        .max()
-        .unwrap_or(0)
-        .max(10);
-    let rsv_width = jobs
-        .iter()
-        .filter_map(|j| j.reservation.as_deref())
-        .map(|name| shown(name).chars().count().max(3))
-        .max();
-
-    let mut header = format!("{:<id_width$}  ", "ID");
+pub fn job_table(jobs: &[JobResponse], show_user: bool, screen: &Screen) -> String {
+    let with_rsv = jobs.iter().any(|j| j.reservation.is_some());
+    let mut columns = vec![Column::new("ID")];
     if show_user {
-        let _ = write!(header, "{:<user_width$}  ", "USER");
+        columns.push(Column::new("USER"));
     }
-    let _ = write!(
-        header,
-        "{:<NAME_WIDTH$}  {:<10}  {:>3}  {:>3}  {:>3}  ",
-        "NAME", "STATUS", "CPU", "GPU", "PRI"
-    );
-    if let Some(width) = rsv_width {
-        let _ = write!(header, "{:<width$}  ", "RSV");
+    columns.extend([
+        Column::new("NAME"),
+        Column::new("STATUS"),
+        Column::new("CPU").right(),
+        Column::new("GPU").right(),
+        Column::new("PRI").right(),
+    ]);
+    if with_rsv {
+        columns.push(Column::new("RSV"));
     }
-    header.push_str("SCRIPT");
-    let mut rows = Vec::with_capacity(jobs.len());
+    columns.push(Column::new("SCRIPT").overflow(Overflow::CutStart));
+    let mut grid = Grid::new(columns);
     for job in jobs {
-        let name: String = shown(job.name.as_deref().unwrap_or(""))
-            .chars()
-            .take(NAME_WIDTH)
-            .collect();
-        let mut line = format!("{:<id_width$}  ", shown(&job.id));
+        let mut cells: Vec<Cell> = vec![shown(&job.id).into_owned().into()];
         if show_user {
-            let _ = write!(line, "{:<user_width$}  ", shown(&job.user));
+            cells.push(shown(&job.user).into_owned().into());
         }
-        let _ = write!(
-            line,
-            "{name:<NAME_WIDTH$}  {:<10}  {:>3}  {:>3}  {:>3}  ",
-            job.status.as_str(),
-            job.req_cpus,
-            job.req_gpus,
-            job.priority,
-        );
-        if let Some(width) = rsv_width {
-            let rsv = shown(or_dash(job.reservation.as_deref()));
-            let _ = write!(line, "{rsv:<width$}  ");
+        cells.extend([
+            Cell::from(cut_end(
+                &shown(job.name.as_deref().unwrap_or("")),
+                NAME_WIDTH,
+            )),
+            job_status(job.status),
+            job.req_cpus.to_string().into(),
+            job.req_gpus.to_string().into(),
+            job.priority.to_string().into(),
+        ]);
+        if with_rsv {
+            cells.push(text_or_dash(job.reservation.as_deref()));
         }
-        line.push_str(&shown(or_dash(job.script_path.as_deref())));
-        rows.push(line);
+        cells.push(text_or_dash(job.script_path.as_deref()));
+        grid.row(cells);
     }
-    let width = rows
-        .iter()
-        .chain([&header])
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(0);
-    [header, "-".repeat(width)]
-        .into_iter()
-        .chain(rows)
-        .collect::<Vec<_>>()
-        .join("\n")
+    grid.render(screen.width)
 }
 
-/// Shows every field of one job as `Label : value` lines.
+/// The state of a job, in its color.
+fn job_status(status: JobStatus) -> Cell {
+    let style = match status {
+        JobStatus::Queued => YELLOW,
+        JobStatus::Running => AnsiColor::Cyan.on_default().bold(),
+        JobStatus::Cancelling => AnsiColor::Magenta.on_default(),
+        JobStatus::Done => GREEN,
+        JobStatus::Failed => RED.bold(),
+        JobStatus::Cancelled => MUTED,
+    };
+    Cell::styled(status.as_str(), style)
+}
+
+/// Shows every field of one job as `label │ value` rows.
 ///
 /// The reservation, why the job waits, walltime, the fail reason and the peak memory are left
 /// out when the job has none; the assigned CPU and GPU IDs follow the requested counts.
 #[must_use]
-pub fn job_detail(job: &JobResponse) -> String {
-    let mut rows: Vec<(&str, String)> = vec![
-        ("ID", shown(&job.id).into_owned()),
-        ("Name", shown(or_dash(job.name.as_deref())).into_owned()),
-        ("User", shown(&job.user).into_owned()),
-        ("Status", job.status.as_str().to_owned()),
+pub fn job_detail(job: &JobResponse, screen: &Screen) -> String {
+    let time = |t: Option<Timestamp>| t.map_or_else(dash, |t| format_time(t, &screen.tz).into());
+    let mut rows: Vec<(&str, Cell)> = vec![
+        ("ID", shown(&job.id).into_owned().into()),
+        ("Name", text_or_dash(job.name.as_deref())),
+        ("User", shown(&job.user).into_owned().into()),
+        ("Status", job_status(job.status)),
     ];
     if let Some(name) = &job.reservation {
-        rows.push(("Reservation", shown(name).into_owned()));
+        rows.push(("Reservation", shown(name).into_owned().into()));
     }
     if let Some(reason) = job.wait_reason {
-        rows.push(("Waiting", wait_text(reason).to_owned()));
+        rows.push(("Waiting", Cell::styled(wait_text(reason), YELLOW)));
     }
     rows.extend([
-        ("CPUs", with_ids(job.req_cpus, &job.assigned_cpus)),
-        ("GPUs", with_ids(job.req_gpus, &job.assigned_gpus)),
-        ("Memory", format!("{} MB", job.req_mem_mb)),
+        ("CPUs", with_ids(job.req_cpus, &job.assigned_cpus).into()),
+        ("GPUs", with_ids(job.req_gpus, &job.assigned_gpus).into()),
+        ("Memory", mem_size(job.req_mem_mb).into()),
     ]);
     if job.walltime_sec.is_some() {
-        rows.push(("Walltime", format_walltime(job.walltime_sec)));
+        rows.push(("Walltime", format_walltime(job.walltime_sec).into()));
     }
     rows.extend([
-        ("Priority", job.priority.to_string()),
-        ("Submitted", format_time(job.submitted_at)),
-        ("Started", format_time(job.started_at)),
-        ("Finished", format_time(job.finished_at)),
+        ("Priority", job.priority.to_string().into()),
+        ("Submitted", time(job.submitted_at)),
+        ("Started", time(job.started_at)),
+        ("Finished", time(job.finished_at)),
         (
             "Exit code",
-            job.exit_code
-                .map_or_else(|| DASH.to_owned(), |c| c.to_string()),
+            match job.exit_code {
+                None => dash(),
+                Some(0) => Cell::styled("0", GREEN),
+                Some(code) => Cell::styled(code.to_string(), RED),
+            },
         ),
     ]);
     if let Some(reason) = job.fail_reason {
-        rows.push(("Fail reason", reason.as_str().to_owned()));
+        rows.push(("Fail reason", Cell::styled(reason.as_str(), RED)));
     }
     if let Some(peak) = job.peak_mem_mb {
-        rows.push(("Peak memory", format!("{peak} MB")));
+        rows.push(("Peak memory", mem_size(peak).into()));
     }
     rows.extend(
         [
@@ -167,50 +200,88 @@ pub fn job_detail(job: &JobResponse) -> String {
             ("Stdout log", &job.log_stdout),
             ("Stderr log", &job.log_stderr),
         ]
-        .map(|(label, value)| (label, shown(or_dash(value.as_deref())).into_owned())),
+        .map(|(label, value)| (label, text_or_dash(value.as_deref()))),
     );
-    rows.iter()
-        .map(|(label, value)| format!("{label:<12} : {value}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    labelled(rows, screen)
 }
 
-/// Shows totals, usage, free capacity and who may reserve, then the shared pool and each
-/// reservation when there are any, then a per-node table when there are several NUMA nodes.
-#[must_use]
-pub fn resources_view(res: &ResourceResponse, reservations: &[ReservationResponse]) -> String {
-    let mut lines = vec![
-        format!(
-            "{:<12}  {:>10}  {:>8}  {:>8}",
-            "RESOURCE", "TOTAL", "USED", "FREE"
-        ),
-        "-".repeat(44),
-        usage_row("CPUs", res.total_cpus, res.used_cpus),
-        usage_row("GPUs", res.total_gpus, res.used_gpus),
-    ];
-    if !res.gpu_ids.is_empty() {
-        lines.push(format!("{:<12}  {:>10}", "GPU IDs", id_list(&res.gpu_ids)));
+/// `label │ value` rows in a box; a long value wraps.
+fn labelled<'a>(rows: impl IntoIterator<Item = (&'a str, Cell)>, screen: &Screen) -> String {
+    let mut grid = Grid::headless(vec![
+        Column::new(""),
+        Column::new("").overflow(Overflow::Wrap),
+    ]);
+    for (label, value) in rows {
+        grid.row([Cell::styled(label, LABEL), value]);
     }
-    lines.push(format!(
-        "{:<12}  {:>10}",
-        "Free GPU IDs",
-        id_list(&res.free_gpu_ids)
-    ));
-    lines.push(format!(
-        "{:<12}  {:>10}  (largest run of consecutive free GPU IDs)",
-        "GPU block", res.max_contiguous_free_gpus
-    ));
-    lines.push(usage_row("Memory(MB)", res.total_mem_mb, res.used_mem_mb));
-    let limit = match (res.enforce_mem, res.mem_enforced) {
-        (false, _) => "off",
-        (true, true) => "on",
-        (true, false) => "on (not enforced: memory cgroup unavailable)",
+    grid.render(screen.width)
+}
+
+/// Shows totals, usage and free capacity with a bar, then the GPUs and the settings, then the
+/// shared pool and each reservation when there are any, then a per-node table when there are
+/// several NUMA nodes; each in its own box.
+#[must_use]
+pub fn resources_view(
+    res: &ResourceResponse,
+    reservations: &[ReservationResponse],
+    screen: &Screen,
+) -> String {
+    let mut usage = Grid::new(vec![
+        Column::new("RESOURCE"),
+        Column::new("TOTAL").right(),
+        Column::new("USED").right(),
+        Column::new("FREE").right(),
+        Column::new("USAGE"),
+    ]);
+    for (label, total, used) in [
+        ("CPUs", res.total_cpus, res.used_cpus),
+        ("GPUs", res.total_gpus, res.used_gpus),
+    ] {
+        let free = i64::from(total) - i64::from(used);
+        usage.row([
+            Cell::styled(label, LABEL),
+            total.to_string().into(),
+            used.to_string().into(),
+            free.to_string().into(),
+            usage_bar(used, total),
+        ]);
+    }
+    let free_mem = if res.used_mem_mb > res.total_mem_mb {
+        format!("-{}", mem_size(res.used_mem_mb - res.total_mem_mb))
+    } else {
+        mem_size(res.total_mem_mb - res.used_mem_mb)
     };
-    lines.push(format!("{:<12}  {limit:>10}", "Memory limit"));
-    lines.push(format!(
-        "{:<12}  {:>10}",
+    usage.row([
+        Cell::styled("Memory", LABEL),
+        mem_size(res.total_mem_mb).into(),
+        mem_size(res.used_mem_mb).into(),
+        free_mem.into(),
+        usage_bar(res.used_mem_mb, res.total_mem_mb),
+    ]);
+
+    let mut settings: Vec<(&str, Cell)> = Vec::new();
+    if !res.gpu_ids.is_empty() {
+        settings.push(("GPU IDs", id_list(&res.gpu_ids)));
+    }
+    settings.push(("Free GPU IDs", id_list(&res.free_gpu_ids)));
+    settings.push((
+        "GPU block",
+        format!(
+            "{} (largest run of consecutive free GPU IDs)",
+            res.max_contiguous_free_gpus
+        )
+        .into(),
+    ));
+    let limit = match (res.enforce_mem, res.mem_enforced) {
+        (false, _) => Cell::styled("off", MUTED),
+        (true, true) => Cell::styled("on", GREEN),
+        (true, false) => Cell::styled("on (not enforced: memory cgroup unavailable)", YELLOW),
+    };
+    settings.push(("Memory limit", limit));
+    settings.push((
         "Walltime",
-        format_walltime(res.max_walltime_sec)
+        res.max_walltime_sec
+            .map_or_else(dash, |sec| format_walltime(Some(sec)).into()),
     ));
     let reserving = match res.reservation_mode {
         ReservationMode::Admin => "admin only".to_owned(),
@@ -219,29 +290,55 @@ pub fn resources_view(res: &ResourceResponse, reservations: &[ReservationRespons
             limits(res.reservation_max_gpus, res.reservation_max_sec, "")
         ),
     };
-    lines.push(format!("{:<12}  {reserving:>10}", "Reservations"));
+    settings.push(("Reservations", reserving.into()));
+
+    let mut boxes = vec![usage.render(screen.width), labelled(settings, screen)];
     if !reservations.is_empty() {
-        lines.push(String::new());
-        lines.extend(scope_table(res, reservations));
+        boxes.push(scope_grid(res, reservations).render(screen.width));
     }
     if res.numa_nodes.len() >= 2 {
-        lines.push(String::new());
-        lines.extend(numa_table(&res.numa_nodes));
+        boxes.push(numa_grid(&res.numa_nodes).render(screen.width));
     }
-    lines.join("\n")
+    boxes.join("\n\n")
 }
 
-/// Lists reservations one per line under a header, or says there are none; then who may
-/// reserve, and how much.
+/// A bar of [`BAR_WIDTH`] cells and the percentage, green, then yellow from 80% and red from
+/// 95%; a dash when there is nothing to measure.
+fn usage_bar(used: u32, total: u32) -> Cell {
+    if total == 0 {
+        return dash();
+    }
+    let ratio = f64::from(used) / f64::from(total);
+    let cells = u64::from(used) * BAR_WIDTH as u64 / u64::from(total);
+    let filled = usize::try_from(cells).map_or(BAR_WIDTH, |c| c.min(BAR_WIDTH));
+    let style = if ratio < 0.8 {
+        GREEN
+    } else if ratio < 0.95 {
+        YELLOW
+    } else {
+        RED
+    };
+    Cell::styled(
+        format!(
+            "{}{} {:>3.0}%",
+            "█".repeat(filled),
+            "░".repeat(BAR_WIDTH - filled),
+            ratio * 100.0
+        ),
+        style,
+    )
+}
+
+/// Lists reservations one per row, or says there are none; then who may reserve, and how much.
 ///
 /// Below a pending reservation come the jobs that hold it up, the memory it waits for and when
-/// it should be ready, indented to the `STATE` column.
+/// it should be ready.
 #[must_use]
-pub fn reservation_table(list: &ReservationListResponse) -> String {
+pub fn reservation_table(list: &ReservationListResponse, screen: &Screen) -> String {
     let table = if list.reservations.is_empty() {
         "No reservations.".to_owned()
     } else {
-        listed(&list.reservations)
+        listed(&list.reservations, screen)
     };
     let mode = match list.mode {
         ReservationMode::Admin => "admin (only administrators change reservations)".to_owned(),
@@ -250,7 +347,7 @@ pub fn reservation_table(list: &ReservationListResponse) -> String {
             limits(list.max_gpus, list.max_sec, " per reservation")
         ),
     };
-    format!("{table}\n\nMode: {mode}")
+    format!("{table}\n\n{LABEL}Mode:{LABEL:#} {mode}")
 }
 
 /// `at most 2 GPUs, at most 7d` followed by `per`, or `no limits`.
@@ -269,86 +366,76 @@ fn limits(max_gpus: Option<u32>, max_sec: Option<u32>, per: &str) -> String {
     }
 }
 
-/// The reservations one per line under a header, with what the pending ones wait for.
-fn listed(reservations: &[ReservationResponse]) -> String {
-    let header = [
-        "NAME", "OWNER", "MEMBERS", "STATE", "GPUS", "CPUS", "MEM", "UNTIL",
-    ]
-    .map(str::to_owned);
-    let rows: Vec<[String; 8]> = reservations
-        .iter()
-        .map(|r| {
-            [
-                shown(&r.name).into_owned(),
-                shown(&r.owner).into_owned(),
-                members(r),
-                status_name(r.status).to_owned(),
-                id_ranges(&r.gpu_ids),
-                id_ranges(&r.cpu_ids),
-                mem_size(r.mem_mb),
-                until(r, format_minute),
-            ]
-        })
-        .collect();
-    let widths: [usize; 8] = std::array::from_fn(|i| {
-        rows.iter()
-            .chain([&header])
-            .map(|r| r[i].chars().count())
-            .max()
-            .unwrap_or(0)
-    });
-    let render = |row: &[String; 8]| {
-        let cells: Vec<String> = row
-            .iter()
-            .zip(widths)
-            .map(|(cell, width)| format!("{cell:<width$}"))
-            .collect();
-        cells.join("  ").trim_end().to_owned()
-    };
-    let head = render(&header);
-    let lines: Vec<String> = rows.iter().map(render).collect();
-    let width = lines
-        .iter()
-        .chain([&head])
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(0);
-    let indent = " ".repeat(widths[..3].iter().map(|w| w + 2).sum());
-    let mut body = Vec::new();
-    for (r, line) in reservations.iter().zip(lines) {
-        body.push(line);
+/// The reservations one per row, with what the pending ones wait for below them, set apart by
+/// lines.
+fn listed(reservations: &[ReservationResponse], screen: &Screen) -> String {
+    let mut grid = Grid::new(vec![
+        Column::new("NAME"),
+        Column::new("OWNER"),
+        Column::new("MEMBERS").overflow(Overflow::Wrap),
+        Column::new("STATE"),
+        Column::new("GPUS"),
+        Column::new("CPUS"),
+        Column::new("MEM").right(),
+        Column::new("UNTIL"),
+    ]);
+    let mut had_notes = false;
+    for (at, r) in reservations.iter().enumerate() {
+        let mut notes = Vec::new();
         if r.status == ReservationStatus::Pending {
-            let mut notes: Vec<String> = r
-                .blockers
-                .iter()
-                .map(|b| format!("waiting for {}", blocker(b)))
-                .collect();
+            notes.extend(
+                r.blockers
+                    .iter()
+                    .map(|b| format!("waiting for {}", blocker(b))),
+            );
             if r.mem_shortfall_mb > 0 {
                 notes.push(format!(
                     "waiting for {} of shared memory",
                     mem_size(r.mem_shortfall_mb)
                 ));
             }
-            notes.push(estimate(r, upper_bound_minute));
-            body.extend(notes.into_iter().map(|note| format!("{indent}{note}")));
+            notes.push(estimate(r, |t| upper_bound_minute(t, &screen.tz)));
+        }
+        if at > 0 && (had_notes || !notes.is_empty()) {
+            grid.rule();
+        }
+        grid.row([
+            Cell::styled(shown(&r.name).into_owned(), LABEL),
+            shown(&r.owner).into_owned().into(),
+            members(r).into(),
+            reservation_status(r.status),
+            id_ranges(&r.gpu_ids).into(),
+            id_ranges(&r.cpu_ids).into(),
+            mem_size(r.mem_mb).into(),
+            until(r, |t| format_minute(t, &screen.tz)).into(),
+        ]);
+        had_notes = !notes.is_empty();
+        for note in notes {
+            grid.note(Cell::styled(format!("  ↳ {note}"), MUTED));
         }
     }
-    [head, "-".repeat(width)]
-        .into_iter()
-        .chain(body)
-        .collect::<Vec<_>>()
-        .join("\n")
+    grid.render(screen.width)
 }
 
-/// Shows one reservation as `Label : value` lines; a pending one adds what it waits for.
+/// The state of a reservation, in its color.
+fn reservation_status(status: ReservationStatus) -> Cell {
+    let style = match status {
+        ReservationStatus::Pending => YELLOW,
+        ReservationStatus::Active => GREEN,
+    };
+    Cell::styled(status_name(status), style)
+}
+
+/// Shows one reservation as `label │ value` rows; a pending one adds what it waits for.
 #[must_use]
-pub fn reservation_detail(r: &ReservationResponse) -> String {
-    let full = |time| format_time(Some(time));
-    let mut rows: Vec<(&str, String)> = vec![
-        ("Name", shown(&r.name).into_owned()),
-        ("Owner", shown(&r.owner).into_owned()),
-        ("Members", members(r)),
-        ("Status", status_name(r.status).to_owned()),
+pub fn reservation_detail(r: &ReservationResponse, screen: &Screen) -> String {
+    let full = |time| format_time(time, &screen.tz);
+    let upper = |time| format_time(second_up(time), &screen.tz);
+    let mut rows: Vec<(&str, Cell)> = vec![
+        ("Name", shown(&r.name).into_owned().into()),
+        ("Owner", shown(&r.owner).into_owned().into()),
+        ("Members", members(r).into()),
+        ("Status", reservation_status(r.status)),
         (
             "GPUs",
             format!(
@@ -356,19 +443,28 @@ pub fn reservation_detail(r: &ReservationResponse) -> String {
                 id_ranges(&r.gpu_ids),
                 r.used_gpus,
                 id_ranges(&r.free_gpu_ids)
-            ),
+            )
+            .into(),
         ),
         (
             "CPUs",
-            format!("{} ({} in use)", id_ranges(&r.cpu_ids), r.used_cpus),
+            format!("{} ({} in use)", id_ranges(&r.cpu_ids), r.used_cpus).into(),
         ),
         (
             "Memory",
-            format!("{} MB ({} MB in use)", r.mem_mb, r.used_mem_mb),
+            format!(
+                "{} ({} in use)",
+                mem_size(r.mem_mb),
+                mem_size(r.used_mem_mb)
+            )
+            .into(),
         ),
-        ("Created", full(r.created_at)),
-        ("Activated", format_time(r.activated_at)),
-        ("Until", until(r, full)),
+        ("Created", full(r.created_at).into()),
+        (
+            "Activated",
+            r.activated_at.map_or_else(dash, |t| full(t).into()),
+        ),
+        ("Until", until(r, full).into()),
     ];
     if r.status == ReservationStatus::Pending {
         let mut waits: Vec<String> = r
@@ -377,7 +473,7 @@ pub fn reservation_detail(r: &ReservationResponse) -> String {
             .map(|b| {
                 let end = b.ends_by.map_or_else(
                     || "no walltime".to_owned(),
-                    |t| format!("ends by {}", full(t)),
+                    |t| format!("ends by {}", upper(t)),
                 );
                 format!("{} ({end})", blocker(b))
             })
@@ -385,18 +481,15 @@ pub fn reservation_detail(r: &ReservationResponse) -> String {
         if r.mem_shortfall_mb > 0 {
             waits.push(format!("{} of shared memory", mem_size(r.mem_shortfall_mb)));
         }
-        rows.extend(
-            waits
-                .into_iter()
-                .enumerate()
-                .map(|(i, wait)| (if i == 0 { "Waiting for" } else { "" }, wait)),
-        );
-        rows.push(("Estimate", estimate(r, full)));
+        rows.extend(waits.into_iter().enumerate().map(|(i, wait)| {
+            (
+                if i == 0 { "Waiting for" } else { "" },
+                Cell::styled(wait, YELLOW),
+            )
+        }));
+        rows.push(("Estimate", estimate(r, upper).into()));
     }
-    rows.iter()
-        .map(|(label, value)| format!("{label:<12} : {value}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    labelled(rows, screen)
 }
 
 /// `Reservation: <name>` for a job in a reservation.
@@ -408,13 +501,15 @@ pub fn reservation_detail(r: &ReservationResponse) -> String {
 pub fn reservation_line(
     job: &JobResponse,
     reservation: Option<&ReservationResponse>,
+    tz: &TimeZone,
 ) -> Option<String> {
     let mut line = format!("Reservation: {}", shown(job.reservation.as_deref()?));
     if job.wait_reason == Some(WaitReason::ReservationPending) {
         match reservation {
             Some(r) if r.status == ReservationStatus::Active => {}
             Some(r) => {
-                let _ = write!(line, " (pending, {})", estimate(r, upper_bound_minute));
+                let ready = estimate(r, |t| upper_bound_minute(t, tz));
+                let _ = write!(line, " (pending, {ready})");
             }
             None => line.push_str(" (pending)"),
         }
@@ -434,8 +529,14 @@ fn wait_text(reason: WaitReason) -> &'static str {
 /// The shared pool, when the server reports it, and each reservation: IDs, memory and usage.
 ///
 /// The pool's CPUs are the managed ones, `0..total_cpus`, that no reservation holds.
-fn scope_table(res: &ResourceResponse, reservations: &[ReservationResponse]) -> Vec<String> {
-    let mut rows = vec![["SCOPE", "GPUS", "CPUS", "MEM", "USED"].map(str::to_owned)];
+fn scope_grid(res: &ResourceResponse, reservations: &[ReservationResponse]) -> Grid {
+    let mut grid = Grid::new(vec![
+        Column::new("SCOPE"),
+        Column::new("GPUS"),
+        Column::new("CPUS"),
+        Column::new("MEM").right(),
+        Column::new("USED"),
+    ]);
     if let Some(pool) = &res.shared {
         let reserved: BTreeSet<u32> = reservations
             .iter()
@@ -444,45 +545,32 @@ fn scope_table(res: &ResourceResponse, reservations: &[ReservationResponse]) -> 
         let cpus: Vec<u32> = (0..res.total_cpus)
             .filter(|cpu| !reserved.contains(cpu))
             .collect();
-        rows.push([
-            "shared".to_owned(),
-            id_ranges(&pool.gpu_ids),
-            id_ranges(&cpus),
-            mem_size(pool.mem_mb),
+        grid.row([
+            Cell::styled("shared", LABEL),
+            id_ranges(&pool.gpu_ids).into(),
+            id_ranges(&cpus).into(),
+            mem_size(pool.mem_mb).into(),
             usage(
                 [pool.used_gpus, pool.used_cpus, pool.used_mem_mb],
                 [count(&pool.gpu_ids), pool.cpus, pool.mem_mb],
-            ),
+            )
+            .into(),
         ]);
     }
-    rows.extend(reservations.iter().map(|r| {
-        [
-            shown(&r.name).into_owned(),
-            id_ranges(&r.gpu_ids),
-            id_ranges(&r.cpu_ids),
-            mem_size(r.mem_mb),
+    for r in reservations {
+        grid.row([
+            Cell::styled(shown(&r.name).into_owned(), LABEL),
+            id_ranges(&r.gpu_ids).into(),
+            id_ranges(&r.cpu_ids).into(),
+            mem_size(r.mem_mb).into(),
             usage(
                 [r.used_gpus, r.used_cpus, r.used_mem_mb],
                 [count(&r.gpu_ids), count(&r.cpu_ids), r.mem_mb],
-            ),
-        ]
-    }));
-    let widths: [usize; 5] =
-        std::array::from_fn(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0));
-    let mut lines: Vec<String> = rows
-        .iter()
-        .map(|row| {
-            let cells: Vec<String> = row
-                .iter()
-                .zip(widths)
-                .map(|(cell, width)| format!("{cell:<width$}"))
-                .collect();
-            cells.join("  ").trim_end().to_owned()
-        })
-        .collect();
-    let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-    lines.insert(1, "-".repeat(width));
-    lines
+            )
+            .into(),
+        ]);
+    }
+    grid
 }
 
 /// What running jobs hold of a scope's GPUs, CPUs and memory: `GPU 1/2, CPU 4/24, 16G/250G`.
@@ -586,56 +674,68 @@ fn duration(sec: u32) -> String {
     }
 }
 
-/// `time` rounded up to the minute, so that an upper bound stays one when the seconds are cut.
-fn minute_up(time: Timestamp) -> Timestamp {
-    let up = TimestampRound::new()
-        .smallest(Unit::Minute)
-        .mode(RoundMode::Ceil);
+/// `time` rounded up to `unit`, so that an upper bound stays one when the rest is cut.
+fn round_up(time: Timestamp, unit: Unit) -> Timestamp {
+    let up = TimestampRound::new().smallest(unit).mode(RoundMode::Ceil);
     time.round(up).unwrap_or(time)
 }
 
+/// `time` rounded up to the second.
+fn second_up(time: Timestamp) -> Timestamp {
+    round_up(time, Unit::Second)
+}
+
 /// An upper bound to the minute: [`format_minute`] of `time` rounded up.
-pub fn upper_bound_minute(time: Timestamp) -> String {
-    format_minute(minute_up(time))
+pub fn upper_bound_minute(time: Timestamp, tz: &TimeZone) -> String {
+    format_minute(round_up(time, Unit::Minute), tz)
 }
 
-/// `2026-12-12 09:00+00:00`: [`format_time`] with the seconds cut off.
-pub fn format_minute(time: Timestamp) -> String {
-    let dt = TimeZone::UTC.to_datetime(time);
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}+00:00",
-        dt.year(),
-        dt.month(),
-        dt.day(),
-        dt.hour(),
-        dt.minute()
-    )
+/// `2026-12-12 18:00+09:00`: [`format_time`] with the seconds cut off.
+pub fn format_minute(time: Timestamp, tz: &TimeZone) -> String {
+    time.to_zoned_datetime(tz.clone())
+        .strftime("%Y-%m-%d %H:%M%:z")
+        .to_string()
 }
 
-/// `value`, or a dash when it is missing or empty.
-fn or_dash(value: Option<&str>) -> &str {
-    value.filter(|v| !v.is_empty()).unwrap_or(DASH)
+/// `2026-05-01 21:00:00+09:00`: `time` in `tz` with the offset `tz` has at that time, which in
+/// summer is the daylight-saving one; the fraction of a second is cut off.
+pub fn format_time(time: Timestamp, tz: &TimeZone) -> String {
+    time.to_zoned_datetime(tz.clone())
+        .strftime("%Y-%m-%d %H:%M:%S%:z")
+        .to_string()
 }
 
-fn usage_row(label: &str, total: u32, used: u32) -> String {
-    let free = i64::from(total) - i64::from(used);
-    format!("{label:<12}  {total:>10}  {used:>8}  {free:>8}")
+/// A muted dash, for a missing value.
+fn dash() -> Cell {
+    Cell::styled(DASH, MUTED)
 }
 
-/// `4` or `4 (IDs 0,1,2,3)`.
+/// `value` shown safely, or a dash when it is missing or empty.
+fn text_or_dash(value: Option<&str>) -> Cell {
+    match value.filter(|v| !v.is_empty()) {
+        Some(value) => shown(value).into_owned().into(),
+        None => dash(),
+    }
+}
+
+/// `4` or `4 (IDs 0-3)`.
 fn with_ids(count: u32, ids: &[u32]) -> String {
     if ids.is_empty() {
         count.to_string()
     } else {
-        format!("{count} (IDs {})", id_list(ids))
+        format!("{count} (IDs {})", id_ranges(ids))
     }
 }
 
-fn id_list(ids: &[u32]) -> String {
+fn id_list(ids: &[u32]) -> Cell {
     if ids.is_empty() {
-        return DASH.to_owned();
+        return dash();
     }
-    ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    ids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+        .into()
 }
 
 /// Joins runs of consecutive IDs into ranges: `0-3,8`.
@@ -667,69 +767,24 @@ pub fn id_ranges(ids: &[u32]) -> String {
     parts.join(",")
 }
 
-fn numa_table(nodes: &[NumaNodeResponse]) -> Vec<String> {
-    let rows: Vec<[String; 5]> = nodes
-        .iter()
-        .map(|n| {
-            [
-                n.id.to_string(),
-                id_ranges(&n.cpus),
-                n.free_cpus.to_string(),
-                id_list(&n.gpus),
-                id_list(&n.free_gpus),
-            ]
-        })
-        .collect();
-    let header = ["NUMA", "CPUS", "FREE CPUS", "GPUS", "FREE GPUS"].map(str::to_owned);
-    let widths: [usize; 5] = std::array::from_fn(|i| {
-        rows.iter()
-            .map(|r| r[i].chars().count())
-            .chain([header[i].chars().count()])
-            .max()
-            .unwrap_or(0)
-    });
-    let render = |row: &[String; 5]| {
-        let cells: Vec<String> = row
-            .iter()
-            .zip(widths)
-            .enumerate()
-            .map(|(i, (cell, width))| {
-                if i == 2 {
-                    format!("{cell:>width$}")
-                } else {
-                    format!("{cell:<width$}")
-                }
-            })
-            .collect();
-        cells.join("  ").trim_end().to_owned()
-    };
-    let head = render(&header);
-    let mut lines = vec![head.clone(), "-".repeat(head.chars().count())];
-    lines.extend(rows.iter().map(render));
-    lines
-}
-
-/// `2026-05-01 12:00:00+00:00`, with microseconds when there are any; a dash when missing.
-fn format_time(time: Option<Timestamp>) -> String {
-    let Some(time) = time else {
-        return DASH.to_owned();
-    };
-    let dt = TimeZone::UTC.to_datetime(time);
-    let mut text = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        dt.year(),
-        dt.month(),
-        dt.day(),
-        dt.hour(),
-        dt.minute(),
-        dt.second()
-    );
-    let micros = time.subsec_nanosecond() / 1000;
-    if micros != 0 {
-        let _ = write!(text, ".{micros:06}");
+fn numa_grid(nodes: &[NumaNodeResponse]) -> Grid {
+    let mut grid = Grid::new(vec![
+        Column::new("NUMA").right(),
+        Column::new("CPUS"),
+        Column::new("FREE CPUS").right(),
+        Column::new("GPUS"),
+        Column::new("FREE GPUS"),
+    ]);
+    for n in nodes {
+        grid.row([
+            Cell::styled(n.id.to_string(), LABEL),
+            id_ranges(&n.cpus).into(),
+            n.free_cpus.to_string().into(),
+            id_list(&n.gpus),
+            id_list(&n.free_gpus),
+        ]);
     }
-    text.push_str("+00:00");
-    text
+    grid
 }
 
 #[cfg(test)]
@@ -738,6 +793,76 @@ mod tests {
     use qjob_core::job::{FailReason, JobStatus};
 
     use super::*;
+    use crate::grid::plain;
+
+    /// The screen of the tests: times in UTC, nothing cut to a terminal's width.
+    fn utc() -> Screen {
+        Screen {
+            tz: TimeZone::UTC,
+            width: None,
+        }
+    }
+
+    // The views as they print where colors are off, on the screen of the tests.
+
+    fn job_table(jobs: &[JobResponse], show_user: bool) -> String {
+        plain(&super::job_table(jobs, show_user, &utc()))
+    }
+
+    fn job_detail(job: &JobResponse) -> String {
+        plain(&super::job_detail(job, &utc()))
+    }
+
+    fn resources_view(res: &ResourceResponse, reservations: &[ReservationResponse]) -> String {
+        plain(&super::resources_view(res, reservations, &utc()))
+    }
+
+    fn reservation_table(list: &ReservationListResponse) -> String {
+        plain(&super::reservation_table(list, &utc()))
+    }
+
+    fn reservation_detail(r: &ReservationResponse) -> String {
+        plain(&super::reservation_detail(r, &utc()))
+    }
+
+    fn reservation_line(job: &JobResponse, r: Option<&ReservationResponse>) -> Option<String> {
+        super::reservation_line(job, r, &TimeZone::UTC)
+    }
+
+    /// The cells of one row of a box, trimmed; a border line is one cell.
+    fn cells(line: &str) -> Vec<&str> {
+        line.trim_start_matches('│')
+            .trim_end_matches('│')
+            .split('│')
+            .map(str::trim)
+            .collect()
+    }
+
+    /// The rows of the box that begins at the line starting with `head`, title row included.
+    fn rows_from<'a>(text: &'a str, head: &str) -> Vec<Vec<&'a str>> {
+        text.lines()
+            .skip_while(|l| !l.starts_with(head))
+            .take_while(|l| !l.starts_with('╰'))
+            .filter(|l| l.starts_with('│'))
+            .map(cells)
+            .collect()
+    }
+
+    /// The value of the row labelled `label` in a `label │ value` view.
+    fn value(text: &str, label: &str) -> String {
+        text.lines()
+            .map(cells)
+            .find(|c| c.first() == Some(&label) && c.len() > 1)
+            .map_or_else(|| panic!("no {label} row in\n{text}"), |c| c[1].to_owned())
+    }
+
+    /// The labels of the rows of a `label │ value` view, top to bottom.
+    fn labels(text: &str) -> Vec<String> {
+        text.lines()
+            .filter(|l| l.starts_with('│'))
+            .map(|l| cells(l)[0].to_owned())
+            .collect()
+    }
 
     fn ts(text: &str) -> Timestamp {
         text.parse().unwrap()
@@ -804,7 +929,13 @@ mod tests {
     #[test]
     fn table_of_nothing_is_a_header() {
         let text = job_table(&[], true);
-        assert_eq!(text.lines().count(), 2);
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert_eq!(
+            cells(text.lines().nth(1).unwrap()),
+            [
+                "ID", "USER", "NAME", "STATUS", "CPU", "GPU", "PRI", "SCRIPT"
+            ]
+        );
     }
 
     #[test]
@@ -838,26 +969,95 @@ mod tests {
         for label in ["Walltime", "Fail reason", "Peak memory"] {
             assert!(!text.contains(label), "{label} in\n{text}");
         }
-        assert!(text.contains("CPUs         : 4\n"));
+        assert_eq!(value(&text, "CPUs"), "4");
     }
 
     #[test]
-    fn timestamps_are_written_in_utc() {
-        let text = job_detail(&job("a", "u", None, JobStatus::Queued));
-        assert!(
-            text.contains("Submitted    : 2026-05-01 12:00:00+00:00"),
-            "{text}"
+    fn timestamps_are_written_in_the_zone_of_the_screen() {
+        let job = job("a", "u", None, JobStatus::Queued);
+        assert_eq!(
+            value(&job_detail(&job), "Submitted"),
+            "2026-05-01 12:00:00+00:00"
         );
+        let tokyo = Screen {
+            tz: TimeZone::posix("JST-9").unwrap(),
+            width: None,
+        };
+        let text = plain(&super::job_detail(&job, &tokyo));
+        assert_eq!(value(&text, "Submitted"), "2026-05-01 21:00:00+09:00");
+    }
+
+    /// New York's rules: EST, five hours behind UTC, and EDT, four hours behind, from the
+    /// second Sunday of March at 2:00 to the first Sunday of November at 2:00.
+    fn new_york() -> TimeZone {
+        TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap()
+    }
+
+    #[test]
+    fn each_time_gets_the_offset_of_its_own_date() {
+        let tz = new_york();
+        let at = |text: &str| format_time(ts(text), &tz);
+        assert_eq!(at("2026-01-15T12:00:00Z"), "2026-01-15 07:00:00-05:00");
+        assert_eq!(at("2026-07-15T12:00:00Z"), "2026-07-15 08:00:00-04:00");
+        // Clocks jump from 2:00 to 3:00 on 8 March 2026, and fall back from 2:00 to 1:00 on
+        // 1 November.
+        assert_eq!(at("2026-03-08T06:59:59Z"), "2026-03-08 01:59:59-05:00");
+        assert_eq!(at("2026-03-08T07:00:00Z"), "2026-03-08 03:00:00-04:00");
+        assert_eq!(at("2026-11-01T05:30:00Z"), "2026-11-01 01:30:00-04:00");
+        assert_eq!(at("2026-11-01T06:30:00Z"), "2026-11-01 01:30:00-05:00");
+        assert_eq!(
+            format_minute(ts("2026-07-15T12:00:59Z"), &tz),
+            "2026-07-15 08:00-04:00"
+        );
+        assert_eq!(
+            upper_bound_minute(ts("2026-03-08T06:59:30Z"), &tz),
+            "2026-03-08 03:00-04:00"
+        );
+    }
+
+    #[test]
+    fn the_fraction_of_a_second_is_cut() {
+        let time = ts("2026-05-01T12:01:02.750Z");
+        assert_eq!(
+            format_time(time, &TimeZone::UTC),
+            "2026-05-01 12:01:02+00:00"
+        );
+        assert_eq!(
+            format_time(second_up(time), &TimeZone::UTC),
+            "2026-05-01 12:01:03+00:00"
+        );
+    }
+
+    #[test]
+    fn reservations_list_their_ends_in_the_zone_of_the_screen() {
+        let mut winter = active();
+        winter.name = "winter".into();
+        winter.expires_at = Some(ts("2026-12-12T14:00:00Z"));
+        let mut summer = active();
+        summer.name = "summer".into();
+        summer.expires_at = Some(ts("2026-07-12T13:00:00Z"));
+        let screen = Screen {
+            tz: new_york(),
+            width: None,
+        };
+        let text = plain(&super::reservation_table(
+            &reservations(vec![winter, summer]),
+            &screen,
+        ));
+        let rows = rows_from(&text, "╭");
+        assert_eq!(rows[1][7], "2026-12-12 09:00-05:00", "{text}");
+        assert_eq!(rows[2][7], "2026-07-12 09:00-04:00", "{text}");
     }
 
     #[test]
     fn empty_name_is_a_dash() {
         let text = job_detail(&job("a", "u", Some(""), JobStatus::Queued));
-        assert!(text.contains("Name         : \u{2014}\n"), "{text}");
+        assert_eq!(value(&text, "Name"), "\u{2014}", "{text}");
     }
 
     #[test]
     fn columns_stay_aligned_with_non_ascii_names_and_long_ids() {
+        use unicode_width::UnicodeWidthStr as _;
         let jobs = [
             job(
                 "0123456789abcdef0123",
@@ -865,26 +1065,28 @@ mod tests {
                 Some("tr\u{e4}in-\u{3b1}\u{3b2}"),
                 JobStatus::Queued,
             ),
-            job("b2c3d4e5f6a1", "bob", Some("plain"), JobStatus::Running),
+            job(
+                "b2c3d4e5f6a1",
+                "bob",
+                Some("学習ジョブ"),
+                JobStatus::Running,
+            ),
         ];
         let text = job_table(&jobs, true);
-        let lines: Vec<&str> = text.lines().collect();
-        let column = lines[0].find("SCRIPT").unwrap();
-        let scripts: Vec<String> = [lines[2], lines[3]]
-            .iter()
-            .map(|l| l.chars().skip(column).collect())
-            .collect();
+        let widths: Vec<usize> = text.lines().map(str::width).collect();
+        assert!(widths.iter().all(|&w| w == widths[0]), "{text}");
+        let rows = rows_from(&text, "╭");
         assert_eq!(
-            scripts,
-            ["/home/z\u{f6}e/job.sh", "/home/bob/job.sh"],
+            rows[1][..3],
+            [
+                "0123456789abcdef0123",
+                "z\u{f6}e",
+                "tr\u{e4}in-\u{3b1}\u{3b2}"
+            ],
             "{text}"
         );
-        let widest = lines.iter().map(|l| l.chars().count()).max().unwrap();
-        assert_eq!(lines[1].chars().count(), widest, "{text}");
-        assert!(
-            lines[2].starts_with("0123456789abcdef0123  z\u{f6}e"),
-            "{text}"
-        );
+        assert_eq!(rows[1].last(), Some(&"/home/z\u{f6}e/job.sh"), "{text}");
+        assert_eq!(rows[2][2], "学習ジョブ", "{text}");
     }
 
     /// A job whose every text field carries an escape sequence and a line break.
@@ -904,36 +1106,32 @@ mod tests {
     #[test]
     fn table_escapes_control_characters() {
         let text = job_table(&[hostile_job()], true);
-        assert_eq!(text.lines().count(), 3, "{text}");
+        assert_eq!(text.lines().count(), 5, "{text}");
         assert!(!text.contains('\u{1b}'), "{text:?}");
-        let row = text.lines().nth(2).unwrap();
-        for shown in [
-            r"id\x1b[31m\x0aforged",
-            r"user\x1b[31m\x0aforged",
-            r"/s\x1b[31m\x0aforged",
-        ] {
-            assert!(row.contains(shown), "{shown} in {row}");
-        }
+        let row = &rows_from(&text, "╭")[1];
+        assert_eq!(row[0], r"id\x1b[31m\x0aforged");
+        assert_eq!(row[1], r"user\x1b[31m\x0aforged");
+        assert_eq!(row[row.len() - 1], r"/s\x1b[31m\x0aforged");
         // The name is cut to its column after the escaping.
-        assert!(row.contains(r"  name\x1b[31m\x0aforg  running"), "{row}");
+        assert_eq!(row[2], "name\\x1b[31m\\x0afor\u{2026}");
     }
 
     #[test]
     fn detail_escapes_control_characters() {
-        let plain = job_detail(&job("a", "u", Some("n"), JobStatus::Running));
+        let plain_detail = job_detail(&job("a", "u", Some("n"), JobStatus::Running));
         let text = job_detail(&hostile_job());
-        assert_eq!(text.lines().count(), plain.lines().count(), "{text}");
+        assert_eq!(text.lines().count(), plain_detail.lines().count(), "{text}");
         assert!(!text.contains('\u{1b}'), "{text:?}");
-        for line in [
-            r"ID           : id\x1b[31m\x0aforged",
-            r"Name         : name\x1b[31m\x0aforged",
-            r"User         : user\x1b[31m\x0aforged",
-            r"Script       : /s\x1b[31m\x0aforged",
-            r"Workdir      : /w\x1b[31m\x0aforged",
-            r"Stdout log   : /o\x1b[31m\x0aforged",
-            r"Stderr log   : /e\x1b[31m\x0aforged",
+        for (label, shown) in [
+            ("ID", r"id\x1b[31m\x0aforged"),
+            ("Name", r"name\x1b[31m\x0aforged"),
+            ("User", r"user\x1b[31m\x0aforged"),
+            ("Script", r"/s\x1b[31m\x0aforged"),
+            ("Workdir", r"/w\x1b[31m\x0aforged"),
+            ("Stdout log", r"/o\x1b[31m\x0aforged"),
+            ("Stderr log", r"/e\x1b[31m\x0aforged"),
         ] {
-            assert!(text.lines().any(|l| l == line), "{line} in\n{text}");
+            assert_eq!(value(&text, label), shown, "{text}");
         }
     }
 
@@ -941,8 +1139,9 @@ mod tests {
     fn missing_script_is_a_dash() {
         let mut j = job("a", "u", None, JobStatus::Queued);
         j.script_path = None;
-        assert!(job_table(&[j.clone()], true).ends_with("  \u{2014}"));
-        assert!(job_detail(&j).contains("Script       : \u{2014}\n"));
+        let table = job_table(&[j.clone()], true);
+        assert_eq!(rows_from(&table, "╭")[1].last(), Some(&"\u{2014}"));
+        assert_eq!(value(&job_detail(&j), "Script"), "\u{2014}");
     }
 
     fn resources() -> ResourceResponse {
@@ -1025,31 +1224,22 @@ mod tests {
                 ..resources()
             };
             let text = resources_view(&res, &[]);
-            let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-            let at = lines
-                .iter()
-                .position(|l| l.starts_with("Walltime"))
-                .unwrap();
-            assert_eq!(lines.len(), at + 2, "{text}");
-            lines[at + 1].clone()
+            assert_eq!(labels(&text).last().unwrap(), "Reservations", "{text}");
+            value(&text, "Reservations")
         };
-        assert_eq!(
-            row(ReservationMode::Admin, Some(2), None),
-            "Reservations  admin only"
-        );
+        assert_eq!(row(ReservationMode::Admin, Some(2), None), "admin only");
         assert_eq!(
             row(ReservationMode::SelfService, None, None),
-            "Reservations  self-service (no limits)"
+            "self-service (no limits)"
         );
         assert_eq!(
             row(ReservationMode::SelfService, Some(2), Some(604_800)),
-            "Reservations  self-service (at most 2 GPUs, at most 7d)"
+            "self-service (at most 2 GPUs, at most 7d)"
         );
         let res: ResourceResponse = serde_json::from_value(older_payload()).unwrap();
-        assert!(
-            resources_view(&res, &[]).ends_with("\nReservations  admin only"),
-            "{}",
-            resources_view(&res, &[])
+        assert_eq!(
+            value(&resources_view(&res, &[]), "Reservations"),
+            "admin only"
         );
     }
 
@@ -1058,7 +1248,7 @@ mod tests {
         let mut res = resources();
         res.enforce_mem = false;
         res.mem_enforced = false;
-        assert!(resources_view(&res, &[]).contains("Memory limit         off"));
+        assert_eq!(value(&resources_view(&res, &[]), "Memory limit"), "off");
     }
 
     #[test]
@@ -1070,34 +1260,26 @@ mod tests {
 
     // Ports of tests/test_cli_resources.py::TestPrintResources.
 
-    fn view_lines(res: &ResourceResponse) -> Vec<String> {
+    fn view(res: &ResourceResponse) -> String {
         resources_view(res, &[])
-            .lines()
-            .map(str::to_owned)
-            .collect()
     }
 
     #[test]
     fn prints_free_gpu_ids_and_gpu_block() {
-        let lines = view_lines(&resources());
-        assert!(
-            lines.contains(&"Free GPU IDs       0,2,3".to_owned()),
-            "{lines:#?}"
-        );
-        assert!(
-            lines.contains(
-                &"GPU block              2  (largest run of consecutive free GPU IDs)".to_owned()
-            ),
-            "{lines:#?}"
+        let text = view(&resources());
+        assert_eq!(value(&text, "Free GPU IDs"), "0,2,3");
+        assert_eq!(
+            value(&text, "GPU block"),
+            "2 (largest run of consecutive free GPU IDs)"
         );
     }
 
     #[test]
     fn free_gpu_lines_follow_the_gpu_ids_line() {
-        let lines = view_lines(&resources());
-        let at = lines.iter().position(|l| l.starts_with("GPU IDs")).unwrap();
-        assert!(lines[at + 1].starts_with("Free GPU IDs"));
-        assert!(lines[at + 2].starts_with("GPU block"));
+        let labels = labels(&view(&resources()));
+        let at = labels.iter().position(|l| l == "GPU IDs").unwrap();
+        assert_eq!(labels[at + 1], "Free GPU IDs");
+        assert_eq!(labels[at + 2], "GPU block");
     }
 
     #[test]
@@ -1105,16 +1287,11 @@ mod tests {
         let mut res = resources();
         res.free_gpu_ids = vec![];
         res.max_contiguous_free_gpus = 0;
-        let lines = view_lines(&res);
-        assert!(
-            lines.contains(&"Free GPU IDs           \u{2014}".to_owned()),
-            "{lines:#?}"
-        );
-        assert!(
-            lines.contains(
-                &"GPU block              0  (largest run of consecutive free GPU IDs)".to_owned()
-            ),
-            "{lines:#?}"
+        let text = view(&res);
+        assert_eq!(value(&text, "Free GPU IDs"), "\u{2014}");
+        assert_eq!(
+            value(&text, "GPU block"),
+            "0 (largest run of consecutive free GPU IDs)"
         );
     }
 
@@ -1124,9 +1301,9 @@ mod tests {
     fn older_server_payload_prints_the_defaults() {
         let res: ResourceResponse = serde_json::from_value(older_payload()).unwrap();
         let text = resources_view(&res, &[]);
-        assert!(text.contains("Free GPU IDs           \u{2014}"), "{text}");
-        assert!(text.contains("GPU IDs          0,1,2,3"), "{text}");
-        assert!(text.contains("Memory(MB)"), "{text}");
+        assert_eq!(value(&text, "Free GPU IDs"), "\u{2014}");
+        assert_eq!(value(&text, "GPU IDs"), "0,1,2,3");
+        assert_eq!(value(&text, "Memory"), "128G");
     }
 
     // Ports of tests/test_cli_resources.py::TestParseResource.
@@ -1353,14 +1530,23 @@ mod tests {
     fn reservation_detail_escapes_control_characters() {
         let text = reservation_detail(&hostile_reservation());
         assert!(!text.contains('\u{1b}'), "{text:?}");
-        for line in [
-            r"Name         : name\x1b[31m\x0aforged",
-            r"Owner        : owner\x1b[31m\x0aforged",
-            r"Members      : owner\x1b[31m\x0aforged, member\x1b[31m\x0aforged",
-            r"Waiting for  : job job\x1b[31m\x0aforged (user\x1b[31m\x0aforged): GPU 1 (no walltime)",
-            r"Estimate     : no estimate: job job\x1b[31m\x0aforged has no walltime",
+        for (label, shown) in [
+            ("Name", r"name\x1b[31m\x0aforged"),
+            ("Owner", r"owner\x1b[31m\x0aforged"),
+            (
+                "Members",
+                r"owner\x1b[31m\x0aforged, member\x1b[31m\x0aforged",
+            ),
+            (
+                "Waiting for",
+                r"job job\x1b[31m\x0aforged (user\x1b[31m\x0aforged): GPU 1 (no walltime)",
+            ),
+            (
+                "Estimate",
+                r"no estimate: job job\x1b[31m\x0aforged has no walltime",
+            ),
         ] {
-            assert!(text.lines().any(|l| l == line), "{line} in\n{text}");
+            assert_eq!(value(&text, label), shown, "{text}");
         }
     }
 
@@ -1368,11 +1554,7 @@ mod tests {
     fn an_owner_listed_among_the_members_is_shown_once() {
         let mut r = active();
         r.members = vec!["araka".into(), "sato".into()];
-        assert!(
-            reservation_detail(&r).contains("Members      : araka, sato\n"),
-            "{}",
-            reservation_detail(&r)
-        );
+        assert_eq!(value(&reservation_detail(&r), "Members"), "araka, sato");
     }
 
     #[test]
@@ -1429,16 +1611,33 @@ mod tests {
     fn resources_with_two_reservations() {
         let text = resources_view(&reserved_node(), &[active(), pending()]);
         insta::assert_snapshot!(text);
-        let lines: Vec<&str> = text.lines().collect();
-        let at = |prefix: &str| lines.iter().position(|l| l.starts_with(prefix)).unwrap();
-        assert!(at("Walltime") < at("SCOPE"), "{text}");
-        assert!(at("SCOPE") < at("NUMA"), "{text}");
+        let at = |head: &str| text.find(head).unwrap();
+        assert!(at("│ Reservations") < at("│ SCOPE"), "{text}");
+        assert!(at("│ SCOPE") < at("│ NUMA"), "{text}");
         assert_eq!(
-            lines[at("SCOPE") + 2..at("NUMA") - 1],
+            rows_from(&text, "│ SCOPE")[1..],
             [
-                "shared  4-7   48-95  500G  GPU 1/4, CPU 8/48, 48G/500G",
-                "araka   2-3   24-47  250G  GPU 1/2, CPU 8/24, 16G/250G",
-                "tanaka  0-1   0-23   250G  GPU 0/2, CPU 0/24, 0G/250G",
+                [
+                    "shared",
+                    "4-7",
+                    "48-95",
+                    "500G",
+                    "GPU 1/4, CPU 8/48, 48G/500G"
+                ],
+                [
+                    "araka",
+                    "2-3",
+                    "24-47",
+                    "250G",
+                    "GPU 1/2, CPU 8/24, 16G/250G"
+                ],
+                [
+                    "tanaka",
+                    "0-1",
+                    "0-23",
+                    "250G",
+                    "GPU 0/2, CPU 0/24, 0G/250G"
+                ],
             ],
             "{text}"
         );
@@ -1464,11 +1663,15 @@ mod tests {
             ..reserved_node()
         };
         let text = resources_view(&res, &[active()]);
-        let lines: Vec<&str> = text.lines().collect();
-        let at = lines.iter().position(|l| l.starts_with("SCOPE")).unwrap();
         assert_eq!(
-            lines[at + 2..at + 4],
-            ["araka  2-3   24-47  250G  GPU 1/2, CPU 8/24, 16G/250G", ""],
+            rows_from(&text, "│ SCOPE")[1..],
+            [[
+                "araka",
+                "2-3",
+                "24-47",
+                "250G",
+                "GPU 1/2, CPU 8/24, 16G/250G"
+            ]],
             "{text}"
         );
     }
@@ -1477,9 +1680,10 @@ mod tests {
     fn scope_table_escapes_control_characters() {
         let text = resources_view(&reserved_node(), &[hostile_reservation()]);
         assert!(!text.contains('\u{1b}'), "{text:?}");
-        assert!(
-            text.lines()
-                .any(|l| l.starts_with(r"name\x1b[31m\x0aforged  0-1   0-23   250G  GPU 0/2")),
+        let rows = rows_from(&text, "│ SCOPE");
+        assert_eq!(
+            rows[2][..4],
+            [r"name\x1b[31m\x0aforged", "0-1", "0-23", "250G"],
             "{text}"
         );
     }
@@ -1510,8 +1714,7 @@ mod tests {
             let mut j = job("a1b2c3d4e5f6", "alice", None, JobStatus::Queued);
             j.wait_reason = Some(reason);
             let detail = job_detail(&j);
-            let line = format!("Waiting      : {text}");
-            assert!(detail.lines().any(|l| l == line), "{line} in\n{detail}");
+            assert_eq!(value(&detail, "Waiting"), text, "{detail}");
             assert!(!detail.contains("Reservation"), "{detail}");
         }
     }
@@ -1521,10 +1724,10 @@ mod tests {
         let mut j = job("b2c3d4e5f6a1", "bob", Some("train"), JobStatus::Running);
         j.reservation = Some("lab\u{1b}[31m".into());
         let detail = job_detail(&j);
-        assert!(
-            detail.contains("Status       : running\nReservation  : lab\\x1b[31m\nCPUs"),
-            "{detail}"
-        );
+        let labels = labels(&detail);
+        let at = labels.iter().position(|l| l == "Status").unwrap();
+        assert_eq!(labels[at + 1..at + 3], ["Reservation", "CPUs"], "{detail}");
+        assert_eq!(value(&detail, "Reservation"), r"lab\x1b[31m");
         assert!(!detail.contains("Waiting"), "{detail}");
     }
 
@@ -1543,14 +1746,11 @@ mod tests {
         jobs[1].reservation = Some("tanaka-lab".into());
         let text = job_table(&jobs, true);
         insta::assert_snapshot!(text);
-        let lines: Vec<&str> = text.lines().collect();
-        let column = lines[0].find("RSV").unwrap();
-        let cells: Vec<String> = lines[2..]
-            .iter()
-            .map(|l| l.chars().skip(column).take(10).collect())
-            .collect();
-        assert_eq!(cells, ["araka     ", "tanaka-lab", "\u{2014}         "]);
-        assert!(lines[0].ends_with("RSV         SCRIPT"), "{text}");
+        let rows = rows_from(&text, "╭");
+        let column = rows[0].iter().position(|c| *c == "RSV").unwrap();
+        assert_eq!(rows[0][column + 1], "SCRIPT", "{text}");
+        let cells: Vec<&str> = rows[1..].iter().map(|r| r[column]).collect();
+        assert_eq!(cells, ["araka", "tanaka-lab", "\u{2014}"]);
     }
 
     #[test]
@@ -1566,11 +1766,11 @@ mod tests {
         j.reservation = Some("x".into());
         let text = job_table(&[j], false);
         assert!(
-            text.lines().next().unwrap().contains("  RSV  SCRIPT"),
+            text.lines().nth(1).unwrap().contains("│ RSV │ SCRIPT"),
             "{text}"
         );
         assert!(
-            text.lines().nth(2).unwrap().contains("  x    /home"),
+            text.lines().nth(3).unwrap().contains("│ x   │ /home"),
             "{text}"
         );
     }

@@ -4,6 +4,7 @@ mod cli;
 mod cmd;
 mod dashboard;
 mod env;
+mod grid;
 mod style;
 mod table;
 mod timearg;

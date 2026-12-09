@@ -2356,6 +2356,7 @@ dependencies = [
  "tokio",
  "tracing-journald",
  "tracing-subscriber",
+ "unicode-width",
 ]
 
 [[package]]

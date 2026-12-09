@@ -4,11 +4,11 @@ use qjob_api::reservation::ReservationMode;
 use qjob_api::resource::ResourceUpdateRequest;
 use qjob_core::units::{parse_mem_mb, parse_walltime_sec, py_repr};
 
-use super::super::{Failure, Outcome, api_message, block_on, client, println_out, println_styled};
+use super::super::{Failure, Outcome, api_message, block_on, client, println_styled};
 use crate::cli::{OnOff, ReservationModeArg, SetResourcesArgs};
 use crate::env::Env;
 use crate::style;
-use crate::table::resources_view;
+use crate::table::{Screen, resources_view};
 use crate::timearg::parse_duration;
 
 /// Sends the new limits to the API and shows the resulting resources.
@@ -18,7 +18,7 @@ pub fn run(args: &SetResourcesArgs, env: &Env) -> Outcome {
     let resources = block_on(client.set_resources(&request))?
         .map_err(|e| Failure::Message(api_message(&e, &[400])))?;
     println_styled(format_args!("Resources {}.", style::success("updated")))?;
-    println_out(&resources_view(&resources, &[]))
+    println_styled(resources_view(&resources, &[], &Screen::detect()))
 }
 
 /// Turns the arguments into a request, with Python's checks and messages.

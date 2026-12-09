@@ -62,6 +62,8 @@ impl Sandbox {
             .env_clear()
             .env("HOME", self.dir.path())
             .env("USER", "alice")
+            // Times print in the host's zone; the tests fix it.
+            .env("TZ", "UTC")
             .current_dir(self.dir.path())
             .arg("--env-file")
             .arg(env_file)
@@ -92,6 +94,23 @@ fn closed_url() -> String {
 
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The cells of one row of a boxed table, trimmed; a border line is one cell.
+fn cells(line: &str) -> Vec<&str> {
+    line.trim_start_matches('│')
+        .trim_end_matches('│')
+        .split('│')
+        .map(str::trim)
+        .collect()
+}
+
+/// The value of the row labelled `label` in a `label │ value` view.
+fn value(text: &str, label: &str) -> String {
+    text.lines()
+        .map(cells)
+        .find(|c| c.first() == Some(&label) && c.len() > 1)
+        .map_or_else(|| panic!("no {label} row in\n{text}"), |c| c[1].to_owned())
 }
 
 fn stderr(output: &Output) -> String {
@@ -651,27 +670,6 @@ fn value_options_accept_values_that_start_with_a_dash() {
 }
 
 #[test]
-fn output_does_not_depend_on_the_time_zone() {
-    let sandbox = Sandbox::new();
-    let api = Api::start();
-    let run = |zone: &str| {
-        let mut command = sandbox.command(
-            &sandbox.path("no-such-env-file"),
-            &api.url,
-            true,
-            &["status", "abc"],
-        );
-        stdout(&command.env("TZ", zone).output().unwrap())
-    };
-    let tokyo = run("Asia/Tokyo");
-    assert_eq!(tokyo, run("America/New_York"));
-    assert!(
-        tokyo.contains("Submitted    : 2026-05-01 12:00:00+00:00"),
-        "{tokyo}"
-    );
-}
-
-#[test]
 fn the_process_environment_beats_the_env_file() {
     let sandbox = Sandbox::new();
     let (from_file, from_process) = (closed_url(), closed_url());
@@ -846,7 +844,7 @@ fn submit_sends_the_absolute_path_workdir_and_overrides() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stderr(&output), "");
     let out = stdout(&output);
-    assert!(out.starts_with("Submitted job a1b2c3d4e5f6\nID"), "{out}");
+    assert!(out.starts_with("Submitted job a1b2c3d4e5f6\n╭"), "{out}");
     assert!(out.contains("queued"), "{out}");
 
     let requests = api.requests();
@@ -915,7 +913,7 @@ fn submit_names_the_reservation_of_the_job() {
     assert!(output.status.success(), "{}", stderr(&output));
     let out = stdout(&output);
     assert!(
-        out.starts_with("Submitted job a1b2c3d4e5f6\nReservation: lab\nID"),
+        out.starts_with("Submitted job a1b2c3d4e5f6\nReservation: lab\n╭"),
         "{out}"
     );
     assert_eq!(api.requests().len(), 1);
@@ -933,7 +931,7 @@ fn submit_into_a_pending_reservation_says_when_it_should_be_ready() {
     assert!(
         out.starts_with(
             "Submitted job a1b2c3d4e5f6\n\
-             Reservation: waiting (pending, ready by 2026-12-06 05:00+00:00 at the latest)\nID"
+             Reservation: waiting (pending, ready by 2026-12-06 05:00+00:00 at the latest)\n╭"
         ),
         "{out}"
     );
@@ -950,7 +948,8 @@ fn status_asks_for_ones_own_jobs_without_naming_a_user() {
     let output = sandbox.run(&api.url, &["status"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let out = stdout(&output);
-    assert!(out.starts_with("ID "), "{out}");
+    assert!(out.starts_with('╭'), "{out}");
+    assert!(out.lines().nth(1).unwrap().starts_with("│ ID "), "{out}");
     assert!(
         out.contains("a1b2c3d4e5f6") && out.contains("b2c3d4e5f6a1"),
         "{out}"
@@ -1000,11 +999,7 @@ fn status_of_one_job_and_of_a_missing_one() {
     let sandbox = Sandbox::new();
     let api = Api::start();
     let output = sandbox.run(&api.url, &["status", "abc"]);
-    assert!(
-        stdout(&output).starts_with("ID           : abc\n"),
-        "{}",
-        stdout(&output)
-    );
+    assert_eq!(value(&stdout(&output), "ID"), "abc");
     let output = sandbox.run(&api.url, &["status", "missing"]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(stderr(&output), "error: Job 'missing' not found.\n");
@@ -1113,9 +1108,13 @@ fn resources_prints_the_view() {
     let api = Api::start();
     let output = sandbox.run(&api.url, &["resources"]);
     let out = stdout(&output);
-    assert!(out.starts_with("RESOURCE "), "{out}");
-    assert!(out.contains("Free GPU IDs       0,2,3\n"), "{out}");
-    assert!(out.contains("Memory limit"), "{out}");
+    assert!(
+        out.lines().nth(1).unwrap().starts_with("│ RESOURCE "),
+        "{out}"
+    );
+    assert_eq!(value(&out, "Free GPU IDs"), "0,2,3", "{out}");
+    assert!(out.contains("│ Memory limit"), "{out}");
+    assert!(!out.contains('\x1b'), "{out}");
 }
 
 #[test]
@@ -1126,19 +1125,29 @@ fn resources_shows_the_shared_pool_and_each_reservation() {
     assert!(output.status.success(), "{}", stderr(&output));
     let out = stdout(&output);
     let lines: Vec<&str> = out.lines().collect();
-    let at = lines.iter().position(|l| l.starts_with("SCOPE")).unwrap();
-    assert_eq!(lines[at - 1], "", "{out}");
-    assert_eq!(lines[at], "SCOPE   GPUS  CPUS        MEM  USED", "{out}");
-    assert!(lines[at + 1].chars().all(|c| c == '-'), "{out}");
+    let at = lines.iter().position(|l| l.starts_with("│ SCOPE")).unwrap();
+    assert_eq!(lines[at - 2], "", "{out}");
+    assert_eq!(cells(lines[at]), ["SCOPE", "GPUS", "CPUS", "MEM", "USED"]);
+    let rows: Vec<Vec<&str>> = lines[at + 2..lines.len() - 1]
+        .iter()
+        .map(|l| cells(l))
+        .collect();
     assert_eq!(
-        lines[at + 2..],
+        rows,
         [
-            "shared  0-1   0-15,20-31  64G  GPU 1/2, CPU 8/28, 32G/64G",
-            "lab     2-3   16-19       64G  GPU 0/2, CPU 0/4, 0G/64G",
-            "solo    2-3   16-19       64G  GPU 0/2, CPU 0/4, 0G/64G",
+            [
+                "shared",
+                "0-1",
+                "0-15,20-31",
+                "64G",
+                "GPU 1/2, CPU 8/28, 32G/64G"
+            ],
+            ["lab", "2-3", "16-19", "64G", "GPU 0/2, CPU 0/4, 0G/64G"],
+            ["solo", "2-3", "16-19", "64G", "GPU 0/2, CPU 0/4, 0G/64G"],
         ],
         "{out}"
     );
+    assert!(lines[lines.len() - 1].starts_with('╰'), "{out}");
     assert_eq!(api.requests(), ["GET /resources ", "GET /reservations "]);
 }
 
@@ -1152,7 +1161,9 @@ fn resources_from_an_older_daemon_are_shown_as_before() {
     let output = sandbox.run(&api.url, &["resources"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stderr(&output), "");
-    let (before, _) = reserved.split_once("\n\nSCOPE").unwrap();
+    // Everything before the box of the scopes, which starts after a blank line.
+    let scope = reserved.find("│ SCOPE").unwrap();
+    let before = &reserved[..reserved[..scope].rfind("\n\n").unwrap()];
     assert_eq!(stdout(&output), format!("{before}\n"));
 }
 
@@ -1172,6 +1183,64 @@ fn errors_have_a_styled_prefix_and_a_plain_body_when_colors_are_forced() {
             "{ERROR}error:{ERROR:#} --limit must be greater than 0.\n",
             ERROR = AnsiColor::Red.on_default().bold()
         )
+    );
+}
+
+/// The host's zone, with its daylight-saving rules, decides how times print.
+#[test]
+fn times_are_shown_in_the_zone_of_the_host() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let detail = |tz: &str| {
+        let mut command = sandbox.command(
+            &sandbox.path("no-such-env-file"),
+            &api.url,
+            true,
+            &["status", "abc"],
+        );
+        let output = command.env("TZ", tz).output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        stdout(&output)
+    };
+    assert_eq!(
+        value(&detail("UTC"), "Submitted"),
+        "2026-05-01 12:00:00+00:00"
+    );
+    assert_eq!(
+        value(&detail("JST-9"), "Submitted"),
+        "2026-05-01 21:00:00+09:00"
+    );
+    assert_eq!(
+        value(&detail("Asia/Tokyo"), "Submitted"),
+        "2026-05-01 21:00:00+09:00"
+    );
+    // 1 May is in New York's summer time: EDT, four hours behind UTC, not EST's five.
+    for zone in ["America/New_York", "EST5EDT,M3.2.0,M11.1.0"] {
+        assert_eq!(
+            value(&detail(zone), "Submitted"),
+            "2026-05-01 08:00:00-04:00",
+            "{zone}"
+        );
+    }
+}
+
+#[test]
+fn tables_are_colored_when_colors_are_forced() {
+    let sandbox = Sandbox::new();
+    let api = Api::start();
+    let mut command = sandbox.command(
+        &sandbox.path("no-such-env-file"),
+        &api.url,
+        true,
+        &["status"],
+    );
+    let output = command.env("CLICOLOR_FORCE", "1").output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let queued = AnsiColor::Yellow.on_default();
+    assert!(
+        stdout(&output).contains(&format!("{queued}queued{queued:#}")),
+        "{}",
+        stdout(&output)
     );
 }
 
@@ -1362,9 +1431,23 @@ fn reservation_list_prints_the_table() {
     let output = sandbox.run(&api.url, &["reservation", "list"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let lines: Vec<String> = stdout(&output).lines().map(str::to_owned).collect();
-    assert!(lines[0].starts_with("NAME  OWNER  MEMBERS"), "{lines:#?}");
-    assert!(
-        lines[2].starts_with("lab   bob    bob, alice  active  2-3   16-19  64G"),
+    assert_eq!(
+        cells(&lines[1])[..3],
+        ["NAME", "OWNER", "MEMBERS"],
+        "{lines:#?}"
+    );
+    assert_eq!(
+        cells(&lines[3]),
+        [
+            "lab",
+            "bob",
+            "bob, alice",
+            "active",
+            "2-3",
+            "16-19",
+            "64G",
+            "2026-12-12 09:00+00:00"
+        ],
         "{lines:#?}"
     );
     assert_eq!(
@@ -1383,8 +1466,8 @@ fn reservation_show_without_a_name_shows_ones_own() {
     let output = sandbox.run(&api.url, &["reservation", "show"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let out = stdout(&output);
-    assert!(out.starts_with("Name         : lab\n"), "{out}");
-    assert!(out.contains("Members      : bob, alice\n"), "{out}");
+    assert_eq!(value(&out, "Name"), "lab", "{out}");
+    assert_eq!(value(&out, "Members"), "bob, alice", "{out}");
     assert_eq!(api.requests(), ["GET /auth/whoami ", "GET /reservations "]);
 }
 
@@ -1393,11 +1476,7 @@ fn reservation_show_of_a_named_one_and_of_a_missing_one() {
     let sandbox = Sandbox::new();
     let api = Api::start();
     let output = sandbox.run(&api.url, &["reservation", "show", "solo"]);
-    assert!(
-        stdout(&output).starts_with("Name         : solo\n"),
-        "{}",
-        stdout(&output)
-    );
+    assert_eq!(value(&stdout(&output), "Name"), "solo");
     let output = sandbox.run(&api.url, &["reservation", "show", "missing"]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(stderr(&output), "error: Reservation 'missing' not found.\n");
@@ -1474,10 +1553,11 @@ fn reservation_create_sends_the_request_and_shows_the_result() {
     );
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
-        stdout(&output).starts_with("Created reservation lab\nName         : lab\n"),
+        stdout(&output).starts_with("Created reservation lab\n╭"),
         "{}",
         stdout(&output)
     );
+    assert_eq!(value(&stdout(&output), "Name"), "lab");
     let requests = api.requests();
     assert_eq!(requests.len(), 1);
     assert!(
@@ -1564,10 +1644,11 @@ fn reservation_update_patches_the_named_one() {
     );
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
-        stdout(&output).starts_with("Updated reservation lab\nName         : lab\n"),
+        stdout(&output).starts_with("Updated reservation lab\n╭"),
         "{}",
         stdout(&output)
     );
+    assert_eq!(value(&stdout(&output), "Name"), "lab");
     let requests = api.requests();
     assert!(
         requests[0].starts_with("PATCH /reservations/lab "),
@@ -1715,11 +1796,7 @@ fn set_resources_sends_the_reservation_settings() {
         stdout(&output)
     );
     // The settings as the daemon answers them, which this one does not know.
-    assert!(
-        stdout(&output).ends_with("\nReservations  admin only\n"),
-        "{}",
-        stdout(&output)
-    );
+    assert_eq!(value(&stdout(&output), "Reservations"), "admin only");
     assert_eq!(
         api.requests(),
         [

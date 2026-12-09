@@ -13,7 +13,7 @@ use super::{Failure, Outcome, block_on, client, println_out, println_styled};
 use crate::cli::SubmitArgs;
 use crate::env::Env;
 use crate::style;
-use crate::table::{job_table, reservation_line};
+use crate::table::{Screen, job_table, reservation_line};
 use crate::volatile::{VolatileEnv, volatile_root};
 
 /// Validates the script, warns about volatile locations, submits it and shows the new job.
@@ -44,10 +44,11 @@ pub fn run(args: &SubmitArgs, env: &Env) -> Outcome {
         style::success("Submitted"),
         job.id
     ))?;
-    if let Some(line) = reservation_line(&job, reservation.as_ref()) {
+    let screen = Screen::detect();
+    if let Some(line) = reservation_line(&job, reservation.as_ref(), &screen.tz) {
         println_out(&line)?;
     }
-    println_out(&job_table(&[job], true))
+    println_styled(job_table(&[job], true, &screen))
 }
 
 /// Submits the job and, when it waits for its reservation to activate, reads that reservation.

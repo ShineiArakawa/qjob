@@ -18,7 +18,9 @@ This page describes the commands that every user runs.
 
 The commands talk to the daemon at `QJOB_API_URL` (default `http://127.0.0.1:8000`) and send the token stored in `~/.config/qjob/token`. Every command accepts `--env-file <FILE>` (default `.env` in the current directory); see [Configuration](configuration.md).
 
-Timestamps are printed in UTC.
+Lists and details are drawn as tables in boxes. On a terminal, states are colored (`running` in cyan, `queued` in yellow, `done` in green, `failed` in red), and a table wider than the terminal shortens its long values: a script path loses its start, keeping the file name, and a value in `qjob status <job_id>` or `qjob reservation show` continues on the next line. When the output goes to a pipe or a file, or `NO_COLOR` is set, colors are left out and nothing is shortened; `CLICOLOR_FORCE=1` keeps the colors.
+
+Times are printed in the local time zone of the machine that runs `qjob`, which is the `TZ` environment variable or else `/etc/localtime`, followed by the UTC offset the time has on its own date. In a zone with daylight saving time, a time in summer carries the summer offset and a time in winter the standard one: in New York, `2026-07-01 08:00:00-04:00` and `2026-12-01 07:00:00-05:00`. Run a command with `TZ=UTC` to see the times in UTC.
 
 ## Submit a job
 
@@ -50,9 +52,20 @@ qjob status --sort priority
 qjob status --all
 ```
 
-Without a job ID, `qjob status` lists the caller's own jobs, one per line with the absolute path of the script last: by default the 20 most recently submitted, newest first. Use `-n/--limit N` to show a different number of jobs (at most 1000), `--all` to fetch all matching jobs, `--sort submitted|started|finished|priority|user` to change ordering, or `--since` to show jobs submitted after a relative duration (`30m`, `24h`, `7d`) or an ISO date or date and time. A date, or a date and time without a UTC offset, is read in the local time zone (a date stands for its midnight); one with an offset, such as `Z` or `+09:00`, is taken as given. The times in the output are UTC.
+Without a job ID, `qjob status` lists the caller's own jobs, one per line with the absolute path of the script last: by default the 20 most recently submitted, newest first. Use `-n/--limit N` to show a different number of jobs (at most 1000), `--all` to fetch all matching jobs, `--sort submitted|started|finished|priority|user` to change ordering, or `--since` to show jobs submitted after a relative duration (`30m`, `24h`, `7d`) or an ISO date or date and time. A date, or a date and time without a UTC offset, is read in the local time zone (a date stands for its midnight); one with an offset, such as `Z` or `+09:00`, is taken as given. The times in the output are local time.
 
 `qjob status <job_id>` shows one job in detail: the requested CPUs and GPUs with the IDs that were assigned, the memory request, the walltime, the times, the exit code, the script, the working directory and the log files. A failed job also shows its `Fail reason`, and a job with a recorded peak shows `Peak memory` (see [Memory limits](job-lifecycle.md#memory-limits)). A job of a reservation shows it in a `Reservation` row, and a queued job that waits for more than its turn says why in a `Waiting` row (see [Jobs in a reservation](reservations.md#jobs-in-a-reservation)). When a listed job belongs to a reservation, the list gets an `RSV` column with the reservation's name (`—` for the shared pool).
+
+```text
+$ qjob status --all-users
+╭──────────────┬──────┬───────────────┬─────────┬─────┬─────┬─────┬───────┬─────────────────────────╮
+│ ID           │ USER │ NAME          │ STATUS  │ CPU │ GPU │ PRI │ RSV   │ SCRIPT                  │
+├──────────────┼──────┼───────────────┼─────────┼─────┼─────┼─────┼───────┼─────────────────────────┤
+│ 7aa12586157f │ bob  │ train         │ queued  │   4 │   1 │  50 │ alice │ /home/bob/work/train.sh │
+│ 3c41d9e07b2a │ bob  │ preprocess    │ running │   4 │   0 │  50 │ —     │ /home/bob/work/prep.sh  │
+│ e5b0a2f8c913 │ bob  │ eval-baseline │ done    │   8 │   1 │  50 │ —     │ /home/bob/work/eval.sh  │
+╰──────────────┴──────┴───────────────┴─────────┴─────┴─────┴─────┴───────┴─────────────────────────╯
+```
 
 Additional filters:
 
@@ -91,7 +104,7 @@ The API returns a bounded tail of the selected log stream. The default maximum i
 qjob resources
 ```
 
-This prints configured totals, current usage, free resources, configured GPU IDs, the GPU IDs that are free right now, the size of the largest block of consecutive free GPU IDs, whether the memory limit is on (and effective), the configured maximum walltime, and who may create reservations (the `Reservations` row: `admin only`, or `self-service` with its limits; see [Who may reserve](reservations.md#who-may-reserve)). When the host has two or more NUMA nodes, a per-node table follows with the CPUs and GPUs of each node and how many are free.
+This prints configured totals, current usage and free resources with a usage bar (green, yellow from 80%, red from 95%; memory in gigabytes), then configured GPU IDs, the GPU IDs that are free right now, the size of the largest block of consecutive free GPU IDs, whether the memory limit is on (and effective), the configured maximum walltime, and who may create reservations (the `Reservations` row: `admin only`, or `self-service` with its limits; see [Who may reserve](reservations.md#who-may-reserve)). When the host has two or more NUMA nodes, a per-node table follows with the CPUs and GPUs of each node and how many are free.
 
 The free IDs are on the `Free GPU IDs` line (`—` when none is free) and the largest block is on the `GPU block` line. A job that requests GPUs needs a free block at least as large as its GPU request: if `GPU block` is smaller than the request, the job waits even when the `GPUs` row shows enough free devices. The `GPUs` row is a count, whereas the two GPU lines are computed from the GPUs assigned to running (and cancelling) jobs; they can disagree for as long as a job keeps running on GPU IDs that a reconfiguration removed from the configured list.
 
@@ -99,23 +112,30 @@ When reservations exist (see [Resource reservations](reservations.md)), a table 
 
 ```text
 $ qjob resources
-RESOURCE           TOTAL      USED      FREE
---------------------------------------------
-CPUs                  16         4        12
-GPUs                   4         1         3
-GPU IDs          0,1,2,3
-Free GPU IDs       1,2,3
-GPU block              3  (largest run of consecutive free GPU IDs)
-Memory(MB)         65536      1024     64512
-Memory limit          on
-Walltime        24:00:00
-Reservations  self-service (at most 2 GPUs, at most 7d)
+╭──────────┬───────┬──────┬──────┬───────────────────────────╮
+│ RESOURCE │ TOTAL │ USED │ FREE │ USAGE                     │
+├──────────┼───────┼──────┼──────┼───────────────────────────┤
+│ CPUs     │    16 │    4 │   12 │ █████░░░░░░░░░░░░░░░  25% │
+│ GPUs     │     4 │    1 │    3 │ █████░░░░░░░░░░░░░░░  25% │
+│ Memory   │   64G │   1G │  63G │ ░░░░░░░░░░░░░░░░░░░░   2% │
+╰──────────┴───────┴──────┴──────┴───────────────────────────╯
 
-SCOPE   GPUS  CPUS   MEM  USED
---------------------------------------------------
-shared  3     12-15  16G  GPU 0/1, CPU 0/4, 1G/16G
-alice   0-1   0-7    32G  GPU 1/2, CPU 4/8, 0G/32G
-dave    2     8-11   16G  GPU 0/1, CPU 0/4, 0G/16G
+╭──────────────┬─────────────────────────────────────────────╮
+│ GPU IDs      │ 0,1,2,3                                     │
+│ Free GPU IDs │ 1,2,3                                       │
+│ GPU block    │ 3 (largest run of consecutive free GPU IDs) │
+│ Memory limit │ on                                          │
+│ Walltime     │ 24:00:00                                    │
+│ Reservations │ self-service (at most 2 GPUs, at most 7d)   │
+╰──────────────┴─────────────────────────────────────────────╯
+
+╭────────┬──────┬───────┬─────┬──────────────────────────╮
+│ SCOPE  │ GPUS │ CPUS  │ MEM │ USED                     │
+├────────┼──────┼───────┼─────┼──────────────────────────┤
+│ shared │ 3    │ 12-15 │ 16G │ GPU 0/1, CPU 0/4, 1G/16G │
+│ alice  │ 0-1  │ 0-7   │ 32G │ GPU 1/2, CPU 4/8, 0G/32G │
+│ dave   │ 2    │ 8-11  │ 16G │ GPU 0/1, CPU 0/4, 0G/16G │
+╰────────┴──────┴───────┴─────┴──────────────────────────╯
 ```
 
 Here a job of carol, started in the shared pool before alice reserved GPUs 0 and 1, still runs on GPU 0 and CPUs 0-3: its IDs count in `alice`, its 1 GB of memory in `shared`.

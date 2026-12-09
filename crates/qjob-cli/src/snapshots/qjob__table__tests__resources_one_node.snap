@@ -2,14 +2,19 @@
 source: crates/qjob-cli/src/table.rs
 expression: "resources_view(&res, &[])"
 ---
-RESOURCE           TOTAL      USED      FREE
---------------------------------------------
-CPUs                  32         8        24
-GPUs                   4         2         2
-GPU IDs          0,1,2,3
-Free GPU IDs       0,2,3
-GPU block              2  (largest run of consecutive free GPU IDs)
-Memory(MB)        131072     32768     98304
-Memory limit          on
-Walltime               —
-Reservations  admin only
+╭──────────┬───────┬──────┬──────┬───────────────────────────╮
+│ RESOURCE │ TOTAL │ USED │ FREE │ USAGE                     │
+├──────────┼───────┼──────┼──────┼───────────────────────────┤
+│ CPUs     │    32 │    8 │   24 │ █████░░░░░░░░░░░░░░░  25% │
+│ GPUs     │     4 │    2 │    2 │ ██████████░░░░░░░░░░  50% │
+│ Memory   │  128G │  32G │  96G │ █████░░░░░░░░░░░░░░░  25% │
+╰──────────┴───────┴──────┴──────┴───────────────────────────╯
+
+╭──────────────┬─────────────────────────────────────────────╮
+│ GPU IDs      │ 0,1,2,3                                     │
+│ Free GPU IDs │ 0,2,3                                       │
+│ GPU block    │ 2 (largest run of consecutive free GPU IDs) │
+│ Memory limit │ on                                          │
+│ Walltime     │ —                                           │
+│ Reservations │ admin only                                  │
+╰──────────────┴─────────────────────────────────────────────╯

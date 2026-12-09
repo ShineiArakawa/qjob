@@ -2,8 +2,10 @@
 source: crates/qjob-cli/src/table.rs
 expression: "job_table(&three_jobs(), false)"
 ---
-ID            NAME                  STATUS      CPU  GPU  PRI  SCRIPT
----------------------------------------------------------------------------------------------
-a1b2c3d4e5f6  prep                  queued        4    1   50  /home/alice/job.sh
-b2c3d4e5f6a1  train-a-very-long-jo  running       4    2   80  /home/bob/job.sh
-c3d4e5f6a1b2                        failed       16    0    5  /home/carol-longer-name/job.sh
+╭──────────────┬──────────────────────┬─────────┬─────┬─────┬─────┬────────────────────────────────╮
+│ ID           │ NAME                 │ STATUS  │ CPU │ GPU │ PRI │ SCRIPT                         │
+├──────────────┼──────────────────────┼─────────┼─────┼─────┼─────┼────────────────────────────────┤
+│ a1b2c3d4e5f6 │ prep                 │ queued  │   4 │   1 │  50 │ /home/alice/job.sh             │
+│ b2c3d4e5f6a1 │ train-a-very-long-j… │ running │   4 │   2 │  80 │ /home/bob/job.sh               │
+│ c3d4e5f6a1b2 │                      │ failed  │  16 │   0 │   5 │ /home/carol-longer-name/job.sh │
+╰──────────────┴──────────────────────┴─────────┴─────┴─────┴─────┴────────────────────────────────╯

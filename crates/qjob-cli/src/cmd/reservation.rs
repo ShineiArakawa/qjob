@@ -9,13 +9,11 @@ use qjob_client::{Client, ClientError};
 use qjob_core::units::py_repr;
 
 use super::admin::resources::{parse_gpu_ids, parse_mem};
-use super::{
-    Failure, Outcome, api_message, block_on, client, confirm, println_out, println_styled,
-};
+use super::{Failure, Outcome, api_message, block_on, client, confirm, println_styled};
 use crate::cli::{DeadlineArgs, ReservationCommand, ReservationCreateArgs, ReservationUpdateArgs};
 use crate::env::Env;
 use crate::style;
-use crate::table::{reservation_detail, reservation_table, shown};
+use crate::table::{Screen, reservation_detail, reservation_table, shown};
 use crate::timearg::{Yearless, parse_duration, parse_time};
 
 /// Statuses whose `detail` is shown as it is: the daemon says there what to do instead.
@@ -42,12 +40,12 @@ pub fn run(command: &ReservationCommand, env: &Env) -> Outcome {
         ReservationCommand::List => {
             let client = client(env)?;
             let list = block_on(client.reservations())?.map_err(|e| api_failure(&e))?;
-            println_out(&reservation_table(&list))
+            println_styled(reservation_table(&list, &Screen::detect()))
         }
         ReservationCommand::Show { name } => {
             let client = client(env)?;
             let reservation = block_on(show(&client, name.as_deref()))??;
-            println_out(&reservation_detail(&reservation))
+            println_styled(reservation_detail(&reservation, &Screen::detect()))
         }
         ReservationCommand::Update(args) => {
             let request = update_request(args, Timestamp::now(), &TimeZone::system())
@@ -230,7 +228,7 @@ fn print_result(verb: &str, reservation: &ReservationResponse) -> Outcome {
         style::success(verb),
         shown(&reservation.name)
     ))?;
-    println_out(&reservation_detail(reservation))
+    println_styled(reservation_detail(reservation, &Screen::detect()))
 }
 
 fn aborted() -> Failure {

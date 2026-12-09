@@ -2,9 +2,9 @@
 
 use qjob_api::job::JobListQuery;
 
-use super::super::{Failure, Outcome, api_message, block_on, client, println_out};
+use super::super::{Failure, Outcome, api_message, block_on, client, println_out, println_styled};
 use crate::env::Env;
-use crate::table::job_table;
+use crate::table::{Screen, job_table};
 
 /// Lists the jobs of all users, optionally in one state.
 pub fn run(status: Option<String>, env: &Env) -> Outcome {
@@ -23,5 +23,5 @@ pub fn run(status: Option<String>, env: &Env) -> Outcome {
     if jobs.is_empty() {
         return println_out("No jobs found.");
     }
-    println_out(&job_table(&jobs, true))
+    println_styled(job_table(&jobs, true, &Screen::detect()))
 }

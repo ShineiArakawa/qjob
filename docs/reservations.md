@@ -29,18 +29,20 @@ The GPUs are named with `--gpu-ids`, or counted with `--gpus N`. Named IDs need 
 ```text
 $ qjob reservation create --gpu-ids 0,1 --until 12-12T18:00 --member bob
 Created reservation alice
-Name         : alice
-Owner        : alice
-Members      : alice, bob
-Status       : pending
-GPUs         : 0-1 (1 in use, free: 1)
-CPUs         : 0-7 (4 in use)
-Memory       : 32768 MB (0 MB in use)
-Created      : 2026-12-05 13:41:48.752674+00:00
-Activated    : —
-Until        : 2026-12-12 09:00:00+00:00
-Waiting for  : job fd2caa786177 (carol): GPU 0, CPU 0-3 (ends by 2026-12-05 15:41:43.266211+00:00)
-Estimate     : ready by 2026-12-05 15:41:43.266211+00:00 at the latest
+╭─────────────┬──────────────────────────────────────────────────────────────────────────────╮
+│ Name        │ alice                                                                        │
+│ Owner       │ alice                                                                        │
+│ Members     │ alice, bob                                                                   │
+│ Status      │ pending                                                                      │
+│ GPUs        │ 0-1 (1 in use, free: 1)                                                      │
+│ CPUs        │ 0-7 (4 in use)                                                               │
+│ Memory      │ 32G (0G in use)                                                              │
+│ Created     │ 2026-12-05 22:41:48+09:00                                                    │
+│ Activated   │ —                                                                            │
+│ Until       │ 2026-12-12 18:00:00+09:00                                                    │
+│ Waiting for │ job fd2caa786177 (carol): GPU 0, CPU 0-3 (ends by 2026-12-06 00:41:44+09:00) │
+│ Estimate    │ ready by 2026-12-06 00:41:44+09:00 at the latest                             │
+╰─────────────┴──────────────────────────────────────────────────────────────────────────────╯
 ```
 
 `in use` counts the reservation's IDs that running jobs hold, whoever they belong to, and the memory of the jobs it started. Then dave takes one GPU for three days, and qjob picks GPU 2, which is free; the reservation is active at once:
@@ -50,12 +52,15 @@ $ qjob reservation create --gpus 1 --for 3d
 Created reservation dave
 ...
 $ qjob reservation list
-NAME   OWNER  MEMBERS     STATE    GPUS  CPUS  MEM  UNTIL
---------------------------------------------------------------------------
-alice  alice  alice, bob  pending  0-1   0-7   32G  2026-12-12 09:00+00:00
-                          waiting for job fd2caa786177 (carol): GPU 0, CPU 0-3
-                          ready by 2026-12-05 15:42+00:00 at the latest
-dave   dave   dave        active   2     8-11  16G  2026-12-08 13:41+00:00
+╭───────┬───────┬────────────┬─────────┬──────┬──────┬─────┬────────────────────────╮
+│ NAME  │ OWNER │ MEMBERS    │ STATE   │ GPUS │ CPUS │ MEM │ UNTIL                  │
+├───────┼───────┼────────────┼─────────┼──────┼──────┼─────┼────────────────────────┤
+│ alice │ alice │ alice, bob │ pending │ 0-1  │ 0-7  │ 32G │ 2026-12-12 18:00+09:00 │
+│   ↳ waiting for job fd2caa786177 (carol): GPU 0, CPU 0-3                          │
+│   ↳ ready by 2026-12-06 00:42+09:00 at the latest                                 │
+├───────┬───────┬────────────┬─────────┬──────┬──────┬─────┬────────────────────────┤
+│ dave  │ dave  │ dave       │ active  │ 2    │ 8-11 │ 16G │ 2026-12-08 22:41+09:00 │
+╰───────┴───────┴────────────┴─────────┴──────┴──────┴─────┴────────────────────────╯
 
 Mode: self (at most 2 GPUs, at most 7d per reservation)
 ```
@@ -82,7 +87,7 @@ A reservation needs an end: give exactly one of these options. Only administrato
 | `--for DURATION` | That long after the reservation first becomes active, in whole days, hours and minutes (`3d`, `12h`, `90m`, `1d12h`). Time spent pending does not count. |
 | `--forever` | Never. Administrators only. |
 
-Times are printed in UTC: in full by `show`, `create` and `update`; to the minute by the list, `qjob submit` and the dashboard, where `ready by` is rounded up so that it stays an upper bound. Until a `--for` reservation becomes active, its end shows as `3d after ready`.
+Times are printed in local time with their UTC offset (see [Command line](cli.md)): to the second by `show`, `create` and `update`; to the minute by the list, `qjob submit` and the dashboard. `ready by` and `ends by` are rounded up, so that they stay upper bounds. Until a `--for` reservation becomes active, its end shows as `3d after ready`.
 
 When the end comes, the daemon removes the reservation at its next scheduling pass, at most `--poll-interval` seconds (default 30) later; a reservation with `--until` ends at that time even if it is still pending. Running jobs are not touched: they run to their end and count in the shared pool from then on. The members' queued jobs move to the shared queue.
 
@@ -116,7 +121,7 @@ Below a pending reservation, the list says what it waits for:
   ```text
   $ qjob submit train.sh
   Submitted job 7aa12586157f
-  Reservation: alice (pending, ready by 2026-12-05 15:42+00:00 at the latest)
+  Reservation: alice (pending, ready by 2026-12-06 00:42+09:00 at the latest)
   ```
 
 - A queued job that its reservation, or the shared pool as the reservations leave it now, cannot hold is skipped without holding up the jobs behind it, like a job that the configuration can never satisfy (see [GPU placement](scheduling.md#gpu-placement)). It stays `queued` and starts once its scope can hold it. This happens when a reservation is created or made smaller after the job was submitted, or when reservations leave the shared pool small for a while.
@@ -131,12 +136,14 @@ Below a pending reservation, the list says what it waits for:
 
 ```text
 $ qjob status 7aa12586157f
-ID           : 7aa12586157f
-Name         : train
-User         : bob
-Status       : queued
-Reservation  : alice
-Waiting      : reservation is pending
+╭─────────────┬───────────────────────────╮
+│ ID          │ 7aa12586157f              │
+│ Name        │ train                     │
+│ User        │ bob                       │
+│ Status      │ queued                    │
+│ Reservation │ alice                     │
+│ Waiting     │ reservation is pending    │
+│ CPUs        │ 4                         │
 ...
 ```
 

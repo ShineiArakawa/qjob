@@ -2,10 +2,12 @@
 source: crates/qjob-cli/src/table.rs
 expression: text
 ---
-NAME                    OWNER                    MEMBERS                                            STATE    GPUS  CPUS  MEM   UNTIL
----------------------------------------------------------------------------------------------------------------------------------------------
-name\x1b[31m\x0aforged  owner\x1b[31m\x0aforged  owner\x1b[31m\x0aforged, member\x1b[31m\x0aforged  pending  0-1   0-23  250G  3d after ready
-                                                                                                    waiting for job job\x1b[31m\x0aforged (user\x1b[31m\x0aforged): GPU 1
-                                                                                                    no estimate: job job\x1b[31m\x0aforged has no walltime
+╭────────────────────────┬─────────────────────────┬───────────────────────────────────────────────────┬─────────┬──────┬──────┬──────┬────────────────╮
+│ NAME                   │ OWNER                   │ MEMBERS                                           │ STATE   │ GPUS │ CPUS │  MEM │ UNTIL          │
+├────────────────────────┼─────────────────────────┼───────────────────────────────────────────────────┼─────────┼──────┼──────┼──────┼────────────────┤
+│ name\x1b[31m\x0aforged │ owner\x1b[31m\x0aforged │ owner\x1b[31m\x0aforged, member\x1b[31m\x0aforged │ pending │ 0-1  │ 0-23 │ 250G │ 3d after ready │
+│   ↳ waiting for job job\x1b[31m\x0aforged (user\x1b[31m\x0aforged): GPU 1                                                                            │
+│   ↳ no estimate: job job\x1b[31m\x0aforged has no walltime                                                                                           │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
 Mode: self (no limits)

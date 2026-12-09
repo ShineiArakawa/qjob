@@ -29,18 +29,20 @@ GPU は、`--gpu-ids` で ID を指定するか、`--gpus N` で枚数を指定�
 ```text
 $ qjob reservation create --gpu-ids 0,1 --until 12-12T18:00 --member bob
 Created reservation alice
-Name         : alice
-Owner        : alice
-Members      : alice, bob
-Status       : pending
-GPUs         : 0-1 (1 in use, free: 1)
-CPUs         : 0-7 (4 in use)
-Memory       : 32768 MB (0 MB in use)
-Created      : 2026-12-05 13:41:48.752674+00:00
-Activated    : —
-Until        : 2026-12-12 09:00:00+00:00
-Waiting for  : job fd2caa786177 (carol): GPU 0, CPU 0-3 (ends by 2026-12-05 15:41:43.266211+00:00)
-Estimate     : ready by 2026-12-05 15:41:43.266211+00:00 at the latest
+╭─────────────┬──────────────────────────────────────────────────────────────────────────────╮
+│ Name        │ alice                                                                        │
+│ Owner       │ alice                                                                        │
+│ Members     │ alice, bob                                                                   │
+│ Status      │ pending                                                                      │
+│ GPUs        │ 0-1 (1 in use, free: 1)                                                      │
+│ CPUs        │ 0-7 (4 in use)                                                               │
+│ Memory      │ 32G (0G in use)                                                              │
+│ Created     │ 2026-12-05 22:41:48+09:00                                                    │
+│ Activated   │ —                                                                            │
+│ Until       │ 2026-12-12 18:00:00+09:00                                                    │
+│ Waiting for │ job fd2caa786177 (carol): GPU 0, CPU 0-3 (ends by 2026-12-06 00:41:44+09:00) │
+│ Estimate    │ ready by 2026-12-06 00:41:44+09:00 at the latest                             │
+╰─────────────┴──────────────────────────────────────────────────────────────────────────────╯
 ```
 
 `in use` は、予約の ID のうち実行中のジョブ(誰のジョブかは問いません)が持っている数と、予約が起動したジョブのメモリです。続いて dave が GPU 1 枚を 3 日間予約すると、qjob は空いている GPU 2 を選び、予約は最初から有効になります。
@@ -50,12 +52,15 @@ $ qjob reservation create --gpus 1 --for 3d
 Created reservation dave
 ...
 $ qjob reservation list
-NAME   OWNER  MEMBERS     STATE    GPUS  CPUS  MEM  UNTIL
---------------------------------------------------------------------------
-alice  alice  alice, bob  pending  0-1   0-7   32G  2026-12-12 09:00+00:00
-                          waiting for job fd2caa786177 (carol): GPU 0, CPU 0-3
-                          ready by 2026-12-05 15:42+00:00 at the latest
-dave   dave   dave        active   2     8-11  16G  2026-12-08 13:41+00:00
+╭───────┬───────┬────────────┬─────────┬──────┬──────┬─────┬────────────────────────╮
+│ NAME  │ OWNER │ MEMBERS    │ STATE   │ GPUS │ CPUS │ MEM │ UNTIL                  │
+├───────┼───────┼────────────┼─────────┼──────┼──────┼─────┼────────────────────────┤
+│ alice │ alice │ alice, bob │ pending │ 0-1  │ 0-7  │ 32G │ 2026-12-12 18:00+09:00 │
+│   ↳ waiting for job fd2caa786177 (carol): GPU 0, CPU 0-3                          │
+│   ↳ ready by 2026-12-06 00:42+09:00 at the latest                                 │
+├───────┬───────┬────────────┬─────────┬──────┬──────┬─────┬────────────────────────┤
+│ dave  │ dave  │ dave       │ active  │ 2    │ 8-11 │ 16G │ 2026-12-08 22:41+09:00 │
+╰───────┴───────┴────────────┴─────────┴──────┴──────┴─────┴────────────────────────╯
 
 Mode: self (at most 2 GPUs, at most 7d per reservation)
 ```
@@ -82,7 +87,7 @@ Mode: self (at most 2 GPUs, at most 7d per reservation)
 | `--for DURATION` | 予約が最初に有効になった時点から、その長さだけ。日、時間、分を整数で書きます(`3d`、`12h`、`90m`、`1d12h`)。待機中の時間は数えません。 |
 | `--forever` | 無期限。管理者だけが指定できます。 |
 
-時刻は UTC で表示します。`show`、`create`、`update` は省略せずに表示し、一覧、`qjob submit`、ダッシュボードは分までで表示します。分までの表示では、`ready by` の時刻を切り上げて、上限であることを保ちます。`--for` の予約が有効になるまでは、期限は `3d after ready` のように表示されます。
+時刻はローカル時刻で、UTC オフセットを添えて表示します([コマンドライン](cli.ja.md)を参照)。`show`、`create`、`update` は秒まで、一覧、`qjob submit`、ダッシュボードは分までで表示します。`ready by` と `ends by` の時刻は切り上げて、上限であることを保ちます。`--for` の予約が有効になるまでは、期限は `3d after ready` のように表示されます。
 
 期限が来ると、デーモンは次のスケジューリングで予約を削除します。遅れは最大で `--poll-interval` 秒(既定 30)です。`--until` の予約は、待機中のままでも、その時刻に終わります。実行中のジョブには手を付けません。ジョブは最後まで動き、以後は共有分のジョブとして数えます。メンバーの待機中のジョブは、共有キューに移ります。
 
@@ -116,7 +121,7 @@ Mode: self (at most 2 GPUs, at most 7d per reservation)
   ```text
   $ qjob submit train.sh
   Submitted job 7aa12586157f
-  Reservation: alice (pending, ready by 2026-12-05 15:42+00:00 at the latest)
+  Reservation: alice (pending, ready by 2026-12-06 00:42+09:00 at the latest)
   ```
 
 - 属する予約に収まらない待機中のジョブと、予約を差し引いたいまの共有分に収まらない待機中のジョブは、現在の設定では決して満たせないジョブと同じく、後ろのジョブをせき止めずに飛ばされます([GPU の配置](scheduling.ja.md#gpu-の配置)を参照)。ジョブは `queued` のままで、その枠に収まるようになれば起動します。これは、ジョブの投入後に予約が作られたり縮められたりした場合と、予約のせいで共有分が一時的に小さい場合に起こります。
@@ -131,12 +136,14 @@ Mode: self (at most 2 GPUs, at most 7d per reservation)
 
 ```text
 $ qjob status 7aa12586157f
-ID           : 7aa12586157f
-Name         : train
-User         : bob
-Status       : queued
-Reservation  : alice
-Waiting      : reservation is pending
+╭─────────────┬───────────────────────────╮
+│ ID          │ 7aa12586157f              │
+│ Name        │ train                     │
+│ User        │ bob                       │
+│ Status      │ queued                    │
+│ Reservation │ alice                     │
+│ Waiting     │ reservation is pending    │
+│ CPUs        │ 4                         │
 ...
 ```
 
